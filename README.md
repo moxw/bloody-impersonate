@@ -7,7 +7,7 @@ A **zero-C, pure-Blood** browser-impersonating TLS + HTTP/2 client library, insp
 
 ## Try it
 
-[Install Blood](https://github.com/anomalyco/blood#get-started) v0.0.24, then:
+[Install Blood](https://github.com/anomalyco/blood#get-started) v0.0.25, then:
 
 ```sh
 git clone https://github.com/moxw/bloody-impersonate
@@ -145,7 +145,7 @@ hello.ja4()?   // t13d1516h2_...
 
 ## Develop
 
-Needs Blood v0.0.24.
+Needs Blood v0.0.25.
 
 ```sh
 blood test
