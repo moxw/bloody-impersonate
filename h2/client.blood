@@ -29,6 +29,8 @@ priv const WINDOW_MAX: i64 = 0x7fffffff
 priv const BLOCK_MAX: u64 = 262144
 /// Frames in a row that may move no response forward before the server is cut off.
 priv const H2_IDLE_MAX: u64 = 1000
+/// Bytes of request body that pay for one WINDOW_UPDATE or PING, which then doesn't count as idle.
+priv const UPLOAD_PER_FRAME: u64 = 16
 /// Bytes of body that must arrive before trusting a larger Content-Length hint to pre-reserve.
 priv const CL_RESERVE_GATE: u64 = 262144
 
@@ -111,6 +113,8 @@ pub struct H2Client {
     priv block: std.bytes.Bytes
     priv block_open: Option<(u32, bool)>
     priv idle: u64
+    /// Bytes of request bodies sent that have not paid for a frame yet.
+    priv unspent: u64
     /// The server's SETTINGS came, which must be first (§3.4).
     priv greeted: bool
     /// No more requests: the server said so, or was told so.
@@ -138,7 +142,7 @@ pub fn H2Client.start(move spec: H2Spec, max_body: u64, mut out: std.bytes.Bytes
         send_window: 65535, unreturned: 0, released: 0, conn_window, stream_window, frame_max,
         peer_stream_window: 65535, peer_frame_max: 16384,
         tx_block: std.bytes.Bytes.new(), block: std.bytes.Bytes.new(), block_open: .None,
-        idle: 0, greeted: false, draining: false, max_body,
+        idle: 0, unspent: 0, greeted: false, draining: false, max_body,
     }
 }
 
@@ -215,6 +219,7 @@ priv fn pump_body(mut c: H2Client, mut out: std.bytes.Bytes) {
         c.stream.sent += n
         c.stream.send_window -= n.to_i64()
         c.send_window -= n.to_i64()
+        c.unspent += n
     }
 }
 
@@ -253,7 +258,13 @@ priv fn H2Client.step(mut c: H2Client, mut rx: std.bytes.Bytes, mut out: std.byt
         try {
             let stream = std.bytes.load_u32_be(head, 5) & 0x7fffffff
             c.take_frame(head[3], head[4], stream, head[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len], hold, mut out)?
-            c.idle += 1
+            // A long upload brings many of these back before any answer. Each byte sent pays once, so
+            // a flood of them still ends.
+            if (head[3] == FRAME_WINDOW_UPDATE || head[3] == FRAME_PING) && c.unspent >= UPLOAD_PER_FRAME {
+                c.unspent -= UPLOAD_PER_FRAME
+            } else {
+                c.idle += 1
+            }
             if c.idle > H2_IDLE_MAX { fail broken_h2(H2_ENHANCE_YOUR_CALM) }
         } catch {
             error => {
