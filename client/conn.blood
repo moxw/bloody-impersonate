@@ -178,12 +178,13 @@ priv fn conn_prepare_rx(mut c: Conn) {
     }
 }
 
-/// Whether `c.rx[c.rx_at..]` holds a complete record or a header that must be rejected at once.
+/// Whether `conn_open_next` can do something with what is in `rx`: it holds a whole record, or one
+/// too long to wait for. Any other start of a record needs more from the network.
 priv fn conn_record_ready(c: Conn) -> bool {
     let left = c.rx.len() - c.rx_at
     if left < tls.RECORD_HEADER_LEN { return false }
     let size = std.bytes.load_u16_be(c.rx, c.rx_at + 3).to_u64()
-    left - tls.RECORD_HEADER_LEN >= size || size > tls.RECORD_MAX_CIPHER || c.rx.byte(c.rx_at) != 23
+    left - tls.RECORD_HEADER_LEN >= size || size > tls.RECORD_MAX_CIPHER
 }
 
 /// Appends what the next record holds for the application to `dst`, and answers false when no whole
