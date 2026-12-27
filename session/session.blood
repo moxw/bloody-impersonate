@@ -345,7 +345,7 @@ priv fn Session.open_once(mut s: Session, mut f: HeaderFacts, extra: Vec<Header>
             .None => (open_link(s.options, f.url, s.roots, move session_take_ticket(mut s, to), deadline)?, false)
         }
         f.http2 = link.is_h2
-        let end: Result<LinkHead, Lost> = try link_open_head(mut link, f, request_headers(f, extra), body.clone(), deadline)
+        let end: Result<LinkHead, Lost> = try link_open_head(mut link, f, request_headers(f, extra), body, deadline)
         match move end {
             .Ok(head) => {
                 let LinkHead { status, headers, h1, wire_done } = head

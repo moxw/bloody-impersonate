@@ -38,6 +38,8 @@ pub struct Conn {
     /// Empty trust store reused after the handshake.
     priv empty_roots: tls.TrustStore
     priv peer_closed: bool
+    /// Set once part of a request is lost: nothing may follow it on the wire, but answers are still read.
+    priv mute: bool = false
 }
 
 /// The time `ms` from now, as `Conn` counts deadlines. `std.u64.MAX` is as good as never.
@@ -278,7 +280,7 @@ pub fn Conn.peer_settings(c: Conn) -> Option<Vec<u8>> { c.tls.peer_settings() }
 
 /// Sends the alert a failure left in `tx`, if that takes no waiting.
 priv fn send_alert(mut c: Conn) needs { std.sys.Net } {
-    let _ = std.sys.Net.send_from(c.fd, c.tx, 0) ?? 0
+    if !c.mute { let _ = std.sys.Net.send_from(c.fd, c.tx, 0) ?? 0 }
     c.tx.clear()
 }
 
@@ -425,6 +427,7 @@ priv fn fill_fd_with(
 
 /// Writes out all of `tx`.
 priv fn Conn.flush(mut c: Conn, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    if c.mute { return c.tx.clear() }
     flush_fd_with(c.fd, mut c.poller, mut c.events, mut c.tx, deadline)?
 }
 
@@ -493,10 +496,10 @@ pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
 /// Seals `tail` (such as an HTTP/2 GOAWAY) as its own record, appends close_notify unless the
 /// profile omits it (as Chromium does), flushes, and closes the socket.
 priv fn conn_close_with(move c: Conn, tail: [u8]) needs { std.sys.Net, std.sys.Poll } {
-    let Conn { fd, poller, tls: client, tx, .. } = c
+    let Conn { fd, poller, tls: client, tx, mute, .. } = c
     if tail.len > 0 { client.seal(tail, mut tx) ?? () }
     if client.spec.omit_close_notify { tls_abort(move client) } else { client.close(mut tx) }
-    if !tx.is_empty() { let _ = std.sys.Net.send_from(fd, tx, 0) ?? 0 }
+    if !mute && !tx.is_empty() { let _ = std.sys.Net.send_from(fd, tx, 0) ?? 0 }
     std.sys.Poll.close(mut poller) ?? ()
     std.sys.Net.close(move fd) ?? ()
 }

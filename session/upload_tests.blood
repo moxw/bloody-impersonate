@@ -1,0 +1,560 @@
+/// HTTP/1.1 uploads: what goes on the wire, and what a failure partway leaves behind.
+namespace bloody_impersonate
+
+/// What `WireNet` was sent, and how it behaves.
+priv struct WireState {
+    priv sent: std.bytes.Bytes
+    priv sends: u64
+    /// How much more the socket takes before it is full.
+    priv room: u64
+    /// What each wait adds to `room`. With 0 a wait lasts until it times out.
+    priv refill: u64
+    /// The socket breaks once it was sent this much.
+    priv cut: u64
+    /// What can still be read before the end.
+    priv reply: Vec<u8>
+}
+
+priv shareable service Wire {
+    fn set(room: u64, refill: u64, cut: u64)
+    fn take(tx: [u8]) -> u64 fails { std.sys.IoError }
+    fn refill() -> bool
+    fn sent() -> Vec<u8>
+    fn sends() -> u64
+    fn answer(reply: Vec<u8>)
+    fn read() -> Vec<u8>
+}
+
+priv layer WireStore(): Wire {
+    let state: std.sync.Shared<std.sync.Mutex<WireState>> = std.sync.Shared.new_mutex<WireState>(
+        WireState { sent: std.bytes.Bytes.new(), sends: 0, room: std.u64.MAX, refill: 0, cut: std.u64.MAX, reply: [] }
+    )
+    fn set(room: u64, refill: u64, cut: u64) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.sent.clear()
+            s.sends = 0
+            s.room = room
+            s.refill = refill
+            s.cut = cut
+        }
+    }
+    fn take(tx: [u8]) -> u64 fails { std.sys.IoError } {
+        let broken = std.sync.Shared.with_mutex(state) { mut s => s.sent.len() >= s.cut }
+        if broken { fail std.sys.io(.BrokenPipe, "") }
+        let took = std.sync.Shared.with_mutex(state) { mut s =>
+            let n = std.num.min(tx.len, std.num.min(s.room, s.cut - s.sent.len()))
+            if n > 0 { s.sends += 1 }
+            s.sent.push_bytes(tx[0..n])
+            if s.room < std.u64.MAX { s.room -= n }
+            n
+        }
+        if took == 0 { fail std.sys.io(.WouldBlock, "") }
+        took
+    }
+    fn refill() -> bool {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.room = std.num.max(s.room, s.refill)
+            s.refill > 0
+        }
+    }
+    fn sent() -> Vec<u8> { std.sync.Shared.with_mutex(state) { mut s => std.slice.to_vec(s.sent) } }
+    fn sends() -> u64 { std.sync.Shared.with_mutex(state) { mut s => s.sends } }
+    fn answer(reply: Vec<u8>) { std.sync.Shared.with_mutex(state) { mut s => s.reply = reply.clone() } }
+    fn read() -> Vec<u8> { std.sync.Shared.with_mutex(state) { mut s => std.mem.replace(mut s.reply, []) } }
+}
+
+/// A socket that hands what it is sent to `Wire`, and has hung up once its answer is read.
+priv layer WireNet: std.sys.Net needs { std.sys.Net, Wire } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { Wire.take(tx.view_range(from, tx.len()))? }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let got = Wire.read()
+        into.push_bytes(got)
+        got.len()
+    }
+    ..
+}
+
+/// Every wait takes 1 ms, or all the time given when `Wire` makes no room.
+priv layer WirePoll: std.sys.Poll needs { std.sys.Poll, std.sys.Clock.TestControl, Wire } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        if !Wire.refill() {
+            std.sys.Clock.TestControl.advance(std.time.nanos(timeout_ns ?? 0))
+            return 0
+        }
+        std.sys.Clock.TestControl.advance(std.time.millis(1))
+        1
+    }
+    ..
+}
+
+/// How an upload's connection was set up.
+@derive(Copy)
+priv struct UploadCase { priv profile: Profile, priv v12: bool, priv record_max: u64, priv key_update: bool }
+
+/// A client past its handshake. Two of the same case seal the same bytes.
+priv fn upload_tls(u: UploadCase) -> TlsClient fails { HelloError, tls.RuleBroken } {
+    let c = TlsClient.start(u.profile.hello(), HOST, test_seed(40), mut std.bytes.Bytes.new())?
+    errdefer { c.close(mut std.bytes.Bytes.new()) }
+    c.phase = .Connected
+    c.negotiated.record_max = u.record_max
+    c.key_update_pending = u.key_update
+    if u.v12 {
+        c.v12.active = true
+        c.v12.write_keyed = true
+        half12_install(mut c.v12.write, .Aes128Gcm, [0x44; 16], [0x55; 4])?
+    } else {
+        c.keyed = true
+        c.ccs_sent = true
+        c.secrets.client = [0x77; 48]
+        install(mut c.write, c.suite, c.secrets.client)
+        c.secrets.server = [0x66; 48]
+        install(mut c.read, c.suite, c.secrets.server)
+    }
+    c
+}
+
+priv fn upload_poller(fd: std.os.Fd) -> std.sys.Poller needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    p
+}
+
+priv fn upload_link(u: UploadCase) -> Link needs { std.sys.Net, std.sys.Poll } fails { HelloError, tls.RuleBroken, std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Stream)?
+    let poller = try { upload_poller(fd)? } catch {
+        error => {
+            std.sys.Net.close(move fd) ?? ()
+            fail error
+        }
+    }
+    let client = try { upload_tls(u)? } catch {
+        error => {
+            std.sys.Net.close(move fd) ?? ()
+            fail error
+        }
+    }
+    let conn = Conn {
+        fd, poller, tls: client, rx: std.bytes.Bytes.new(), rx_at: 0, tx: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(),
+        events: [], empty_roots: tls.TrustStore.new(), peer_closed: false,
+    }
+    Link { to: "", conn, h2: .None, is_h2: false, usable: true, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+}
+
+priv fn upload_facts(body_len: u64) -> HeaderFacts fails { http.BadUrl } {
+    HeaderFacts {
+        profile: .Chrome154, mode: .Navigate, method: "PUT", site: .SameOrigin, url: http.parse_url("https://$HOST/up")?,
+        page: .None, tainted: false, cookie: .None, body_len, http2: false,
+    }
+}
+
+priv fn upload_body(n: u64) -> Vec<u8> { [(i * 7 % 251).to_u8() for i in 0u64..n] }
+
+priv const UPLOAD_HEAD: str = "PUT /up HTTP/1.1\r\nHost: x\r\n\r\n"
+
+/// `body` after its head, sealed all at once.
+priv fn sealed_at_once(u: UploadCase, body: [u8]) -> std.bytes.Bytes fails { HelloError, tls.RuleBroken, TlsError } {
+    let c = upload_tls(u)?
+    let whole = std.bytes.Bytes.new()
+    whole.push_str(UPLOAD_HEAD)
+    whole.push_bytes(body)
+    let out = std.bytes.Bytes.new()
+    defer { c.close(mut std.bytes.Bytes.new()) }
+    c.seal(whole, mut out)?
+    out
+}
+
+/// The size of a whole step for records of `record_max` bytes.
+priv fn whole_step(record_max: u64) -> u64 { 262144 / record_max * record_max }
+
+test "an upload is sealed into the same records as if it were sealed at once" {
+    let head = UPLOAD_HEAD.len()
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, WireStore, WireNet, WirePoll } {
+        for u in [
+            UploadCase { profile: .Chrome154, v12: false, record_max: 16384, key_update: false }
+            // A key update the server asked for goes ahead of the first record.
+            UploadCase { profile: .Chrome154, v12: false, record_max: 16384, key_update: true }
+            UploadCase { profile: .Firefox160, v12: false, record_max: 16384, key_update: false }
+            UploadCase { profile: .Safari270, v12: false, record_max: 16384, key_update: false }
+            UploadCase { profile: .Chrome154, v12: true, record_max: 16384, key_update: false }
+            // Servers that sent a record_size_limit.
+            UploadCase { profile: .Firefox160, v12: false, record_max: 4095, key_update: false }
+            UploadCase { profile: .Firefox160, v12: false, record_max: 63, key_update: false }
+            UploadCase { profile: .Firefox160, v12: true, record_max: 1000, key_update: false }
+        ] {
+            let step = whole_step(u.record_max)
+            for size in [
+                0u64, 1, 16383, 16384, 16385, step - head - 1, step - head, step - head + 1, step - 1, step, step + 1,
+                2 * step - head, 2 * step - head + 1, 5_000_000,
+            ] {
+                let body = upload_body(size)
+                let want = sealed_at_once(u, body)?
+                // A socket that takes everything, then one that is full in the middle of records and steps.
+                for (room, refill) in [(std.u64.MAX, 0u64), (100_000u64, 70_001u64)] {
+                    Wire.set(room, refill, std.u64.MAX)
+                    let facts = upload_facts(size)?
+                    let l = upload_link(u)?
+                    let end = try link_open_head(mut l, facts, [Header { name: "Host", value: "x" }], body, deadline_in(60_000))
+                    assert end is .Err(Lost { error: .Connection { error: .CutShort }, again: .IfIdempotent })
+                    assert std.bytes.eq(Wire.sent(), want)
+                    // Anything that fits one step takes one send, as it did before there were steps.
+                    if refill == 0 { assert Wire.sends() == (head + size + step - 1) / step }
+                    assert l.conn.tx.is_empty() && l.tx.is_empty()
+                    close_link(move l)
+                }
+            }
+        }
+    }
+}
+
+test "an upload that fails partway sends nothing more, not even a goodbye" {
+    let body = upload_body(2_000_000)
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, WireStore, WireNet, WirePoll } {
+        // Firefox says goodbye with a close_notify.
+        for u in [
+            UploadCase { profile: .Firefox160, v12: false, record_max: 16384, key_update: false }
+            UploadCase { profile: .Firefox160, v12: true, record_max: 16384, key_update: false }
+        ] {
+            let want = sealed_at_once(u, body)?
+            // How far it gets: within the first step, the second, and the last.
+            for stop in [100_000u64, 300_001, want.len() - 5] {
+                for times_out in [true, false] {
+                    if times_out { Wire.set(stop, 0, std.u64.MAX) } else { Wire.set(std.u64.MAX, 0, stop) }
+                    let facts = upload_facts(body.len())?
+                    let l = upload_link(u)?
+                    let end = try link_open_head(mut l, facts, [Header { name: "Host", value: "x" }], body, deadline_in(250))
+                    if times_out {
+                        assert end is .Err(Lost { error: .Connection { error: .TimedOut }, again: .Never })
+                    } else {
+                        assert end is .Err(Lost { error: .Connection { error: .Io { error: std.sys.IoError { kind: .BrokenPipe, .. } } }, again: .IfIdempotent })
+                    }
+                    assert !l.usable
+                    assert std.bytes.eq(Wire.sent(), want.view_range(0, stop))
+                    // The socket has room again by the time the connection is closed.
+                    Wire.set(std.u64.MAX, 0, std.u64.MAX)
+                    close_link(move l)
+                    assert Wire.sent().is_empty()
+                }
+            }
+        }
+    }
+}
+
+/// Like `WireNet`, but says nothing of the server hanging up: there is just nothing to read yet.
+priv layer QuietNet: std.sys.Net needs { std.sys.Net, Wire } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let got = Wire.read()
+        if got.is_empty() { fail std.sys.io(.WouldBlock, "") }
+        into.push_bytes(got)
+        got.len()
+    }
+    ..
+}
+
+/// Like `WireNet`, but reading fails with `code` once the answer is read.
+priv layer FailingNet(code: i32): std.sys.Net needs { std.sys.Net, Wire } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let got = Wire.read()
+        if got.is_empty() { fail std.sys.io_of(code, "") }
+        into.push_bytes(got)
+        got.len()
+    }
+    ..
+}
+
+/// Every send takes 3 ms. The second one finds the task cancelled when `cancels`.
+priv layer SlowNet(cancels: bool): std.sys.Net needs { std.sys.Net, std.sys.Clock.TestControl, Wire } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if cancels && Wire.sends() == 1 { fail std.sys.io_of(std.os.ECANCELED, "") }
+        std.sys.Clock.TestControl.advance(std.time.millis(3))
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    ..
+}
+
+priv const PLAIN_UPLOAD: UploadCase = UploadCase { profile: .Firefox160, v12: false, record_max: 16384, key_update: false }
+
+/// `texts` as the server would send them, each in a record of its own.
+priv fn sealed_answer(texts: Vec<str>) -> std.bytes.Bytes {
+    let server = tls.HalfConn.from_secret(.Aes128GcmSha256, [0x66; 32])
+    let out = std.bytes.Bytes.new()
+    for t in texts { server.seal(.ApplicationData, t, mut out) }
+    server.wipe()
+    out
+}
+
+/// Uploads 1 MB, with `answer` there from the start, and tells how that ended. `later` comes once the head was
+/// taken. The socket has room again by then, and must see nothing more.
+priv fn turned_down(answer: [u8], later: [u8]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Wire }
+    fails { HelloError, tls.RuleBroken, std.sys.IoError, http.BadUrl } {
+    let body = upload_body(1_000_000)
+    Wire.answer(std.slice.to_vec(answer))
+    let facts = upload_facts(body.len())?
+    let l = upload_link(PLAIN_UPLOAD)?
+    let end = try link_open_head(mut l, facts, [], body, deadline_in(1000))
+    Wire.set(std.u64.MAX, 0, std.u64.MAX)
+    if later.len > 0 { Wire.answer(std.slice.to_vec(later)) }
+    let told = match move end {
+        .Ok(head) => {
+            let LinkHead { status, h1, wire_done, .. } = head
+            let text = std.bytes.Bytes.new()
+            let rest: Result<(), RequestError> = try {
+                while link_read_wire(mut l, mut h1, mut wire_done, mut false, mut false, mut text, 0, deadline_in(1000), 1000)? {}
+            }
+            "$status ${text.view_of().to_str() ?? "?"}${if rest is .Err(error) { " then ${std.text.show(error)}" } else { "" }}"
+        }
+        .Err(lost) => "${std.text.show(lost.error)}${if lost.again is .Never { ", never again" } else { "" }}"
+    }
+    assert !l.usable
+    close_link(move l)
+    assert Wire.sent().is_empty()
+    told
+}
+
+priv const HUNG_UP: str = "RequestError.Connection { error: ConnError.Io { error: Broken pipe } }"
+
+test "an answer that came before the server hung up on an upload is taken" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, WireStore, WireNet, WirePoll } {
+        let whole = sealed_answer(["HTTP/1.1 413 L\r\nContent-Length: 3\r\n\r\nbig"])
+        // Though the answer says nothing of closing, the connection is spent.
+        Wire.set(std.u64.MAX, 0, 300_000)
+        assert turned_down(whole, "")? == "413 big"
+        for (code, told) in [
+            (std.os.ECONNRESET, "413 big")
+            (std.os.ECANCELED, "RequestError.Connection { error: ConnError.Io { error: Operation canceled } }")
+        ] {
+            provide { FailingNet(code) } {
+                Wire.set(std.u64.MAX, 0, 300_000)
+                assert turned_down(whole, "")? == told
+            }
+        }
+        // Too little of the request went out to say what this answers.
+        for cut in [0u64, 23, 100_000] {
+            Wire.set(std.u64.MAX, 0, cut)
+            assert turned_down(whole, "")? == HUNG_UP
+        }
+        let bad = whole.clone()
+        let byte = bad.slice_mut(6, 7)
+        byte[0] = byte[0] ^ 1
+        Wire.set(std.u64.MAX, 0, 300_000)
+        assert turned_down(bad, "")?.ends_with(", never again")
+        for (answer, told) in [
+            // These answer nothing yet.
+            ("HTTP/1.1 100 Continue\r\n\r\n", HUNG_UP)
+            ("HTTP/1.1 413 L\r\nContent-Le", HUNG_UP)
+            ("HTTP/1.1 413 L\r\nContent-Length: x\r\n\r\n", "RequestError.H1 { error: H1Error.Malformed }, never again")
+            // What is missing is noticed.
+            ("HTTP/1.1 413 L\r\nContent-Length: 3\r\n\r\nb", "413 b then RequestError.Connection { error: ConnError.CutShort }")
+            ("HTTP/1.1 413 L\r\n\r\nbig", "413 big then RequestError.Connection { error: ConnError.CutShort }")
+        ] {
+            Wire.set(std.u64.MAX, 0, 300_000)
+            assert turned_down(sealed_answer([answer.clone()]), "")? == told
+        }
+    }
+}
+
+test "reading a refusal sends none of the upload it cut short" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, WireStore, WireNet, QuietNet, WirePoll } {
+        let head = sealed_answer(["HTTP/1.1 413 L\r\nContent-Length: 3\r\n\r\n"])
+        let both = sealed_answer(["HTTP/1.1 413 L\r\nContent-Length: 3\r\n\r\n", "big"])
+        Wire.set(std.u64.MAX, 0, 300_000)
+        assert turned_down(head, both.view_range(head.len(), both.len()))? == "413 big"
+        // Nor does an alert follow about a record that doesn't open.
+        Wire.set(std.u64.MAX, 0, 300_000)
+        assert turned_down(head, both.view_range(0, head.len()))?.starts_with("413  then RequestError.Connection { error: ConnError.Tls")
+    }
+}
+
+test "an upload that is cancelled or out of time ends, though an answer waits and the socket has room" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, WireStore, WireNet, WirePoll } {
+        let whole = sealed_answer(["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"])
+        provide { SlowNet(true) } {
+            Wire.set(std.u64.MAX, 0, std.u64.MAX)
+            assert turned_down(whole, "")? == "RequestError.Connection { error: ConnError.Io { error: Operation canceled } }"
+        }
+        provide { SlowNet(false) } {
+            let body = upload_body(1_000_000)
+            Wire.set(std.u64.MAX, 0, std.u64.MAX)
+            let facts = upload_facts(body.len())?
+            let l = upload_link(PLAIN_UPLOAD)?
+            let end = try link_open_head(mut l, facts, [], body, deadline_in(5))
+            assert end is .Err(Lost { error: .Connection { error: .TimedOut }, again: .Never })
+            assert Wire.sends() == 2
+            close_link(move l)
+        }
+    }
+}
+
+test "a connection on which half a record waits is not used again" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, WireStore, WireNet, QuietNet, WirePoll } {
+        let early = sealed_answer(["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"])
+        for n in [0u64, 1, 18, early.len()] {
+            Wire.answer(std.slice.to_vec(early.view_range(0, n)))
+            let l = upload_link(PLAIN_UPLOAD)?
+            assert link_is_live(mut l) == (n == 0)
+            close_link(move l)
+        }
+    }
+}
+
+test "one deadline covers all of an upload, however steadily it moves" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, WireStore, WireNet, WirePoll } {
+        let u = UploadCase { profile: .Chrome154, v12: false, record_max: 16384, key_update: false }
+        let body = upload_body(5_000_000)
+        // 1 ms a wait and 50,000 bytes after each: it would take 100 waits.
+        Wire.set(50_000, 50_000, std.u64.MAX)
+        let facts = upload_facts(body.len())?
+        let l = upload_link(u)?
+        let end = try link_open_head(mut l, facts, [], body, deadline_in(30))
+        assert end is .Err(Lost { error: .Connection { error: .TimedOut }, .. })
+        assert Wire.sent().len() == 31 * 50_000
+        close_link(move l)
+    }
+}
+
+test "a TLS 1.2 key that runs out partway through an upload ends it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, WireStore, WireNet, WirePoll } {
+        let u = UploadCase { profile: .Firefox160, v12: true, record_max: 16384, key_update: false }
+        let body = upload_body(1_000_000)
+        Wire.set(std.u64.MAX, 0, std.u64.MAX)
+        let facts = upload_facts(body.len())?
+        let l = upload_link(u)?
+        l.conn.tls.v12.write.seq = RECORD_LIMIT12 - 20
+        let end = try link_open_head(mut l, facts, [], body, deadline_in(1000))
+        assert end is .Err(Lost { error: .Connection { error: .Tls { error: .Tls { error: .Protocol { rule: .SeqOverflow, .. } } } }, again: .Never })
+        assert !l.usable
+        let sent = Wire.sent().len()
+        close_link(move l)
+        assert Wire.sent().len() == sent
+    }
+}
+
+/// Reads an upload up to the end of its head, or of its body when `whole`, and answers what came.
+priv fn read_upload(fd: std.os.Fd, mut session: tls.Session, mut rx: std.bytes.Bytes, whole: str -> bool) -> Option<str> needs { std.sys.Net } {
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let scan: u64 = 0
+    let head: u64 = loop {
+        if (try http.scan_head(plain, mut scan)).ok() is .Some(end) { break end }
+        if !recv_tls(fd, mut session, mut rx, mut plain, mut tx) { return .None }
+    }
+    let text = plain.view_range(0, head).to_str() ?? return .None
+    let line = text.split(" HTTP/1.1\r\n")[0].clone()
+    let size: u64 = 0
+    for h in text.split("\r\n") { if h.starts_with("Content-Length: ") { size = std.num.parse_u64(h[16..h.len()]) ?? 0 } }
+    if !whole(line) { return .Some(line) }
+    while plain.len() < head + size { if !recv_tls(fd, mut session, mut rx, mut plain, mut tx) { return .None } }
+    let intact = std.bytes.eq(plain.view_range(head, plain.len()), upload_body(size))
+    .Some("$line $size $intact")
+}
+
+/// Answers uploads by their path until one to `/end`, and tells what came on each connection.
+priv fn serve_uploads(listener: std.os.Fd, pki: TestPki) -> Vec<str> needs { std.sys.Net } {
+    let seen: Vec<str> = []
+    let dropped = false
+    loop {
+        let fd = std.sys.Net.accept(listener) ?? return seen
+        defer { std.sys.Net.close(move fd) ?? () }
+        seen.push("connection")
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let .Some(session) = test_accept(fd, pki, "http/1.1", mut rx, mut tx) else { return seen }
+        defer { session.abort() }
+        loop {
+            let drop_now = !dropped
+            let got = read_upload(fd, mut session, mut rx) { line => !line.ends_with("/early") && !(drop_now && line.ends_with("/stale")) }
+            let .Some(what) = got else { break }
+            seen.push(what.clone())
+            let path = what.split(" ")[1].clone()
+            if path == "/stale" && !dropped {
+                // Hung up on with most of the body still to come.
+                dropped = true
+                break
+            }
+            let out = std.bytes.Bytes.new()
+            out.push_str(match path {
+                "/307" => "HTTP/1.1 307 T\r\nLocation: /308\r\nContent-Length: 0\r\n\r\n"
+                "/308" => "HTTP/1.1 308 P\r\nLocation: /303\r\nContent-Length: 0\r\n\r\n"
+                "/303" => "HTTP/1.1 303 S\r\nLocation: /got\r\nContent-Length: 0\r\n\r\n"
+                "/early" => "HTTP/1.1 413 L\r\nConnection: close\r\nContent-Length: 3\r\n\r\nbig"
+                _ => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+            })
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+            if path == "/early" {
+                // Reads on, so that the answer isn't lost to a reset.
+                let rest = std.bytes.Bytes.new()
+                while (std.sys.Net.recv_upto(fd, mut rest, 65536) ?? 0) > 0 { rest.clear() }
+                break
+            }
+            if path == "/end" { return seen }
+        }
+    }
+}
+
+priv fn upload_all(port: u16, pki: TestPki, proxy: Option<Proxy>, size: u64, asks: Vec<(str, str)>) -> Vec<str>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let options = SessionOptions { profile: .Firefox160, timeout_ms: 20000, proxy: proxy.clone() }
+    let s = Session.with_roots(move options, test_roots(pki) ?? tls.TrustStore.new()) ?? return []
+    let out = [visit(mut s, Request { url: "https://$HOST:$port$path", method: method.clone(), body: upload_body(size) }) for (method, path) in asks]
+    s.close()
+    out
+}
+
+test "an upload keeps its body through a retry, redirects and an early answer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let port = std.sys.Net.local_port(listener) ?? 0
+            let asks: Vec<(str, str)> = [("PUT", "/first"), ("PUT", "/stale"), ("PUT", "/307"), ("PUT", "/early"), ("PUT", "/end")]
+            let (seen, got) = all { serve_uploads(listener, pki), upload_all(port, pki, .None, 1_000_000, asks) }
+            assert got == ["200 ok", "200 ok", "200 ok", "413 big", "200 ok"]
+            assert seen == [
+                "connection", "PUT /first 1000000 true", "PUT /stale"
+                "connection", "PUT /stale 1000000 true", "PUT /307 1000000 true", "PUT /308 1000000 true", "PUT /303 1000000 true", "GET /got 0 true", "PUT /early"
+                "connection", "PUT /end 1000000 true"
+            ]
+        }
+    }
+}
+
+test "an upload cut off by the server is not sent again unless that is safe" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            // A POST may have been acted on, and a new connection is no stale one.
+            let cases: Vec<Vec<(str, str)>> = [[("PUT", "/first"), ("POST", "/stale"), ("PUT", "/end")], [("PUT", "/stale"), ("PUT", "/end")]]
+            for asks in cases {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+                let port = std.sys.Net.local_port(listener) ?? 0
+                let (seen, got) = all { serve_uploads(listener, pki), upload_all(port, pki, .None, 8_000_000, asks) }
+                std.sys.Net.close(move listener) ?? ()
+                assert got[asks.len() - 2].starts_with("RequestError.Connection") && got[asks.len() - 1] == "200 ok"
+                assert [s.clone() for s in seen if s.contains("/stale")].len() == 1
+                assert [s.clone() for s in seen if s == "connection"].len() == 2
+            }
+        }
+    }
+}
+
+test "an upload goes through a proxy whole" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { ProxyOnlyDns, CertClock } {
+            let pki = test_pki()?
+            let site = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer { std.sys.Net.close(move site) ?? () }
+            let gate = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer { std.sys.Net.close(move gate) ?? () }
+            let port = std.sys.Net.local_port(site) ?? 0
+            let proxy = Proxy.parse("http://127.0.0.1:${std.sys.Net.local_port(gate) ?? 0}")?
+            let (seen, tunnelled, got) = all {
+                serve_uploads(site, pki)
+                serve_http_proxy(gate, port, .None, Profile.Firefox160.user_agent())
+                upload_all(port, pki, .Some(proxy.clone()), 3_000_000, [("POST", "/first"), ("POST", "/end")])
+            }
+            assert tunnelled && got == ["200 ok", "200 ok"]
+            assert seen == ["connection", "POST /first 3000000 true", "POST /end 3000000 true"]
+        }
+    }
+}

@@ -1031,7 +1031,7 @@ priv fn upload_into_reset(port: u16, pki: TestPki, done: std.sync.Sink<u64>) -> 
         url, page: .None, tainted: false, cookie: .None, body_len: 10_000_000, http2: true,
     }
     let body = Vec.filled<u8>(10_000_000, 'x')
-    let res = try link_open_head(mut link, f, [], move body, deadline_in(250))
+    let res = try link_open_head(mut link, f, [], body, deadline_in(250))
     let is_reset = res is .Err(Lost { error: .H2 { error: .Reset { .. } }, .. })
     let u = link.usable
     let left = link.tx.len()
