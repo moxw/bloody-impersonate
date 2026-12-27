@@ -311,27 +311,59 @@ pub fn TlsClient.advance(
     let end = rx.len()
     defer { rx.consume(at) }
     while !c.peer_closed {
-        let phase = c.phase
-        let took: u64 = try {
-            take_record(mut c, rx.view_range(at, end), roots, now, mut plain, mut tx)?
-        } catch {
-            tls.RuleBroken { rule } => give_up(mut c, move .Tls { error: .Protocol { rule, at: phase } }, rule.alert(), mut tx)?
-            tls.CertRejected { fault, depth } => give_up(mut c, move .Tls { error: .Cert { fault, depth } }, fault.alert(), mut tx)?
-            BadHello { .. } => give_up(mut c, move .Tls { error: .Protocol { rule: .Decode, at: phase } }, .DecodeError, mut tx)?
-            PeerAlert { code } => {
-                retire(mut c)
-                fail .Tls { error: .Alert { code, at: phase } }
-            }
-            Unsupported.Version { version } => give_up(mut c, move .Unsupported { what: .Version { version } }, .ProtocolVersion, mut tx)?
-            Unsupported.Suite { suite } => give_up(mut c, move .Unsupported { what: .Suite { suite } }, .HandshakeFailure, mut tx)?
-            Unsupported.Group { group } => give_up(mut c, move .Unsupported { what: .Group { group } }, .HandshakeFailure, mut tx)?
-            Unsupported.SignatureScheme { scheme } => give_up(mut c, move .Unsupported { what: .SignatureScheme { scheme } }, .HandshakeFailure, mut tx)?
-            DelegatedRejected { error } => give_up(mut c, move .Delegated { error }, error.alert(), mut tx)?
-        }
+        let took = tls_open_one(mut c, roots, now, false, rx.view_range(at, end), mut plain, mut tx)?
         if took == 0 { break }
         at += took
     }
     if c.peer_closed { .PeerClosed } else if c.phase is .Connected { .Open } else { .Handshaking }
+}
+
+/// Like `advance`, for the record at the front of `rx` alone. Answers its size: 0 when it is not all
+/// there. When `defer_hs` is true, post-handshake Handshake bytes are left in `c.inbox` for
+/// `tls_flush_inbox` so the caller only fetches wall time when a handshake record arrives.
+priv fn tls_open_one(
+    mut c: TlsClient, roots: tls.TrustStore, now: std.time.Timestamp, defer_hs: bool,
+    rx: [u8], mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes,
+) -> u64 fails { TlsError } {
+    if c.dead { fail .Closed }
+    let phase = c.phase
+    try {
+        take_record(mut c, rx, roots, now, defer_hs, mut plain, mut tx)?
+    } catch {
+        tls.RuleBroken { rule } => give_up(mut c, move .Tls { error: .Protocol { rule, at: phase } }, rule.alert(), mut tx)?
+        tls.CertRejected { fault, depth } => give_up(mut c, move .Tls { error: .Cert { fault, depth } }, fault.alert(), mut tx)?
+        BadHello { .. } => give_up(mut c, move .Tls { error: .Protocol { rule: .Decode, at: phase } }, .DecodeError, mut tx)?
+        PeerAlert { code } => {
+            retire(mut c)
+            fail .Tls { error: .Alert { code, at: phase } }
+        }
+        Unsupported.Version { version } => give_up(mut c, move .Unsupported { what: .Version { version } }, .ProtocolVersion, mut tx)?
+        Unsupported.Suite { suite } => give_up(mut c, move .Unsupported { what: .Suite { suite } }, .HandshakeFailure, mut tx)?
+        Unsupported.Group { group } => give_up(mut c, move .Unsupported { what: .Group { group } }, .HandshakeFailure, mut tx)?
+        Unsupported.SignatureScheme { scheme } => give_up(mut c, move .Unsupported { what: .SignatureScheme { scheme } }, .HandshakeFailure, mut tx)?
+        DelegatedRejected { error } => give_up(mut c, move .Delegated { error }, error.alert(), mut tx)?
+    }
+}
+
+/// Runs `take_messages` on handshake bytes deferred by `tls_open_one(..., defer_hs: true)`.
+priv fn tls_flush_inbox(
+    mut c: TlsClient, roots: tls.TrustStore, now: std.time.Timestamp, mut tx: std.bytes.Bytes,
+) fails { TlsError } {
+    if c.dead { fail .Closed }
+    let phase = c.phase
+    let _: u64 = try {
+        take_messages(mut c, roots, now, mut tx)?
+        0
+    } catch {
+        tls.RuleBroken { rule } => give_up(mut c, move .Tls { error: .Protocol { rule, at: phase } }, rule.alert(), mut tx)?
+        tls.CertRejected { fault, depth } => give_up(mut c, move .Tls { error: .Cert { fault, depth } }, fault.alert(), mut tx)?
+        BadHello { .. } => give_up(mut c, move .Tls { error: .Protocol { rule: .Decode, at: phase } }, .DecodeError, mut tx)?
+        Unsupported.Version { version } => give_up(mut c, move .Unsupported { what: .Version { version } }, .ProtocolVersion, mut tx)?
+        Unsupported.Suite { suite } => give_up(mut c, move .Unsupported { what: .Suite { suite } }, .HandshakeFailure, mut tx)?
+        Unsupported.Group { group } => give_up(mut c, move .Unsupported { what: .Group { group } }, .HandshakeFailure, mut tx)?
+        Unsupported.SignatureScheme { scheme } => give_up(mut c, move .Unsupported { what: .SignatureScheme { scheme } }, .HandshakeFailure, mut tx)?
+        DelegatedRejected { error } => give_up(mut c, move .Delegated { error }, error.alert(), mut tx)?
+    }
 }
 
 /// Seals `data` into as many records as it takes.
@@ -404,7 +436,8 @@ priv fn count_idle(mut c: TlsClient) fails { tls.RuleBroken } {
 
 /// Takes the record at the front of `rx` and answers its size: 0 when it is not all there.
 priv fn take_record(
-    mut c: TlsClient, rx: [u8], roots: tls.TrustStore, now: std.time.Timestamp, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes,
+    mut c: TlsClient, rx: [u8], roots: tls.TrustStore, now: std.time.Timestamp, defer_hs: bool,
+    mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes,
 ) -> u64 fails { tls.RuleBroken, tls.CertRejected, BadHello, PeerAlert, Unsupported, DelegatedRejected } {
     if c.v12.active { return tls12_take_record(mut c, rx, roots, now, mut plain, mut tx)? }
     let (kind, total): (tls.RecordKind, u64) = match tls.record_frame(rx)? {
@@ -434,7 +467,7 @@ priv fn take_record(
             c.inbox.push_bytes(content)
             // One message may come in any number of records, but not in ones that add nothing much.
             if c.phase is .Connected { count_idle(mut c)? }
-            take_messages(mut c, roots, now, mut tx)?
+            if !defer_hs { take_messages(mut c, roots, now, mut tx)? }
         } else if inner is .Alert {
             take_alert(mut c, content)?
         } else {

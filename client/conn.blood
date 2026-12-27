@@ -18,6 +18,8 @@ pub enum ConnError {
 
 /// The most taken from the socket at once.
 priv const READ_SIZE: u64 = 65536
+/// Cap on `c.rx` before compacting consumed bytes back to offset 0.
+priv const RX_COMPACT_CAP: u64 = 262144
 priv const NS_PER_MS: u64 = 1_000_000
 
 /// An open connection. `close` it.
@@ -26,6 +28,8 @@ pub struct Conn {
     priv poller: std.sys.Poller
     priv tls: TlsClient
     priv rx: std.bytes.Bytes
+    /// Where the next unread TLS record starts in `rx`.
+    priv rx_at: u64
     priv tx: std.bytes.Bytes
     /// Application data that arrived and no `read` has taken.
     priv plain: std.bytes.Bytes
@@ -119,7 +123,7 @@ pub fn Conn.open(move spec: HelloSpec, host: str, port: u16, roots: tls.TrustSto
         }
     }
     let c = Conn {
-        fd, poller, tls: client, rx: std.bytes.Bytes.new(), tx, plain: std.bytes.Bytes.new(),
+        fd, poller, tls: client, rx: std.bytes.Bytes.new(), rx_at: 0, tx, plain: std.bytes.Bytes.new(),
         events: Vec.with_capacity<std.sys.PollEvent>(4), empty_roots: tls.TrustStore.new(), peer_closed: false,
     }
     try {
@@ -157,19 +161,73 @@ pub fn Conn.take_tickets(mut c: Conn) -> Vec<Ticket> { c.tls.take_tickets() }
 /// The HTTP/2 frames the server sent through ALPS, else none.
 pub fn Conn.peer_settings(c: Conn) -> Option<Vec<u8>> { c.tls.peer_settings() }
 
-/// Moves what arrived through TLS into `dst`. When that fails, the alert it leaves is sent if it can be.
-priv fn Conn.advance_into(mut c: Conn, roots: tls.TrustStore, mut dst: std.bytes.Bytes) -> TlsStatus needs { std.sys.Net, std.sys.Clock } fails { ConnError } {
-    try {
-        let status = c.tls.advance(roots, std.sys.Clock.wall(), mut c.rx, mut dst, mut c.tx)?
-        if status is .PeerClosed { c.peer_closed = true }
-        status
+/// Sends the alert a failure left in `tx`, if that takes no waiting.
+priv fn send_alert(mut c: Conn) needs { std.sys.Net } {
+    let _ = std.sys.Net.send_from(c.fd, c.tx, 0) ?? 0
+    c.tx.clear()
+}
+
+/// Resets or compacts `c.rx` before appending up to `READ_SIZE` more bytes.
+priv fn conn_prepare_rx(mut c: Conn) {
+    if c.rx_at == c.rx.len() {
+        c.rx.clear()
+        c.rx_at = 0
+    } else if c.rx_at > 0 && c.rx.len() + READ_SIZE > RX_COMPACT_CAP {
+        c.rx.consume(c.rx_at)
+        c.rx_at = 0
+    }
+}
+
+/// Whether `c.rx[c.rx_at..]` holds a complete record or a header that must be rejected at once.
+priv fn conn_record_ready(c: Conn) -> bool {
+    let left = c.rx.len() - c.rx_at
+    if left < tls.RECORD_HEADER_LEN { return false }
+    let size = std.bytes.load_u16_be(c.rx, c.rx_at + 3).to_u64()
+    left - tls.RECORD_HEADER_LEN >= size || size > tls.RECORD_MAX_CIPHER || c.rx.byte(c.rx_at) != 23
+}
+
+/// Appends what the next record holds for the application to `dst`, and answers false when no whole
+/// record is left. Uses lazy wall-clock lookup on the connected TLS 1.3 fast path.
+priv fn conn_open_next(mut c: Conn, roots: tls.TrustStore, mut dst: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } fails { ConnError } {
+    if c.peer_closed {
+        if c.rx_at == c.rx.len() {
+            c.rx.clear()
+            c.rx_at = 0
+        }
+        return false
+    }
+    let connected13 = c.tls.phase is .Connected && !c.tls.v12.active
+    let now = if connected13 { std.time.Timestamp { ns: 0 } } else { std.sys.Clock.wall() }
+    let took: u64 = try {
+        tls_open_one(mut c.tls, roots, now, connected13, c.rx.view_range(c.rx_at, c.rx.len()), mut dst, mut c.tx)?
     } catch {
         error => {
-            let _ = std.sys.Net.send_from(c.fd, c.tx, 0) ?? 0
-            c.tx.clear()
+            send_alert(mut c)
             fail .Tls { error }
         }
     }
+    if connected13 && !c.tls.inbox.is_empty() {
+        try { tls_flush_inbox(mut c.tls, roots, std.sys.Clock.wall(), mut c.tx)? } catch {
+            error => {
+                send_alert(mut c)
+                fail .Tls { error }
+            }
+        }
+    }
+    if c.tls.peer_closed { c.peer_closed = true }
+    c.rx_at += took
+    if took > 0 { return true }
+    if c.rx_at == c.rx.len() {
+        c.rx.clear()
+        c.rx_at = 0
+    }
+    false
+}
+
+/// Moves what arrived through TLS into `dst`. When that fails, the alert it leaves is sent if it can be.
+priv fn Conn.advance_into(mut c: Conn, roots: tls.TrustStore, mut dst: std.bytes.Bytes) -> TlsStatus needs { std.sys.Net, std.sys.Clock } fails { ConnError } {
+    while conn_open_next(mut c, roots, mut dst)? {}
+    if c.peer_closed { .PeerClosed } else if c.tls.phase is .Connected { .Open } else { .Handshaking }
 }
 
 /// Moves what arrived through TLS into `c.plain`.
@@ -256,6 +314,7 @@ priv fn Conn.flush(mut c: Conn, deadline: u64) needs { std.sys.Net, std.sys.Poll
 
 /// Reads at least one byte into `rx`.
 priv fn Conn.fill(mut c: Conn, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    conn_prepare_rx(mut c)
     fill_fd_with(c.fd, mut c.poller, mut c.events, mut c.rx, deadline)?
 }
 
@@ -276,7 +335,7 @@ pub fn Conn.read(mut c: Conn, mut out: std.bytes.Bytes, deadline: u64) -> bool n
     if c.peer_closed { return false }
     let mark = out.len()
     loop {
-        if !c.rx.is_empty() {
+        if conn_record_ready(c) {
             // The last bytes can come in the same read as close_notify: hand them over first.
             let _ = c.advance_into(c.empty_roots, mut out)?
             c.flush(deadline)?
@@ -293,6 +352,7 @@ pub fn Conn.read_ready(mut c: Conn, mut out: std.bytes.Bytes) -> bool needs { st
     // The server may have said goodbye along with the last data.
     let open = !c.peer_closed
     while open {
+        conn_prepare_rx(mut c)
         try { open = std.sys.Net.recv_upto(c.fd, mut c.rx, READ_SIZE)? > 0 } catch {
             error => {
                 if !(error.kind is .WouldBlock) { fail .Io { error } }

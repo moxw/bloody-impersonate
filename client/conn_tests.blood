@@ -101,3 +101,17 @@ test "localhost names are never looked up" {
     for name in ["localhost", "LocalHost", "localhost.", "app.localhost", "a.b.localhost."] { assert is_localhost(name) }
     for name in ["localhost.com", "notlocalhost", "local", "", ".", "127.0.0.1"] { assert !is_localhost(name) }
 }
+
+test "a connection compacts its rx buffer past RX_COMPACT_CAP without losing bytes" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let data: Vec<u8> = [((i * 31 + 7) % 251).to_u8() for i in 0u64..340000]
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            let port = std.sys.Net.local_port(listener) ?? 0
+            let (served, (count, end)) = all { serve_echo(listener, pki, data.len(), true), echo_client(port, pki, data) }
+            std.sys.Net.close(move listener) ?? ()
+            assert served && count == data.len() && end == "closed"
+        }
+    }
+}

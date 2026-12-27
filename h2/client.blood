@@ -360,8 +360,8 @@ priv fn release_held_conn(mut c: H2Client, mut out: std.bytes.Bytes) {
 }
 
 priv fn maybe_return_conn(mut c: H2Client, window: u64, mut out: std.bytes.Bytes) {
-    let div = std.num.max(c.spec.window_update_divisor, 2u64)
-    if c.released >= window / div {
+    let thresh = if c.spec.window_update_divisor <= 2 { window >> 1 } else { window / c.spec.window_update_divisor }
+    if c.released >= thresh {
         push_window_update(mut out, 0, c.released.to_u32())
         c.unreturned -= c.released
         c.released = 0
@@ -370,8 +370,8 @@ priv fn maybe_return_conn(mut c: H2Client, window: u64, mut out: std.bytes.Bytes
 
 priv fn maybe_return_stream(mut c: H2Client, stream: u32, stream_window: u64, mut out: std.bytes.Bytes) {
     // A window under two bytes must not lead to an increment of 0 (§6.9).
-    let div = std.num.max(c.spec.window_update_divisor, 2u64)
-    if c.stream.released > 0 && c.stream.released >= stream_window / div {
+    let thresh = if c.spec.window_update_divisor <= 2 { stream_window >> 1 } else { stream_window / c.spec.window_update_divisor }
+    if c.stream.released > 0 && c.stream.released >= thresh {
         push_window_update(mut out, stream, c.stream.released.to_u32())
         c.stream.unreturned -= c.stream.released
         c.stream.released = 0
@@ -481,8 +481,10 @@ priv fn on_data(mut c: H2Client, flags: u8, stream: u32, body: [u8], hold: bool,
         maybe_return_conn(mut c, c.conn_window, mut out)
         return
     }
-    c.released += if hold { pad } else { body.len }
-    maybe_return_conn(mut c, c.conn_window, mut out)
+    if !hold || pad > 0 {
+        c.released += if hold { pad } else { body.len }
+        maybe_return_conn(mut c, c.conn_window, mut out)
+    }
     if c.stream.status == 0 { fail broken_h2(H2_PROTOCOL_ERROR) }
     c.stream.unreturned += body.len
     if c.stream.unreturned > c.stream_window { fail broken_h2(H2_FLOW_CONTROL_ERROR) }
@@ -504,7 +506,7 @@ priv fn on_data(mut c: H2Client, flags: u8, stream: u32, body: [u8], hold: bool,
     if data.len > 0 { c.idle = 0 }
     if flags & FLAG_END_STREAM != 0 {
         end_stream(mut c)?
-    } else {
+    } else if !hold || pad > 0 {
         c.stream.released += if hold { pad } else { body.len }
         maybe_return_stream(mut c, stream, c.stream_window, mut out)
     }

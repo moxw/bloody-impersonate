@@ -649,3 +649,29 @@ test "HalfConn13 matches tls.HalfConn wire output, strips padding, checks rules 
     assert std.bytes.eq(h.key, [0u8; 32]) && std.bytes.eq(h.iv, [0u8; 12])
     assert (try half13_open(mut h, good, mut plain)) == .Err(tls.RuleBroken { rule: .SeqOverflow })
 }
+
+test "tls_open_one with defer_hs delays handshake timestamp until tls_flush_inbox" {
+    let roots = tls.TrustStore.new()
+    let (c, srv) = connected_client()?
+    let rx = std.bytes.Bytes.new()
+    srv.seal(.ApplicationData, b"hello", mut rx)
+    srv.seal(.Handshake, build_nst(600, 42, b"\x01", b"lazy-ticket", ""), mut rx)
+    srv.wipe()
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let zero = std.time.Timestamp { ns: 0 }
+    let at: u64 = 0
+    // First record is ApplicationData: no inbox bytes, no wall-clock needed.
+    let took1 = tls_open_one(mut c, roots, zero, true, rx.view_range(at, rx.len()), mut plain, mut tx)?
+    assert took1 > 0 && std.bytes.eq(plain, b"hello") && c.inbox.is_empty()
+    at += took1
+    // Second record is NewSessionTicket: buffered in inbox until tls_flush_inbox receives real time.
+    let took2 = tls_open_one(mut c, roots, zero, true, rx.view_range(at, rx.len()), mut plain, mut tx)?
+    assert took2 > 0 && !c.inbox.is_empty() && c.take_tickets().is_empty()
+    tls_flush_inbox(mut c, roots, test_now(), mut tx)?
+    assert c.inbox.is_empty()
+    let tickets = c.take_tickets()
+    assert tickets.len() == 1 && std.bytes.eq(tickets[0].bytes, b"lazy-ticket") && tickets[0].received == test_now()
+    for t in mut tickets { t.wipe() }
+    c.close(mut tx)
+}
