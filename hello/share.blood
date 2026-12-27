@@ -1,6 +1,6 @@
 /// Key shares (RFC 8446 §4.2.8): the public half each group puts in the ClientHello, and the
 /// secret the server's answer leads to. Private keys are derived from the seed both times, and wiped
-/// after each.
+/// after each. A hybrid's ML-KEM key costs more to make than all the rest, so that one is kept.
 /// Tests: hello/share_tests.blood.
 namespace bloody_impersonate
 
@@ -43,6 +43,28 @@ priv fn hybrid_kyber(seed: [u8; 32], kind: KyberKind) -> KyberKey {
     KyberKey.from_seed(kind, d, z)
 }
 
+/// Puts `k` in `slot`, wiping what was there.
+priv fn keep_kyber(mut slot: Option<KyberKey>, move k: KyberKey) {
+    wipe_kyber(mut slot)
+    slot = .Some(move k)
+}
+
+priv fn wipe_kyber(mut slot: Option<KyberKey>) {
+    if std.mem.replace(mut slot, .None) is .Some(k) { k.zeroize() }
+}
+
+/// The key a hello kept in `slot`, or the same one made again.
+priv fn take_kyber(mut slot: Option<KyberKey>, seed: [u8; 32], kind: KyberKind) -> KyberKey {
+    match std.mem.replace(mut slot, .None) {
+        .Some(k) if k.kind == kind => k
+        .Some(k) => {
+            k.zeroize()
+            hybrid_kyber(seed, kind)
+        }
+        .None => hybrid_kyber(seed, kind)
+    }
+}
+
 priv fn push_x25519_public(mut out: std.bytes.Bytes, seed: [u8; 32], label: str) {
     let k: [u8; 32] = [0; 32]
     seed_into(seed, label, mut k)
@@ -79,21 +101,21 @@ priv fn push_ecdhe_public(mut out: std.bytes.Bytes, seed: [u8; 32], group: u16) 
     true
 }
 
-/// Appends a KeyShareEntry for `group`.
-priv fn push_share(mut out: std.bytes.Bytes, seed: [u8; 32], group: u16, reuse_x25519: bool) fails { HelloError } {
+/// Appends a KeyShareEntry for `group`. A hybrid's ML-KEM key goes in `kept`, for `push_shared_secret`.
+priv fn push_share(mut out: std.bytes.Bytes, seed: [u8; 32], group: u16, reuse_x25519: bool, mut kept: Option<KyberKey>) fails { HelloError } {
     let mark = out.len()
     out.push_u16_be(group)
     let body = open_len(mut out, 2)
     if group == GROUP_X25519_MLKEM768 {
         let k = hybrid_kyber(seed, .MlKem768)
         out.push_bytes(k.public())
-        k.zeroize()
+        keep_kyber(mut kept, move k)
         push_x25519_public(mut out, seed, hybrid_x25519(reuse_x25519))
     } else if group == GROUP_X25519_KYBER768 {
         push_x25519_public(mut out, seed, hybrid_x25519(reuse_x25519))
         let k = hybrid_kyber(seed, .Round3)
         out.push_bytes(k.public())
-        k.zeroize()
+        keep_kyber(mut kept, move k)
     } else if !push_ecdhe_public(mut out, seed, group) {
         out.truncate(mark)
         fail .UnsupportedGroup { group }
@@ -102,8 +124,9 @@ priv fn push_share(mut out: std.bytes.Bytes, seed: [u8; 32], group: u16, reuse_x
 }
 
 /// Appends the (EC)DHE secret the server's share `peer` gives with the private key `push_share`
-/// used. A hybrid's two secrets are joined in the order of its shares.
-priv fn push_shared_secret(mut out: std.bytes.Bytes, seed: [u8; 32], group: u16, reuse_x25519: bool, peer: [u8]) fails { BadShare } {
+/// used, which it left in `kept` if it was ML-KEM's. A hybrid's two secrets are joined in the order
+/// of its shares.
+priv fn push_shared_secret(mut out: std.bytes.Bytes, seed: [u8; 32], group: u16, reuse_x25519: bool, mut kept: Option<KyberKey>, peer: [u8]) fails { BadShare } {
     let hybrid = 32 + KYBER_CIPHERTEXT_LEN
     if group == GROUP_X25519 && peer.len == 32 {
         push_x25519_secret(mut out, seed, "x25519", peer, group)?
@@ -131,7 +154,7 @@ priv fn push_shared_secret(mut out: std.bytes.Bytes, seed: [u8; 32], group: u16,
         } catch { BadP521Point { .. } => fail BadShare { group } }
         out.push_bytes(secret)
     } else if group == GROUP_X25519_MLKEM768 && peer.len == hybrid {
-        let k = hybrid_kyber(seed, .MlKem768)
+        let k = take_kyber(mut kept, seed, .MlKem768)
         let ss: [u8; 32] = [0; 32]
         k.open_into(peer[0..KYBER_CIPHERTEXT_LEN], mut ss)
         k.zeroize()
@@ -140,7 +163,7 @@ priv fn push_shared_secret(mut out: std.bytes.Bytes, seed: [u8; 32], group: u16,
         push_x25519_secret(mut out, seed, hybrid_x25519(reuse_x25519), peer[KYBER_CIPHERTEXT_LEN..hybrid], group)?
     } else if group == GROUP_X25519_KYBER768 && peer.len == hybrid {
         push_x25519_secret(mut out, seed, hybrid_x25519(reuse_x25519), peer[0..32], group)?
-        let k = hybrid_kyber(seed, .Round3)
+        let k = take_kyber(mut kept, seed, .Round3)
         let ss: [u8; 32] = [0; 32]
         k.open_into(peer[32..hybrid], mut ss)
         k.zeroize()

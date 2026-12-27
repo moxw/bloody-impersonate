@@ -44,6 +44,8 @@ pub struct TlsClient {
     priv host: str
     priv name: tls.ServerName
     priv seed: [u8; 32]
+    /// The ML-KEM key of the hello's hybrid share, until the server's answer or a failure.
+    priv kyber: Option<KyberKey>
     /// The message awaited.
     priv phase: tls.Phase
     /// The group a retry asked for.
@@ -114,11 +116,13 @@ priv fn start_tls(
     let name: tls.ServerName = try { tls.ServerName.parse(host)? } catch { tls.BadServerName { .. } => fail .BadServerName }
     if offered is .Some(t) && (t.trust != roots.fingerprint() || !ticket_usable(t, spec, name, now)) { wipe_opt_ticket(mut offered) }
     let messages = std.bytes.Bytes.new()
-    write_client_hello(spec, host, seed, HelloRetry { group: .None, cookie: [] }, offered, now, "", mut messages)?
+    let kyber: Option<KyberKey> = .None
+    errdefer { wipe_kyber(mut kyber) }
+    write_client_hello(spec, host, seed, HelloRetry { group: .None, cookie: [] }, offered, now, "", mut kyber, mut messages)?
     tls.push_plain_record(.Handshake, TLS_1_0, messages, mut tx)
     let suite: tls.CipherSuite = .Aes128GcmSha256
     TlsClient {
-        spec, host: host.clone(), name, seed, phase: .ServerHello, retry_group: .None, retried: false, suite,
+        spec, host: host.clone(), name, seed, kyber, phase: .ServerHello, retry_group: .None, retried: false, suite,
         secrets: no_secrets(), read: unkeyed(suite), write: unkeyed(suite), keyed: false, ccs_sent: false,
         cert_requested: false, messages, inbox: std.bytes.Bytes.new(), leaf: [], trust: [0; 32], delegated: .None,
         negotiated: Negotiated { alpn: .None, alps: .None, alps_code: 0, record_max: PLAIN_MAX },
@@ -216,6 +220,7 @@ priv fn retire(mut c: TlsClient) {
     wipe_secrets(mut c.secrets)
     tls12_retire(mut c.v12)
     std.mem.volatile_zero(mut c.seed)
+    wipe_kyber(mut c.kyber)
     wipe_opt_ticket(mut c.offered)
     for t in mut c.tickets { t.wipe() }
     c.tickets.clear()
@@ -411,13 +416,14 @@ priv fn on_server_hello(mut c: TlsClient, msg: [u8], roots: tls.TrustStore, now:
     let shared = std.bytes.Bytes.with_capacity(P521_SHARED_LEN)
     defer { shared.zeroize() }
     try {
-        push_shared_secret(mut shared, c.seed, group, spec_reuses_x25519(c.spec), msg[peer.at..peer.end])?
+        push_shared_secret(mut shared, c.seed, group, spec_reuses_x25519(c.spec), mut c.kyber, msg[peer.at..peer.end])?
     } catch { BadShare { .. } => fail broken(.BadKeyShare) }
     c.messages.push_bytes(msg)
     let hash = c.suite.hash()
     enter_handshake(mut c.secrets, hash, psk[0..hash.len()], shared, c.messages)
     // The seed's last use: no key can be derived from this side again.
     std.mem.volatile_zero(mut c.seed)
+    wipe_kyber(mut c.kyber)
     install(mut c.read, c.suite, c.secrets.server)
     install(mut c.write, c.suite, c.secrets.client)
     c.keyed = true
@@ -458,7 +464,7 @@ priv fn on_retry(mut c: TlsClient, hello: ServerHelloParts, msg: [u8], now: std.
     c.messages.push_bytes(msg)
     let second = std.bytes.Bytes.new()
     try {
-        write_client_hello(c.spec, c.host, c.seed, retry, c.offered, now, c.messages, mut second)?
+        write_client_hello(c.spec, c.host, c.seed, retry, c.offered, now, c.messages, mut c.kyber, mut second)?
     } catch {
         HelloError.UnsupportedGroup { group } => fail Unsupported.Group { group }
         HelloError.BadServerName => fail broken(.InternalError)

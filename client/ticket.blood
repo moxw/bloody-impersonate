@@ -132,17 +132,17 @@ priv fn select_psk(offered: Option<Ticket>, suite: tls.CipherSuite, msg: [u8], b
 /// Calls `write_hello` with an optional borrowed ticket.
 priv fn write_client_hello(
     spec: HelloSpec, host: str, seed: [u8; 32], retry: HelloRetry,
-    offered: Option<Ticket>, now: std.time.Timestamp, prefix: [u8], mut out: std.bytes.Bytes,
+    offered: Option<Ticket>, now: std.time.Timestamp, prefix: [u8], mut kept: Option<KyberKey>, mut out: std.bytes.Bytes,
 ) fails { HelloError } {
     match offered {
         .Some(t) if t.version == TLS_1_3 => {
             let hash = t.suite.hash()
             let offer = PskOffer { hash, age: ticket_obfuscated_age(t, now) }
-            write_hello(spec, host, seed, retry, .Some(offer), t.bytes.view_of(), t.psk.view_range(0, hash.len()), prefix, mut out)?
+            write_hello(spec, host, seed, retry, .Some(offer), t.bytes.view_of(), t.psk.view_range(0, hash.len()), prefix, mut kept, mut out)?
         }
         .Some(t) if t.version == TLS_1_2 => {
-            write_hello(spec, host, seed, retry, .None, t.bytes.view_of(), "", prefix, mut out)?
+            write_hello(spec, host, seed, retry, .None, t.bytes.view_of(), "", prefix, mut kept, mut out)?
         }
-        _ => write_hello(spec, host, seed, retry, .None, "", "", prefix, mut out)?
+        _ => write_hello(spec, host, seed, retry, .None, "", "", prefix, mut kept, mut out)?
     }
 }

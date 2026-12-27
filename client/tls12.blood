@@ -534,6 +534,7 @@ priv fn tls12_enter(mut c: TlsClient, msg: [u8], roots: tls.TrustStore)
         let _ = std.slice.copy_bytes(mut c.v12.master, t.psk)
         let client_random = seed_32(c.seed, "client random")
         std.mem.volatile_zero(mut c.seed)
+        wipe_kyber(mut c.kyber)
         tls12_install_keys(mut c, client_random)?
         c.messages.push_bytes(msg)
         c.v12.phase = if expect_ticket { .NewSessionTicket } else { .ChangeCipherSpec }
@@ -765,7 +766,7 @@ priv fn tls12_on_server_key_exchange(mut c: TlsClient, msg: [u8])
     }
     let shared = std.bytes.Bytes.new()
     try {
-        push_shared_secret(mut shared, c.seed, group, false, msg[point.at..point.end])?
+        push_shared_secret(mut shared, c.seed, group, false, mut c.kyber, msg[point.at..point.end])?
     } catch {
         BadShare { .. } => fail broken(.BadKeyShare)
     }
@@ -866,6 +867,7 @@ priv fn tls12_on_server_hello_done(mut c: TlsClient, msg: [u8], mut tx: std.byte
     let hash = c.suite.hash()
     let client_random = seed_32(c.seed, "client random")
     std.mem.volatile_zero(mut c.seed)
+    wipe_kyber(mut c.kyber)
     let pre_master = c.v12.pre_master[0..c.v12.pre_master_len]
     if c.v12.ems {
         tls12_master_secret(hash, pre_master, c.messages, mut c.v12.master)

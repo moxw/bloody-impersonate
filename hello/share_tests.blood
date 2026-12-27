@@ -4,7 +4,9 @@ namespace bloody_impersonate
 priv fn agree(group: u16, reuse: bool) -> (Vec<u8>, Vec<u8>) fails { HelloError, BadShare } {
     let seed = test_seed(9)
     let entry = std.bytes.Bytes.new()
-    push_share(mut entry, seed, group, reuse)?
+    let kept: Option<KyberKey> = .None
+    push_share(mut entry, seed, group, reuse, mut kept)?
+    assert kept.is_some() == (group == GROUP_X25519_MLKEM768)
     let theirs = entry.view_range(4, entry.len())
     let k = seed_32(test_seed(10), "server")
     let answer = std.bytes.Bytes.new()
@@ -40,7 +42,12 @@ priv fn agree(group: u16, reuse: bool) -> (Vec<u8>, Vec<u8>) fails { HelloError,
         want.push_bytes(std.crypto.x25519(k, tls.array32(theirs[KYBER_PUBLIC_LEN..1216])))
     }
     let got = std.bytes.Bytes.new()
-    push_shared_secret(mut got, seed, group, reuse, answer)?
+    push_shared_secret(mut got, seed, group, reuse, mut kept, answer)?
+    assert kept.is_none()
+    // Without the key the hello kept, the seed gives the same one again.
+    let again = std.bytes.Bytes.new()
+    push_shared_secret(mut again, seed, group, reuse, mut kept, answer)?
+    assert std.bytes.eq(got, again)
     (got.into_vec(), want.into_vec())
 }
 
@@ -58,8 +65,9 @@ test "both sides of every key exchange agree" {
 test "refuses a server share of the wrong length, off the curve or of low order" {
     let out = std.bytes.Bytes.new()
     let zeros: Vec<u8> = Vec.filled<u8>(1120, 0)
+    let kept: Option<KyberKey> = .None
     for (group, len) in [(GROUP_X25519, 31u64), (GROUP_X25519, 32u64), (GROUP_P256, 65u64), (GROUP_X25519_MLKEM768, 1119u64), (GROUP_X25519_MLKEM768, 1120u64), (GROUP_P384, 97u64), (GROUP_P521, 132u64), (GROUP_P521, 133u64)] {
-        assert (try push_shared_secret(mut out, test_seed(1), group, false, zeros.view_of()[0..len])).is_err()
+        assert (try push_shared_secret(mut out, test_seed(1), group, false, mut kept, zeros.view_of()[0..len])).is_err()
     }
 }
 

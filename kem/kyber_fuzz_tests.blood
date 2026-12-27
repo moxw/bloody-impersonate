@@ -82,22 +82,23 @@ test "push_shared_secret refuses malformed peer shares for every group without t
     if s == 0 { s = 1 }
     let groups: Vec<u16> = [GROUP_X25519, GROUP_P256, GROUP_P384, GROUP_X25519_MLKEM768, GROUP_X25519_KYBER768, 0x9999]
     let kseed = test_seed(seed)
+    let kept: Option<KyberKey> = .None
     for g in groups {
         // Wrong lengths (0, 1, 31, 33, 64, 66, 96, 98, 1088, 1119, 1121).
         for bad_len in [0u64, 1, 31, 33, 64, 66, 96, 98, 1088, 1119, 1121] {
             let peer = Vec.filled<u8>(bad_len, (fuzz_prng(mut s) & 255).to_u8())
             let out = std.bytes.Bytes.new()
-            let r = try push_shared_secret(mut out, kseed, g, false, peer)
+            let r = try push_shared_secret(mut out, kseed, g, false, mut kept, peer)
             assert r.is_err()
         }
         // All-zero share of exact valid length (low-order X25519 point / invalid EC point).
         let exact_len: u64 = if g == GROUP_X25519 { 32 } else if g == GROUP_P256 { 65 } else if g == GROUP_P384 { 97 } else if g == GROUP_X25519_MLKEM768 || g == GROUP_X25519_KYBER768 { 32 + KYBER_CIPHERTEXT_LEN } else { 32 }
         let zero_peer = Vec.filled<u8>(exact_len, 0)
         let out = std.bytes.Bytes.new()
-        assert (try push_shared_secret(mut out, kseed, g, false, zero_peer)).is_err()
+        assert (try push_shared_secret(mut out, kseed, g, false, mut kept, zero_peer)).is_err()
         // Random share of exact valid length: never traps.
         let rand_peer: Vec<u8> = [(fuzz_prng(mut s) & 255).to_u8() for _ in 0..exact_len]
         let out2 = std.bytes.Bytes.new()
-        let _ = try push_shared_secret(mut out2, kseed, g, true, rand_peer)
+        let _ = try push_shared_secret(mut out2, kseed, g, true, mut kept, rand_peer)
     }
 }

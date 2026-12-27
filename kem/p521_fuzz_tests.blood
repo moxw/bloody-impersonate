@@ -396,7 +396,8 @@ test "P-521 scalar multiplication satisfies (a+b)G = aG + bG, commutativity, dou
         let r = try p521_shared_into(a, bad, mut out_s)
         if r.is_ok() { assert p521_point_valid(bad) }
         let sh = std.bytes.Bytes.new()
-        let r2 = try push_shared_secret(mut sh, test_seed(seed), GROUP_P521, false, bad)
+        let kept: Option<KyberKey> = .None
+        let r2 = try push_shared_secret(mut sh, test_seed(seed), GROUP_P521, false, mut kept, bad)
         if r2.is_ok() { assert p521_point_valid(bad) }
     }
 }

@@ -62,7 +62,9 @@ priv fn push_protocols(mut out: std.bytes.Bytes, names: Vec<str>) {
 /// `seed` gives every random byte and private key: see `hello/seed.blood`. An IP literal is not a
 /// server name (RFC 6066 §3), so the extension is left out for one, as browsers do.
 pub fn HelloSpec.write_into(spec: HelloSpec, host: str, seed: [u8; 32], mut out: std.bytes.Bytes) fails { HelloError } {
-    write_hello(spec, host, seed, HelloRetry { group: .None, cookie: [] }, .None, "", "", "", mut out)?
+    let kept: Option<KyberKey> = .None
+    defer { wipe_kyber(mut kept) }
+    write_hello(spec, host, seed, HelloRetry { group: .None, cookie: [] }, .None, "", "", "", mut kept, mut out)?
 }
 
 /// Like `write_into`, offering `ticket` as a trailing `pre_shared_key` (TLS 1.3, RFC 8446
@@ -72,24 +74,27 @@ pub fn HelloSpec.write_resumed_into(
     spec: HelloSpec, host: str, seed: [u8; 32], ticket: Ticket, now: std.time.Timestamp, mut out: std.bytes.Bytes,
 ) fails { HelloError } {
     let name: tls.ServerName = try { tls.ServerName.parse(host)? } catch { tls.BadServerName { .. } => fail .BadServerName }
+    let kept: Option<KyberKey> = .None
+    defer { wipe_kyber(mut kept) }
     if ticket_usable(ticket, spec, name, now) {
         if ticket.version == TLS_1_2 {
-            write_hello(spec, host, seed, HelloRetry { group: .None, cookie: [] }, .None, ticket.bytes.view_of(), "", "", mut out)?
+            write_hello(spec, host, seed, HelloRetry { group: .None, cookie: [] }, .None, ticket.bytes.view_of(), "", "", mut kept, mut out)?
         } else {
             let hash = ticket.suite.hash()
             let offer = PskOffer { hash, age: ticket_obfuscated_age(ticket, now) }
-            write_hello(spec, host, seed, HelloRetry { group: .None, cookie: [] }, .Some(offer), ticket.bytes.view_of(), ticket.psk.view_range(0, hash.len()), "", mut out)?
+            write_hello(spec, host, seed, HelloRetry { group: .None, cookie: [] }, .Some(offer), ticket.bytes.view_of(), ticket.psk.view_range(0, hash.len()), "", mut kept, mut out)?
         }
     } else {
-        write_hello(spec, host, seed, HelloRetry { group: .None, cookie: [] }, .None, "", "", "", mut out)?
+        write_hello(spec, host, seed, HelloRetry { group: .None, cookie: [] }, .None, "", "", "", mut kept, mut out)?
     }
 }
 
 /// Appends a first or second ClientHello. The second repeats the first but for its key share, when
-/// one was asked for, its cookie, and its updated `pre_shared_key` binder over `prefix`.
+/// one was asked for, its cookie, and its updated `pre_shared_key` binder over `prefix`. A hybrid
+/// share's ML-KEM key is left in `kept`.
 priv fn write_hello(
     spec: HelloSpec, host: str, seed: [u8; 32], retry: HelloRetry,
-    psk: Option<PskOffer>, ticket_bytes: [u8], ticket_psk: [u8], prefix: [u8], mut out: std.bytes.Bytes,
+    psk: Option<PskOffer>, ticket_bytes: [u8], ticket_psk: [u8], prefix: [u8], mut kept: Option<KyberKey>, mut out: std.bytes.Bytes,
 ) fails { HelloError } {
     let name: tls.ServerName = try { tls.ServerName.parse(host)? } catch { tls.BadServerName { .. } => fail .BadServerName }
     let grease = draw_grease(seed)
@@ -138,7 +143,7 @@ priv fn write_hello(
                 out.push_u16_be(ticket_bytes.len.to_u16())
                 out.push_bytes(ticket_bytes)
             }
-            _ => push_ext(mut out, e, seed, grease, retry)?
+            _ => push_ext(mut out, e, seed, grease, retry, mut kept)?
         }
     }
     if !cookied { push_cookie(mut out, retry.cookie) }
@@ -209,7 +214,7 @@ priv fn push_padding(mut out: std.bytes.Bytes, start: u64, extra: u64) {
 }
 
 /// Appends one extension whose body does not depend on what surrounds it.
-priv fn push_ext(mut out: std.bytes.Bytes, e: HelloExt, seed: [u8; 32], grease: GreaseSet, retry: HelloRetry) fails { HelloError } {
+priv fn push_ext(mut out: std.bytes.Bytes, e: HelloExt, seed: [u8; 32], grease: GreaseSet, retry: HelloRetry, mut kept: Option<KyberKey>) fails { HelloError } {
     out.push_u16_be(e.code())
     let body = open_len(mut out, 2)
     match e {
@@ -225,14 +230,14 @@ priv fn push_ext(mut out: std.bytes.Bytes, e: HelloExt, seed: [u8; 32], grease: 
         .KeyShare { groups, reuse_x25519 } => {
             let shares = open_len(mut out, 2)
             if retry.group is .Some(asked) {
-                push_share(mut out, seed, asked, reuse_x25519)?
+                push_share(mut out, seed, asked, reuse_x25519, mut kept)?
             } else {
                 for g in groups {
                     if g == GREASE {
                         out.push_u16_be(grease.group)
                         out.push_bytes(b"\x00\x01\x00")
                     } else {
-                        push_share(mut out, seed, g, reuse_x25519)?
+                        push_share(mut out, seed, g, reuse_x25519, mut kept)?
                     }
                 }
             }

@@ -61,7 +61,7 @@ priv const KY_ROW_ZETAS_INVERSE: [i16; 112] = [
 pub struct KyberKey {
     priv kind: KyberKind
     /// The secret vector, in the NTT domain.
-    priv s: [i16; 768]
+    priv s: Vec<i16>
     /// The public matrix `public` ends with the seed of, for the encryption `open_into` repeats.
     priv matrix: Vec<i16>
     priv public: Vec<u8>
@@ -327,10 +327,11 @@ pub fn KyberKey.from_seed(kind: KyberKind, d: [u8; 32], z: [u8; 32]) -> KyberKey
     input[32] = KY_K.to_u8()
     let g: [u8; 64] = [0; 64]
     std.crypto.sha3_512_into(input[0..if kind is .MlKem768 { 33u64 } else { 32u64 }], mut g)
-    let s: [i16; 768] = [0; 768]
+    // On the heap, so that moving the key leaves no copies of it behind.
+    let s = Vec.filled<i16>(256 * KY_K, 0)
     for i in 0u64..KY_K {
-        ky_noise(g[32..64], i.to_u8(), mut s[256 * i..256 * i + 256])
-        ky_ntt(mut s[256 * i..256 * i + 256])
+        ky_noise(g[32..64], i.to_u8(), mut s.items.slice_mut(256 * i, 256 * i + 256))
+        ky_ntt(mut s.items.slice_mut(256 * i, 256 * i + 256))
     }
     let matrix = ky_matrix(g[0..32])
     let public = std.bytes.Bytes.with_capacity(KYBER_PUBLIC_LEN)
@@ -354,9 +355,7 @@ pub fn KyberKey.from_seed(kind: KyberKind, d: [u8; 32], z: [u8; 32]) -> KyberKey
     std.mem.volatile_zero(mut input)
     std.mem.volatile_zero(mut g)
     std.mem.volatile_zero_slice<i16>(mut noise)
-    let key = KyberKey { kind, s, matrix, public: public.into_vec(), z }
-    std.mem.volatile_zero_slice<i16>(mut s)
-    key
+    KyberKey { kind, s, matrix, public: public.into_vec(), z }
 }
 
 /// The encapsulation key, which goes in the ClientHello.
@@ -428,7 +427,7 @@ priv fn ky_encrypt_with(matrix: [i16], public: [u8], message: [u8], r: [u8], mut
 
 /// K-PKE.Decrypt (FIPS 203 Algorithm 15), writing the 32-byte message directly into `out`.
 @overflow(wrap)
-priv fn ky_decrypt_into(s: [i16; 768], ciphertext: [u8], mut out: [u8]) requires ciphertext.len == KYBER_CIPHERTEXT_LEN && out.len == 32 {
+priv fn ky_decrypt_into(s: [i16], ciphertext: [u8], mut out: [u8]) requires s.len == 768 && ciphertext.len == KYBER_CIPHERTEXT_LEN && out.len == 32 {
     let u: [i16; 256] = [0; 256]
     let product: [i16; 256] = [0; 256]
     for i in 0u64..KY_K {
