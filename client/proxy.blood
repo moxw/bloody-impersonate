@@ -519,13 +519,7 @@ priv fn open_tunnel(
 ) -> (std.os.Fd, std.sys.Poller) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
     let tx = std.bytes.Bytes.new()
     let tunnel = try { ProxyTunnel.start(proxy, target, user_agent, mut tx)? } catch { error => fail .Proxy { error } }
-    let fd = dial(proxy.host, proxy.port, deadline)?
-    let poller = try { watch(fd)? } catch {
-        error => {
-            std.sys.Net.close(move fd) ?? ()
-            fail .Io { error }
-        }
-    }
+    let (fd, poller) = dial(proxy.host, proxy.port, deadline)?
     let rx = std.bytes.Bytes.new()
     try {
         flush_fd(fd, mut poller, mut tx, deadline)?

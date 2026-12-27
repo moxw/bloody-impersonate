@@ -1,5 +1,5 @@
 /// One TLS connection over TCP: the only file here that touches a socket.
-/// Tests: client/conn_tests.blood.
+/// Tests: client/conn_tests.blood, client/conn_dial_tests.blood.
 namespace bloody_impersonate
 
 /// Why a connection could not be made or used.
@@ -60,8 +60,20 @@ priv fn is_localhost(host: str) -> bool {
     name == "localhost" || name.ends_with(".localhost")
 }
 
-/// Dials the first of the host's addresses that answers. Each gets an even part of the time left.
-priv fn dial(host: str, port: u16, deadline: u64) -> std.os.Fd needs { std.sys.Dns, std.sys.Net, std.sys.Clock } fails { ConnError } {
+/// How long an address has before the next one is tried beside it (RFC 8305 §5), and the least it has
+/// when the deadline leaves less.
+priv const NEXT_ADDR_NS: u64 = 250_000_000
+priv const NEXT_ADDR_MIN_NS: u64 = 10_000_000
+/// The most addresses dialed at once, so that a name with thousands cannot use up the descriptors.
+priv const MAX_DIALING: u64 = 16
+
+/// An address that has not answered yet. `at` is its place in the list, and its poll token.
+priv struct Dialing { priv at: u64, priv fd: std.os.Fd }
+
+/// Dials the host's addresses, each a little after the one before, and keeps the first to connect.
+/// The socket does not block, and the poller watches it for reading.
+priv fn dial(host: str, port: u16, deadline: u64) -> (std.os.Fd, std.sys.Poller)
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
     let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
     let names: Vec<str> = if is_localhost(bare) {
         ["::1", "127.0.0.1"]
@@ -69,17 +81,131 @@ priv fn dial(host: str, port: u16, deadline: u64) -> std.os.Fd needs { std.sys.D
         try { std.sys.Dns.resolve(bare)? } catch { error => fail .Dns { error } }
     }
     let addrs = std.sys.SocketAddr.from_dns(names, port) ?? fail .Dns { error: .NotFound { host: bare } }
-    let last: ConnError = .Dns { error: .NotFound { host: bare } }
-    for i in 0u64..addrs.len() {
-        let ns = left_until(deadline)? / (addrs.len() - i)
-        let wait = std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() }
-        try {
-            return std.sys.Net.connect(addrs[i], .Some(wait))?
-        } catch {
-            error => last = if error.kind is .TimedOut { ConnError.TimedOut } else { ConnError.Io { error } }
+    if addrs.is_empty() { fail .Dns { error: .NotFound { host: bare } } }
+    let poller = try { std.sys.Poll.open()? } catch { error => fail .Io { error } }
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    let (won, addr) = dial_first(alternate_families(move addrs), mut poller, deadline)?
+    // Setting it up and closing the others took time too.
+    let fd = keep_dial(move won, mut poller, deadline, addr)?
+    (fd, poller)
+}
+
+/// The resolver's order, except that after its first choice the families take turns (RFC 8305 §4).
+priv fn alternate_families(move addrs: Vec<std.sys.SocketAddr>) -> Vec<std.sys.SocketAddr> {
+    if addrs.len() < 3 { return addrs }
+    let first = addrs[0].family()
+    let same: Vec<std.sys.SocketAddr> = [a for a in addrs if a.family() == first]
+    let other: Vec<std.sys.SocketAddr> = [a for a in addrs if a.family() != first]
+    let out: Vec<std.sys.SocketAddr> = Vec.with_capacity(addrs.len())
+    for i in 0u64..std.num.max(same.len(), other.len()) {
+        if i < same.len() { out.push(same[i]) }
+        if i < other.len() { out.push(other[i]) }
+    }
+    out
+}
+
+/// Leaves `poller` watching nothing but the socket it answers with. All others are closed.
+priv fn dial_first(addrs: Vec<std.sys.SocketAddr>, mut poller: std.sys.Poller, deadline: u64) -> (Dialing, std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    let going = Vec.new_linear<Dialing>()
+    defer { Vec.drain_with(move going) { move d => hang_up(move d, mut poller) } }
+    let events: Vec<std.sys.PollEvent> = []
+    let last = ConnError.TimedOut
+    let next: u64 = 0
+    // Zero: at once, as after a failure, without the 10 ms RFC 8305 §5 leaves between two.
+    let next_at: u64 = 0
+    loop {
+        if next == addrs.len() && going.is_empty_linear() { fail last }
+        let now = still_wanted(deadline, addrs[next.saturating_sub(1)])?
+        if next < addrs.len() && now >= next_at {
+            let at = next
+            next += 1
+            // An even part of the time left, if that is less, or a short deadline would hide the last ones.
+            let step = std.num.clamp((deadline - now) / (addrs.len() - at), NEXT_ADDR_MIN_NS, NEXT_ADDR_NS)
+            next_at = now + std.num.min(step, deadline - now)
+            if going.len_linear() == MAX_DIALING {
+                if going.try_remove(0) is .Some(oldest) { hang_up(move oldest, mut poller) }
+            }
+            let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try std.sys.Net.connect_start(addrs[at])
+            let (fd, connected) = match move started {
+                .Ok(.Connected { fd }) => (fd, true)
+                .Ok(.InProgress { fd }) => (fd, false)
+                .Err(error) => {
+                    last = dial_error(error, addrs[at])
+                    next_at = 0
+                    continue
+                }
+            }
+            let token = std.sys.Token { raw: if connected { 0u64 } else { at } }
+            let interest = std.sys.Interest.of(if connected { .Readable } else { .Writable })
+            let watched: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(mut poller, fd.borrow(), token, interest)
+            if watched is .Err(error) {
+                last = dial_error(error, addrs[at])
+                next_at = 0
+                std.sys.Net.close(move fd) ?? ()
+                continue
+            }
+            if connected { return (Dialing { at, fd }, addrs[at]) }
+            going.push_linear(Dialing { at, fd })
+        }
+        let until = if next < addrs.len() { std.num.min(deadline, next_at) } else { deadline }
+        // Making a socket takes time too.
+        let left = until.saturating_sub(std.sys.Clock.now())
+        try { let _ = std.sys.Poll.wait(mut poller, mut events, .Some(left))? } catch { error => fail .Io { error } }
+        let _ = still_wanted(deadline, addrs[next - 1])?
+        for e in events {
+            for i in 0u64..going.len_linear() {
+                if going.view_linear()[i].at != e.token.raw { continue }
+                if going.try_remove(i) is .Some(d) {
+                    let ended: Result<(), std.sys.IoError> = try {
+                        std.sys.Net.connect_finish(d.fd)?
+                        std.sys.Poll.modify_fd(mut poller, d.fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+                    }
+                    if ended is .Err(error) {
+                        last = dial_error(error, addrs[d.at])
+                        next_at = 0
+                        hang_up(move d, mut poller)
+                    } else {
+                        let at = d.at
+                        return (d, addrs[at])
+                    }
+                }
+                break
+            }
         }
     }
-    fail last
+}
+
+/// The time, unless it is up or the task was cancelled while it dialed `addr`. A wait does not say that
+/// it was, and can find a socket ready all the same.
+priv fn still_wanted(deadline: u64, addr: std.sys.SocketAddr) -> u64 needs { std.sys.Clock } fails { ConnError } {
+    if std.tasks.scope_cancelled() { fail .Io { error: std.sys.io_of(std.os.ECANCELED, addr.text()) } }
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .TimedOut }
+    now
+}
+
+/// The socket of a dial that connected, if it did in time.
+priv fn keep_dial(move d: Dialing, mut poller: std.sys.Poller, deadline: u64, addr: std.sys.SocketAddr) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    try { let _ = still_wanted(deadline, addr)? } catch {
+        error => {
+            hang_up(move d, mut poller)
+            fail error
+        }
+    }
+    let Dialing { fd, .. } = d
+    fd
+}
+
+priv fn hang_up(move d: Dialing, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let Dialing { fd, .. } = d
+    std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+    std.sys.Net.close(move fd) ?? ()
+}
+
+priv fn dial_error(error: std.sys.IoError, addr: std.sys.SocketAddr) -> ConnError {
+    if error.kind is .TimedOut { .TimedOut } else { .Io { error: std.sys.IoError { kind: error.kind, path: addr.text() } } }
 }
 
 /// What a connection may use besides its server.
@@ -104,14 +230,7 @@ pub fn Conn.open(move spec: HelloSpec, host: str, port: u16, roots: tls.TrustSto
     let (fd, poller) = if proxy is .Some(p) {
         dial_via_proxy(p, host, port, user_agent, deadline)?
     } else {
-        let fd = dial(host, port, deadline)?
-        let poller = try { watch(fd)? } catch {
-            error => {
-                std.sys.Net.close(move fd) ?? ()
-                fail .Io { error }
-            }
-        }
-        (fd, poller)
+        dial(host, port, deadline)?
     }
     let client = try {
         match move std.mem.replace(mut offered, .None) {
@@ -143,13 +262,6 @@ pub fn Conn.open(move spec: HelloSpec, host: str, port: u16, roots: tls.TrustSto
         }
     }
     c
-}
-
-priv fn watch(fd: std.os.Fd) -> std.sys.Poller needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    std.sys.Net.set_nonblocking(fd, true)?
-    let p = std.sys.Poll.open()?
-    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
-    p
 }
 
 /// The protocol the server chose from ALPN.

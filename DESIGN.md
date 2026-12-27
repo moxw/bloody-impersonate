@@ -33,7 +33,7 @@ Blood's cryptography is pre-alpha and unaudited, and so is ours. That is accepte
 | Cookies | `http.CookieJar`: public. Reads `SameSite` but leaves applying it to the caller | Use it; `session/session.blood` applies `SameSite` as each browser does |
 | Body decompression | gzip, deflate and Zstandard in the client, no Brotli | `std.compress`, `pkg/brotli`. Neither decodes deflate or Brotli piece by piece, so streams use `session/deflate.blood` and `session/brotli.blood`, except for a short body that comes whole |
 | Proxies | None | HTTP CONNECT and SOCKS5 |
-| IPv6 | The dialer is IPv4 only | Dial both |
+| IPv6 | The dialer is IPv4 only | Dial both, the next address beside a slow one (RFC 8305) |
 
 ## Shape
 
