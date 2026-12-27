@@ -59,15 +59,16 @@ See [DESIGN.md](DESIGN.md) for how it works and what is missing.
 
 ## Speed
 
-CPU time per request, next to libcurl-impersonate 2.5.0. Lower is better:
+Next to libcurl-impersonate 2.5.0, per request. Lower is better:
 
-| Request | curl-impersonate | this library |
-|---|---|---|
-| 1 KB on an open connection | 53 µs | **23 µs** |
-| 1 KB on a new connection | **641 µs** | 729 µs |
-| 100 MB download | about the same | about the same |
+| Request | CPU: curl-impersonate | CPU: this library | Time: curl-impersonate | Time: this library |
+|---|---|---|---|---|
+| 1 KB on an open connection | 64 µs | **28 µs** | 118 µs | **79 µs** |
+| 1 KB on a new connection | 766 µs | **417 µs** | 1,110 µs | **790 µs** |
+| 100 KB on an open connection | 175 µs | **119 µs** | 263 µs | **221 µs** |
+| 100 MB download | 84 ms | **77 ms** | **107 ms** | 126 ms |
 
-Both sent the same Chrome 154 request over HTTP/2 and TLS 1.3 (AES-128-GCM, X25519MLKEM768) to nginx on the same machine, a Ryzen 7 5800X, and both checked the certificate. The small-request rows are medians. Measured on 2026-12-26 with a release build; over a real network, waiting on the server hides most of this.
+Both sent the same Chrome 154 request over HTTP/2 and TLS 1.3 (AES-128-GCM, X25519MLKEM768) to nginx on the same machine, a Ryzen 7 5800X, and both checked the certificate. These are medians of 24 to 36 runs taken in turn on 2026-12-27, with a release build from Blood v0.0.24 and other work running on the machine. Over a real network, waiting on the server hides most of this.
 
 ## Profiles
 
@@ -134,7 +135,7 @@ hello.ja4()?   // t13d1516h2_...
 
 ## Develop
 
-Needs Blood v0.0.23.
+Needs Blood v0.0.24.
 
 ```sh
 blood test

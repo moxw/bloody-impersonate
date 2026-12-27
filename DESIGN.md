@@ -4,11 +4,11 @@ A pure-Blood HTTPS client whose TLS ClientHello and HTTP/2 opening are the ones 
 
 Blood's cryptography is pre-alpha and unaudited, and so is ours. That is accepted for this project; the README says so.
 
-## What Blood v0.0.23 gives us
+## What Blood v0.0.24 gives us
 
 `pkg/tls` seals its ClientHello and its state machine, but exports the parts underneath. So this package writes its own handshake on those parts, with no fork and no vendored copy.
 
-| Need | Blood v0.0.23 | What we do |
+| Need | Blood v0.0.24 | What we do |
 |---|---|---|
 | Record protection | `tls.HalfConn`, `record_frame`, `push_plain_record`: public | Use it |
 | Key schedule | `tls.KeySchedule` is public, but takes a 32-byte secret only | Own schedule over the public `hkdf_extract` and `derive_secret`, since a hybrid secret is 64 bytes |
@@ -49,7 +49,7 @@ H2Spec ─────> H2Client  (bytes in, bytes out) ──────┤
 ```
 
 - **A spec is data.** `HelloSpec` lists suites and extensions in wire order. A new browser version is a new list, not new code.
-- **One seed per connection.** Every random byte and private key comes from 32 random bytes by label (`hello/seed.blood`). Hellos replay in tests, and private keys are derived again instead of stored.
+- **One seed per connection.** Every random byte and private key comes from 32 random bytes by label (`hello/seed.blood`). Hellos replay in tests, and private keys are derived again instead of stored. The one exception is the ML-KEM key, kept from the hello until the server answers and then wiped, since making it twice is slow.
 - **Sans-I/O.** The handshake takes bytes and returns bytes. Sockets live in one file at the edge.
 - **Fail closed.** Whatever a hello offers but we can't finish (CBC suites, P-521 signatures) ends in a named error. Certificates are always verified.
 
