@@ -127,7 +127,7 @@ priv fn close_link(move l: Link) needs { std.sys.Net, std.sys.Poll } {
 priv fn link_is_live(mut l: Link) -> bool needs { std.sys.Net, std.sys.Clock } {
     if !l.usable || !(l.conn.read_ready(mut l.rx) ?? false) { return false }
     // Over HTTP/1.1 nobody speaks out of turn, not even half a record.
-    let .Some(h2) = std.mem.replace(mut l.h2, .None) else { return l.rx.is_empty() && l.conn.rx.is_empty() }
+    let .Some(h2) = std.mem.replace(mut l.h2, .None) else { return l.rx.is_empty() && l.conn.rx_at == l.conn.rx.len() }
     let _ = h2.advance(mut l.rx, mut l.tx) ?? return false
     let ready = h2.ready()
     l.h2 = .Some(h2)
@@ -210,23 +210,27 @@ priv fn link_open_head(mut l: Link, f: HeaderFacts, move headers: Vec<Header>, b
     }
 }
 
+/// Whether the server closed or reset the connection.
+priv fn hung_up(error: ConnError) -> bool {
+    error is .Io { error: std.sys.IoError { kind, .. } } && http.internal.io_kind_is_peer_closed(kind)
+}
+
 /// What a server that hung up on a request had answered before that. Fails with `error` if it had not.
 priv fn answer_before_hangup(mut l: Link, mut reply: H1Reply, move error: ConnError) -> (u16, Vec<Header>)
     needs { std.sys.Net, std.sys.Clock } fails { Lost } {
-    // Still all of the first step: nothing went out, and whatever came is no answer to it.
-    let unsent = !l.tx.is_empty() && l.conn.tx.len() >= l.tx.len()
+    // Until the first step is out, the server may have seen no request: what came could be about anything.
+    let asked = l.tx.is_empty()
     // Part of the request is lost, so what is left of it must never go out, whatever becomes of the socket.
     l.conn.mute = true
     l.tx.clear()
-    let hung_up = error is .Io { error: std.sys.IoError { kind, .. } } && http.internal.io_kind_is_peer_closed(kind)
-    if unsent || !hung_up { fail lost_conn(move error) }
+    if !asked || !hung_up(error) { fail lost_conn(move error) }
     // All that will ever come has come.
     let open = true
     while open {
         let had = l.rx.len()
         try { open = l.conn.read_ready(mut l.rx)? } catch {
             bad => {
-                if bad is .Tls { .. } { fail lost_conn(move bad) }
+                if !hung_up(bad) { fail lost_conn(move bad) }
                 // A reset can follow the answer.
                 open = false
                 l.rx.push_bytes(l.conn.plain)

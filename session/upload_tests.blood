@@ -129,7 +129,7 @@ priv fn upload_link(u: UploadCase) -> Link needs { std.sys.Net, std.sys.Poll } f
         }
     }
     let conn = Conn {
-        fd, poller, tls: client, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(),
+        fd, poller, tls: client, rx: std.bytes.Bytes.new(), rx_at: 0, tx: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(),
         events: [], empty_roots: tls.TrustStore.new(), peer_closed: false,
     }
     Link { to: "", conn, h2: .None, is_h2: false, usable: true, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
@@ -245,11 +245,11 @@ priv layer QuietNet: std.sys.Net needs { std.sys.Net, Wire } {
     ..
 }
 
-/// Like `WireNet`, but reports a reset once the answer is read.
-priv layer ResetNet: std.sys.Net needs { std.sys.Net, Wire } {
+/// Like `WireNet`, but reading fails with `code` once the answer is read.
+priv layer FailingNet(code: i32): std.sys.Net needs { std.sys.Net, Wire } {
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
         let got = Wire.read()
-        if got.is_empty() { fail std.sys.io_of(std.os.ECONNRESET, "") }
+        if got.is_empty() { fail std.sys.io_of(code, "") }
         into.push_bytes(got)
         got.len()
     }
@@ -310,18 +310,23 @@ priv const HUNG_UP: str = "RequestError.Connection { error: ConnError.Io { error
 test "an answer that came before the server hung up on an upload is taken" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, WireStore, WireNet, WirePoll } {
         let whole = sealed_answer(["HTTP/1.1 413 L\r\nContent-Length: 3\r\n\r\nbig"])
-        // In the first step, and in the second. Though the answer says nothing of closing, the connection is spent.
-        for cut in [100_000u64, 300_000] {
-            Wire.set(std.u64.MAX, 0, cut)
-            assert turned_down(whole, "")? == "413 big"
-            provide { ResetNet } {
-                Wire.set(std.u64.MAX, 0, cut)
-                assert turned_down(whole, "")? == "413 big"
+        // Though the answer says nothing of closing, the connection is spent.
+        Wire.set(std.u64.MAX, 0, 300_000)
+        assert turned_down(whole, "")? == "413 big"
+        for (code, told) in [
+            (std.os.ECONNRESET, "413 big")
+            (std.os.ECANCELED, "RequestError.Connection { error: ConnError.Io { error: Operation canceled } }")
+        ] {
+            provide { FailingNet(code) } {
+                Wire.set(std.u64.MAX, 0, 300_000)
+                assert turned_down(whole, "")? == told
             }
         }
-        // Before any of the request went out it answers something else.
-        Wire.set(std.u64.MAX, 0, 0)
-        assert turned_down(whole, "")? == HUNG_UP
+        // Too little of the request went out to say what this answers.
+        for cut in [0u64, 23, 100_000] {
+            Wire.set(std.u64.MAX, 0, cut)
+            assert turned_down(whole, "")? == HUNG_UP
+        }
         let bad = whole.clone()
         let byte = bad.slice_mut(6, 7)
         byte[0] = byte[0] ^ 1
