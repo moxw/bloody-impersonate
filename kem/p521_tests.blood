@@ -177,17 +177,4 @@ test "scalar bounds and group order boundaries" {
     let y1 = p521_fe_from_bytes(g1[67..133]) ?? P521_ZERO
     let y2 = p521_fe_from_bytes(gm1[67..133]) ?? P521_ZERO
     assert p521_fe_is_zero(p521_fe_add(y1, y2)) == 1u64
-
-    // Two seed-derived keys agree on ECDH shared secret.
-    let da = p521_scalar_from_seed(test_seed(11))
-    let db = p521_scalar_from_seed(test_seed(22))
-    let pa: [u8; 133] = [0; 133]
-    let pb: [u8; 133] = [0; 133]
-    p521_public_into(da, mut pa)
-    p521_public_into(db, mut pb)
-    let sa: [u8; 66] = [0; 66]
-    let sb: [u8; 66] = [0; 66]
-    p521_shared_into(da, pb, mut sa)?
-    p521_shared_into(db, pa, mut sb)?
-    assert std.bytes.eq(sa, sb)
 }

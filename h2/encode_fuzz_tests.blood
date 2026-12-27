@@ -166,5 +166,4 @@ test "H2Opening.parse never traps on mutated or random openings" (seed: u64) {
             let _ = o.akamai()
         }
     }
-    assert true
 }

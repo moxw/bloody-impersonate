@@ -479,14 +479,17 @@ priv fn run_stalled_client(port: u16, pki: TestPki, sink: std.sync.Sink<u64>) ->
     needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     // The server waits for this, so it must be sent however the client ends.
     defer { let _ = sink.send(1) }
-    let s = Session.with_roots(SessionOptions { timeout_ms: 1000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return false
+    let s = Session.with_roots(SessionOptions { timeout_ms: 8000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return false
     defer { s.close() }
     let r = s.open(Request { url: "https://$HOST:$port/stall" }) ?? return false
+    let kept = r.timeout_ms == 8000
     let buf = std.bytes.Bytes.new()
     let first = r.read(mut buf) ?? false
+    // Only the read that stalls is on a short clock: a slow machine may take its time over the rest.
+    r.timeout_ms = 100
     let second: Result<bool, RequestError> = try r.read(mut buf)
     r.close(mut s)
-    first && std.bytes.eq(buf.view_of(), "hi") && second == .Err(RequestError.Connection { error: .TimedOut })
+    kept && first && std.bytes.eq(buf.view_of(), "hi") && second == .Err(RequestError.Connection { error: .TimedOut })
 }
 
 test "a stalled stream read fails with TimedOut over both HTTP/2 and HTTP/1.1" {

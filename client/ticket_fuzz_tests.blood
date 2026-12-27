@@ -3,26 +3,12 @@
 /// Tests: client/ticket.blood, client/flight.blood, client/tls.blood, hello/write.blood.
 namespace bloody_impersonate
 
-/// Helper to build a valid NewSessionTicket message for fuzzing mutations.
-priv fn fuzz_nst_msg(lifetime: u32, age_add: u32, nonce: [u8], ticket: [u8], exts: [u8]) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    out.push_byte(HS_NEW_SESSION_TICKET)
-    let m = open_len(mut out, 3)
-    out.push_u32_be(lifetime)
-    out.push_u32_be(age_add)
-    let nl = open_len(mut out, 1); out.push_bytes(nonce); close_len(mut out, nl, 1)
-    let tl = open_len(mut out, 2); out.push_bytes(ticket); close_len(mut out, tl, 2)
-    let el = open_len(mut out, 2); out.push_bytes(exts); close_len(mut out, el, 2)
-    close_len(mut out, m, 3)
-    out.into_vec()
-}
-
 test "read_new_session_ticket and on_new_session_ticket never trap and enforce RFC 8446 rules" (seed: u64) {
     let s = seed ^ 0xd1b54a32d192ed03
     if s == 0 { s = 1 }
-    let base_plain = fuzz_nst_msg(3600, 0x11223344, b"\x00\x01", b"opaque-ticket-data", b"")
-    let base_early = fuzz_nst_msg(3600, 0x11223344, b"\x00", b"opaque", b"\x00\x2a\x00\x04\x00\x00\x40\x00")
-    let base_unk = fuzz_nst_msg(7200, 0x55667788, b"", b"tok", b"\xfe\xed\x00\x03abc")
+    let base_plain = build_nst(3600, 0x11223344, b"\x00\x01", b"opaque-ticket-data", b"")
+    let base_early = build_nst(3600, 0x11223344, b"\x00", b"opaque", b"\x00\x2a\x00\x04\x00\x00\x40\x00")
+    let base_unk = build_nst(7200, 0x55667788, b"", b"tok", b"\xfe\xed\x00\x03abc")
 
     // 1. Mutated and random NewSessionTicket messages never trap in read_new_session_ticket.
     for _ in 0u64..40 {
@@ -49,14 +35,14 @@ test "read_new_session_ticket and on_new_session_ticket never trap and enforce R
         ext.push_u16_be(bad_code)
         ext.push_u16_be(2)
         ext.push_u16_be(0)
-        let msg = fuzz_nst_msg(600, 1, b"\x01", b"t", ext)
+        let msg = build_nst(600, 1, b"\x01", b"t", ext)
         let r: Option<NewSessionTicketParts> = try read_new_session_ticket(msg)
         assert r is .None
     }
     // Duplicate extension (even unknown or early_data) must fail.
-    let r_dup1: Option<NewSessionTicketParts> = try read_new_session_ticket(fuzz_nst_msg(600, 1, b"\x01", b"t", b"\xfe\x00\x00\x00\xfe\x00\x00\x00"))
+    let r_dup1: Option<NewSessionTicketParts> = try read_new_session_ticket(build_nst(600, 1, b"\x01", b"t", b"\xfe\x00\x00\x00\xfe\x00\x00\x00"))
     assert r_dup1 is .None
-    let r_dup2: Option<NewSessionTicketParts> = try read_new_session_ticket(fuzz_nst_msg(600, 1, b"\x01", b"t", b"\x00\x2a\x00\x04\x00\x00\x00\x01\x00\x2a\x00\x04\x00\x00\x00\x01"))
+    let r_dup2: Option<NewSessionTicketParts> = try read_new_session_ticket(build_nst(600, 1, b"\x01", b"t", b"\x00\x2a\x00\x04\x00\x00\x00\x01\x00\x2a\x00\x04\x00\x00\x00\x01"))
     assert r_dup2 is .None
     // early_data with length != 4 must fail.
     for bad_ed_len in [0u64, 1, 2, 3, 5, 8] {
@@ -64,11 +50,11 @@ test "read_new_session_ticket and on_new_session_ticket never trap and enforce R
         ext.push_u16_be(EXT_EARLY_DATA)
         ext.push_u16_be(bad_ed_len.to_u16())
         for _ in 0..bad_ed_len { ext.push_byte(0) }
-        let r_ed: Option<NewSessionTicketParts> = try read_new_session_ticket(fuzz_nst_msg(600, 1, b"\x01", b"t", ext))
+        let r_ed: Option<NewSessionTicketParts> = try read_new_session_ticket(build_nst(600, 1, b"\x01", b"t", ext))
         assert r_ed is .None
     }
     // Empty ticket (len 0) must fail.
-    let r_empty: Option<NewSessionTicketParts> = try read_new_session_ticket(fuzz_nst_msg(600, 1, b"\x01", b"", b""))
+    let r_empty: Option<NewSessionTicketParts> = try read_new_session_ticket(build_nst(600, 1, b"\x01", b"", b""))
     assert r_empty is .None
 
     // 3. Deliver mutated NSTs over an active encrypted TLS 1.3 connection; client never traps,
@@ -95,12 +81,12 @@ test "read_new_session_ticket and on_new_session_ticket never trap and enforce R
                 let nonce: Vec<u8> = [(fuzz_prng(mut s) & 255).to_u8() for _ in 0..nlen]
                 let tlen = 1 + fuzz_prng(mut s) % 256
                 let tbytes: Vec<u8> = [(fuzz_prng(mut s) & 255).to_u8() for _ in 0..tlen]
-                let nst = fuzz_nst_msg(lt, (fuzz_prng(mut s) & 0xffff_ffff).to_u32(), nonce, tbytes, b"\xfe\x01\x00\x02hi")
+                let nst = build_nst(lt, (fuzz_prng(mut s) & 0xffff_ffff).to_u32(), nonce, tbytes, b"\xfe\x01\x00\x02hi")
                 srv.seal(.Handshake, nst, mut rx)
             }
         } else if mode == 1 {
             // Exact boundary ticket lengths: 16384 (kept) and 16385 (silently dropped, valid wire).
-            let exact = fuzz_nst_msg(600, 1, b"\x01", Vec.filled<u8>(TICKET_MAX_LEN, 0x55), b"")
+            let exact = build_nst(600, 1, b"\x01", Vec.filled<u8>(TICKET_MAX_LEN, 0x55), b"")
             srv.seal(.Handshake, exact.view_of()[0..16000], mut rx)
             srv.seal(.Handshake, exact.view_of()[16000..exact.len()], mut rx)
         } else if mode == 2 {
@@ -113,12 +99,12 @@ test "read_new_session_ticket and on_new_session_ticket never trap and enforce R
             if framed.len() <= 16384 { srv.seal(.Handshake, framed, mut rx) }
         } else if mode == 3 {
             // Forbidden extension inside encrypted NST -> must fail.
-            let msg = fuzz_nst_msg(600, 1, b"\x01", b"t", b"\x00\x29\x00\x02\x00\x00")
+            let msg = build_nst(600, 1, b"\x01", b"t", b"\x00\x29\x00\x02\x00\x00")
             srv.seal(.Handshake, msg, mut rx)
         } else {
             // Two valid NSTs split across arbitrary record boundaries.
-            let a = fuzz_nst_msg(600, 1, b"\x01", b"ticketA", b"")
-            let b = fuzz_nst_msg(600, 2, b"\x02", b"ticketB", b"")
+            let a = build_nst(600, 1, b"\x01", b"ticketA", b"")
+            let b = build_nst(600, 2, b"\x02", b"ticketB", b"")
             let combined = std.bytes.Bytes.new()
             combined.push_bytes(a)
             combined.push_bytes(b)
@@ -202,7 +188,6 @@ test "hostile ServerHello pre_shared_key answers and mutated OpenSSL resumption 
         let mode = fuzz_prng(mut s) % 8
         let suite_code: u16 = if t_suite is .Aes128GcmSha256 { 0x1301 } else { 0x1302 }
         let retry = false
-        let must_fail = true
         if mode == 0 {
             // Non-zero selected_identity (1..=65535).
             exts.push_bytes(sh_exts(true, .Some(1 + (fuzz_prng(mut s) % 65535).to_u16())).view_of()[6..])
@@ -240,7 +225,6 @@ test "hostile ServerHello pre_shared_key answers and mutated OpenSSL resumption 
             }
         } else {
             // Pure mutated ServerHello with pre_shared_key.
-            must_fail = false
             let base = synthetic_server_hello(kseed, suite_code, false, sh_exts(true, .Some(0)))
             let mutated = fuzz_mutate_bytes(base.view_of(), mut s)
             let rx_m = std.bytes.Bytes.new()
@@ -252,12 +236,8 @@ test "hostile ServerHello pre_shared_key answers and mutated OpenSSL resumption 
         }
         let sh_rec = synthetic_server_hello(kseed, suite_code, retry, exts)
         let res = try c.advance(roots, test_now(), mut sh_rec, mut std.bytes.Bytes.new(), mut tx)
-        if must_fail {
-            assert res.is_err()
-            assert_tls_stays_failed(mut c, roots, test_now())
-        } else if res.is_err() {
-            assert_tls_stays_failed(mut c, roots, test_now())
-        }
+        assert res.is_err()
+        assert_tls_stays_failed(mut c, roots, test_now())
         c.close(mut tx)
     }
 
@@ -277,13 +257,8 @@ test "hostile ServerHello pre_shared_key answers and mutated OpenSSL resumption 
     r_roots.insert_der(std.text.from_hex(second_rec.root)?)?
 
     // Unmutated replay split at random byte cuts must resume cleanly.
-    let t_good = Ticket {
-        host: t_orig.host.clone(), suite: t_orig.suite, alpn: t_orig.alpn.clone(),
-        lifetime: t_orig.lifetime, received: t_orig.received, name: t_orig.name.clone(),
-        trust: t_orig.trust, age_add: t_orig.age_add, bytes: t_orig.bytes.clone(), psk: t_orig.psk.clone(),
-    }
     let tx_g = std.bytes.Bytes.new()
-    let c_g = TlsClient.resume(second_rec.profile.hello(), second_rec.host, [second_rec.seed; 32], move t_good, r_roots, at2, mut tx_g)?
+    let c_g = TlsClient.resume(second_rec.profile.hello(), second_rec.host, [second_rec.seed; 32], move clone_ticket(t_orig), r_roots, at2, mut tx_g)?
     let rx_g = std.bytes.Bytes.new()
     let plain_g = std.bytes.Bytes.new()
     let at: u64 = 0
@@ -302,14 +277,9 @@ test "hostile ServerHello pre_shared_key answers and mutated OpenSSL resumption 
 
     // Mutated resumption replay never traps and stays failed on error.
     for _ in 0u64..6 {
-        let t_m = Ticket {
-            host: t_orig.host.clone(), suite: t_orig.suite, alpn: t_orig.alpn.clone(),
-            lifetime: t_orig.lifetime, received: t_orig.received, name: t_orig.name.clone(),
-            trust: t_orig.trust, age_add: t_orig.age_add, bytes: t_orig.bytes.clone(), psk: t_orig.psk.clone(),
-        }
         let mutated = fuzz_mutate_bytes(whole2.view_of(), mut s)
         let tx_m = std.bytes.Bytes.new()
-        let c_m = TlsClient.resume(second_rec.profile.hello(), second_rec.host, [second_rec.seed; 32], move t_m, r_roots, at2, mut tx_m)?
+        let c_m = TlsClient.resume(second_rec.profile.hello(), second_rec.host, [second_rec.seed; 32], move clone_ticket(t_orig), r_roots, at2, mut tx_m)?
         let rx_m = std.bytes.Bytes.new()
         rx_m.push_bytes(mutated)
         let res_m = try c_m.advance(r_roots, at2, mut rx_m, mut std.bytes.Bytes.new(), mut tx_m)

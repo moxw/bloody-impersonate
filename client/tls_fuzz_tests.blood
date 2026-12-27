@@ -78,7 +78,6 @@ test "server flight parsers never trap on mutated or random handshake messages" 
         let m_cv = fuzz_mutate_bytes(cv_base.view_of(), mut s)
         let _: Option<()> = try read_certificate_verify(m_cv, spec, pki.leaf, .None, .Sha256, "transcript")
     }
-    assert true
 }
 
 /// Captures just the first server flight (ServerHello .. Finished) and a fresh matching TlsClient.
@@ -191,7 +190,6 @@ test "TlsClient.advance never traps on mutated handshake records split at arbitr
         if res.is_err() || (res is .Ok(.PeerClosed)) { break }
     }
     c.close(mut tx)
-    assert true
 }
 
 /// Builds a connected client + a raw server `HalfConn` under the same application key so we can
@@ -234,58 +232,60 @@ priv fn connected_with_server_half(seed_n: u64) -> (TlsClient, tls.HalfConn, [u8
 test "TlsClient.advance refuses floods and protocol violations after handshake" (seed: u64) {
     let s = seed ^ 0x9b05688c2b3e6c1f
     if s == 0 { s = 1 }
-    let (c, srv, srv_secret, roots) = connected_with_server_half(seed)?
-    let rx = std.bytes.Bytes.new()
-    let plain = std.bytes.Bytes.new()
-    let tx = std.bytes.Bytes.new()
-    let attack = seed % 11
-    let must_fail = true
-    if attack == 0 {
-        // Flood of 34 NewSessionTickets.
-        for _ in 0u64..34 { srv.seal(.Handshake, b"\x04\x00\x00\x04\x00\x00\x00\x01", mut rx) }
-    } else if attack == 1 {
-        // Flood of 34 KeyUpdates (each rotating server key).
-        for _ in 0u64..34 {
-            let req: [u8; 5] = [HS_KEY_UPDATE, 0, 0, 1, (fuzz_prng(mut s) & 1).to_u8()]
-            srv.seal(.Handshake, req, mut rx)
-            update_secret(mut srv_secret, .Sha256)
-            install(mut srv, .Aes128GcmSha256, srv_secret)
-        }
-    } else if attack == 2 {
-        // Flood of 34 warning user_canceled alerts.
-        for _ in 0u64..34 { srv.seal(.Alert, b"\x01\x5a", mut rx) }
-    } else if attack == 3 {
-        // Flood of 34 empty ApplicationData records.
-        for _ in 0u64..34 { srv.seal(.ApplicationData, b"", mut rx) }
-    } else if attack == 4 {
-        // ChangeCipherSpec after Connected is forbidden (§5).
-        rx.push_bytes(b"\x14\x03\x03\x00\x01\x01")
-    } else if attack == 5 {
-        // Unencrypted Handshake record after keys are active.
-        tls.push_plain_record(.Handshake, TLS_1_2, b"\x04\x00\x00\x01\x00", mut rx)
-    } else if attack == 6 {
-        // Coalesced KeyUpdate + NewSessionTicket in one record (§5.1 key boundary).
-        srv.seal(.Handshake, b"\x18\x00\x00\x01\x00\x04\x00\x00\x01\x00", mut rx)
-    } else if attack == 7 {
-        // Warning alert other than user_canceled or close_notify is fatal (§6).
-        srv.seal(.Alert, b"\x01\x28", mut rx)
-    } else if attack == 8 {
-        // Unencrypted Alert record after keys are active.
-        tls.push_plain_record(.Alert, TLS_1_2, b"\x01\x00", mut rx)
-    } else if attack == 9 {
-        // Invalid alert level on close_notify (§6).
-        let bad_lvl: u8 = if fuzz_prng(mut s) % 2 == 0 { 0 } else { 99 }
-        srv.seal(.Alert, [bad_lvl, 0], mut rx)
-    } else {
-        // Invalid KeyUpdate payload (request_update = 2 or wrong length).
-        if fuzz_prng(mut s) % 2 == 0 {
-            srv.seal(.Handshake, b"\x18\x00\x00\x01\x02", mut rx)
+    // Two attacks a seed, so that the default 8 seeds make all 11.
+    for k in 0u64..2 {
+        let attack = (seed * 2 + k) % 11
+        let (c, srv, srv_secret, roots) = connected_with_server_half(seed)?
+        let rx = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        if attack == 0 {
+            // Flood of 34 NewSessionTickets.
+            for i in 0u32..34 { srv.seal(.Handshake, build_nst(600, i, b"\x01", b"t", ""), mut rx) }
+        } else if attack == 1 {
+            // Flood of 34 KeyUpdates (each rotating server key).
+            for _ in 0u64..34 {
+                let req: [u8; 5] = [HS_KEY_UPDATE, 0, 0, 1, (fuzz_prng(mut s) & 1).to_u8()]
+                srv.seal(.Handshake, req, mut rx)
+                update_secret(mut srv_secret, .Sha256)
+                install(mut srv, .Aes128GcmSha256, srv_secret)
+            }
+        } else if attack == 2 {
+            // Flood of 34 warning user_canceled alerts.
+            for _ in 0u64..34 { srv.seal(.Alert, b"\x01\x5a", mut rx) }
+        } else if attack == 3 {
+            // Flood of 34 empty ApplicationData records.
+            for _ in 0u64..34 { srv.seal(.ApplicationData, b"", mut rx) }
+        } else if attack == 4 {
+            // ChangeCipherSpec after Connected is forbidden (§5).
+            rx.push_bytes(b"\x14\x03\x03\x00\x01\x01")
+        } else if attack == 5 {
+            // Unencrypted Handshake record after keys are active.
+            tls.push_plain_record(.Handshake, TLS_1_2, b"\x04\x00\x00\x01\x00", mut rx)
+        } else if attack == 6 {
+            // Coalesced KeyUpdate + NewSessionTicket in one record (§5.1 key boundary).
+            srv.seal(.Handshake, b"\x18\x00\x00\x01\x00\x04\x00\x00\x01\x00", mut rx)
+        } else if attack == 7 {
+            // Warning alert other than user_canceled or close_notify is fatal (§6).
+            srv.seal(.Alert, b"\x01\x28", mut rx)
+        } else if attack == 8 {
+            // Unencrypted Alert record after keys are active.
+            tls.push_plain_record(.Alert, TLS_1_2, b"\x01\x00", mut rx)
+        } else if attack == 9 {
+            // Invalid alert level on close_notify (§6).
+            let bad_lvl: u8 = if fuzz_prng(mut s) % 2 == 0 { 0 } else { 99 }
+            srv.seal(.Alert, [bad_lvl, 0], mut rx)
         } else {
-            srv.seal(.Handshake, b"\x18\x00\x00\x02\x00\x00", mut rx)
+            // Invalid KeyUpdate payload (request_update = 2 or wrong length).
+            if fuzz_prng(mut s) % 2 == 0 {
+                srv.seal(.Handshake, b"\x18\x00\x00\x01\x02", mut rx)
+            } else {
+                srv.seal(.Handshake, b"\x18\x00\x00\x02\x00\x00", mut rx)
+            }
         }
+        let res = try c.advance(roots, test_now(), mut rx, mut plain, mut tx)
+        srv.wipe()
+        c.close(mut tx)
+        assert res.is_err()
     }
-    let res = try c.advance(roots, test_now(), mut rx, mut plain, mut tx)
-    srv.wipe()
-    c.close(mut tx)
-    if must_fail { assert res.is_err() }
 }
