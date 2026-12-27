@@ -74,6 +74,8 @@ priv struct Link {
 }
 
 priv const H2_REFUSED_STREAM: u32 = 7
+/// The most of an HTTP/1.1 request sealed and sent at once, so that no big body is held sealed too.
+priv const H1_SEND_STEP: u64 = 262144
 
 /// Response status, headers and protocol state right after the head arrives on a `Link`.
 priv struct LinkHead {
@@ -114,9 +116,14 @@ priv fn open_link(options: SessionOptions, url: http.Url, roots: tls.TrustStore,
 }
 
 priv fn close_link(move l: Link) needs { std.sys.Net, std.sys.Poll } {
-    let Link { conn, h2, usable, .. } = l
+    let Link { conn, h2, is_h2, usable, .. } = l
     // Never what is left in `l.tx`: after a failed write that is a request, part of it sent already.
     let bye = std.bytes.Bytes.new()
+    // Over HTTP/1.1 the same goes for what is left sealed, and nothing can follow half a record.
+    if !is_h2 && !usable && !conn.tx.is_empty() {
+        conn.tx.clear()
+        retire(mut conn.tls)
+    }
     if usable && h2 is .Some(c) { h2_close(mut c, mut bye) }
     conn_close_with(move conn, bye)
 }
@@ -166,13 +173,13 @@ priv fn fill_link(mut l: Link, deadline: u64) -> bool needs { std.sys.Net, std.s
 }
 
 /// Sends the request `f` describes and waits until the final response status and headers arrive.
-priv fn link_open_head(mut l: Link, f: HeaderFacts, move headers: Vec<Header>, move body: Vec<u8>, deadline: u64) -> LinkHead
+priv fn link_open_head(mut l: Link, f: HeaderFacts, move headers: Vec<Header>, body: [u8], deadline: u64) -> LinkHead
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
     l.usable = false
     let .Some(h2) = std.mem.replace(mut l.h2, .None) else { return link_open_head_h1(mut l, f, headers, body, deadline)? }
     let priority = if f.mode is .Navigate { h2.spec.priority } else { h2.spec.fetch_priority }
     let fields = request_fields(h2.spec.pseudo_order, f.method, authority_of(f.url), f.url.target, move headers)
-    h2.send(fields, priority, move body, mut l.tx)
+    h2.send(fields, priority, std.slice.to_vec(body), mut l.tx)
     loop {
         flush_link(mut l, deadline)?
         if !l.rx.is_empty() {
@@ -208,11 +215,34 @@ priv fn link_open_head(mut l: Link, f: HeaderFacts, move headers: Vec<Header>, m
     }
 }
 
-priv fn link_open_head_h1(mut l: Link, f: HeaderFacts, headers: Vec<Header>, body: Vec<u8>, deadline: u64) -> LinkHead
+priv fn link_open_head_h1(mut l: Link, f: HeaderFacts, headers: Vec<Header>, body: [u8], deadline: u64) -> LinkHead
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
-    push_h1_request(f.method, f.url.target, headers, body, mut l.tx)
+    push_h1_request(f.method, f.url.target, headers, "", mut l.tx)
+    // Whole records at a time, so that they end where they would if all were sealed at once.
+    let step = H1_SEND_STEP - H1_SEND_STEP % l.conn.tls.negotiated.record_max
+    let at = std.num.min(step - l.tx.len() % step, body.len)
+    l.tx.push_bytes(body[0..at])
     flush_link(mut l, deadline)?
     let reply = new_h1_reply(f.method == "HEAD", std.u64.MAX)
+    while at < body.len {
+        let end = std.num.min(at + step, body.len)
+        try { l.conn.write(body[at..end], deadline)? } catch {
+            error => {
+                // A server that turns an upload down can hang up on the rest of it. Its answer counts then.
+                if error is .Io { .. } {
+                    let _ = l.conn.read_ready(mut l.rx) ?? false
+                    let early = h1_advance_head(mut reply, mut l.rx, l.conn.peer_closed) ?? .None
+                    if early is .Some((status, resp_headers)) {
+                        reply.keep_open = false
+                        let wire_done = h1_is_done(reply)
+                        return LinkHead { status, headers: resp_headers, h1: .Some(reply), wire_done }
+                    }
+                }
+                fail lost_conn(move error)
+            }
+        }
+        at = end
+    }
     loop {
         let open = fill_link(mut l, deadline)?
         let got: Option<(u16, Vec<Header>)> = try { h1_advance_head(mut reply, mut l.rx, !open)? } catch {
