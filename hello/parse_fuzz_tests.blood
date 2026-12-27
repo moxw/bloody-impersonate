@@ -108,7 +108,6 @@ test "ClientHello.parse and JA3/JA4 never trap on mutated or random hellos" (see
             exercise_parsed_hello(h)
         }
     }
-    assert true
 }
 
 test "ClientHello.parse preserves JA4 across arbitrary TLS record splits" (seed: u64) {

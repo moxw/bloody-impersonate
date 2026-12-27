@@ -96,6 +96,15 @@ priv fn make_test_ticket(host: str, suite: tls.CipherSuite, len: u64, age_add: u
     }
 }
 
+/// A copy of `t`, for a test that offers one ticket many times.
+priv fn clone_ticket(t: Ticket) -> Ticket {
+    Ticket {
+        host: t.host.clone(), suite: t.suite, alpn: t.alpn.clone(), lifetime: t.lifetime, received: t.received,
+        version: t.version, name: t.name.clone(), trust: t.trust, suite_code: t.suite_code, age_add: t.age_add,
+        bytes: t.bytes.clone(), psk: t.psk.clone(),
+    }
+}
+
 test "pre_shared_key sits last after Chrome's trailing GREASE and preserves shuffle" {
     let t0 = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
     let t1 = std.time.Timestamp { ns: t0.ns + 250_000_000 }

@@ -177,31 +177,114 @@ test "a certificate counts only for its host, its time and a root that is truste
     assert replay_whole(r)?.end is .Err(TlsError.Tls { error: tls.Error.Cert { fault: .UnknownIssuer, .. } })
 }
 
-/// Changes one bit of every eighth byte from `first`, one at a time. Only a byte nothing checks may
-/// still lead to an open connection. Eight tests share the bytes so that they run side by side.
-priv fn flip_every_eighth(first: u64) -> bool fails { HelloError, std.Malformed } {
+priv fn copy_half12(h: HalfConn12) -> HalfConn12 {
+    let out = half12_unkeyed()
+    if h.live {
+        let iv_len: u64 = if h.alg is .ChaCha20Poly1305 { 12 } else { 4 }
+        half12_install(mut out, h.alg, h.key[0..h.alg.key_len()], h.iv[0..iv_len]) ?? ()
+        out.seq = h.seq
+    }
+    out
+}
+
+/// A second client that stands where `c` does, part way through answering `r` with no ticket and
+/// no delegated credential. `opened` is every protected TLS 1.3 record `c` has taken: `tls.HalfConn` keeps its count to
+/// itself, so the copy opens them again.
+priv fn copy_client(c: TlsClient, r: Recording, opened: Vec<Vec<u8>>) -> TlsClient {
+    let read = unkeyed(c.suite)
+    let write = unkeyed(c.suite)
+    if c.keyed {
+        install(mut read, c.suite, c.secrets.server)
+        install(mut write, c.suite, c.secrets.client)
+        let sink = std.bytes.Bytes.new()
+        for rec in opened { let _ = try read.open(rec, mut sink) }
+    }
+    let v = c.v12
+    TlsClient {
+        spec: r.profile.hello(), host: c.host.clone(), name: c.name.clone(), seed: c.seed,
+        kyber: match c.kyber {
+            .Some(k) => .Some(KyberKey { kind: k.kind, s: k.s.clone(), matrix: k.matrix.clone(), public: k.public.clone(), z: k.z })
+            .None => .None
+        },
+        phase: c.phase, retry_group: c.retry_group, retried: c.retried, suite: c.suite,
+        secrets: Secrets { stage: c.secrets.stage, client: c.secrets.client, server: c.secrets.server },
+        read, write, keyed: c.keyed, ccs_sent: c.ccs_sent, cert_requested: c.cert_requested,
+        messages: c.messages.clone(), inbox: c.inbox.clone(), leaf: c.leaf.clone(), trust: c.trust, delegated: .None,
+        negotiated: Negotiated { alpn: c.negotiated.alpn.clone(), alps: c.negotiated.alps.clone(), alps_code: c.negotiated.alps_code, record_max: c.negotiated.record_max },
+        v12: Tls12State {
+            active: v.active, phase: v.phase, auth: v.auth, suite_code: v.suite_code, server_random: v.server_random,
+            expect_cert_status: v.expect_cert_status, got_cert_status: v.got_cert_status, expect_ticket: v.expect_ticket,
+            ems: v.ems, ecdhe_group: v.ecdhe_group, pre_master: v.pre_master, pre_master_len: v.pre_master_len, master: v.master,
+            pending_ticket: v.pending_ticket.clone(), pending_lifetime: v.pending_lifetime, pending_received: v.pending_received,
+            read: copy_half12(v.read), write: copy_half12(v.write), read_keyed: v.read_keyed, write_keyed: v.write_keyed,
+        },
+        offered: .None, resumed: c.resumed, tickets: [], key_update_pending: c.key_update_pending, idle: c.idle,
+        peer_closed: c.peer_closed, dead: c.dead,
+    }
+}
+
+/// Changes one bit of every eighth byte of `whole` from `first`, one at a time, and answers whether
+/// only the bytes in `free` still led to an open connection, one that said `want` if that is given.
+/// The records before the changed one are not taken afresh for each byte: a copy of the client goes
+/// on from there.
+priv fn only_free_bytes_change(r: Recording, whole: [u8], free: Vec<u64>, want: str, first: u64) -> bool
+    fails { HelloError, std.Malformed, tls.CertRejected } {
+    let roots = tls.TrustStore.new()
+    roots.insert_der(std.text.from_hex(r.root)?)?
+    let now = std.time.Timestamp { ns: r.at * 1_000_000_000 }
+    let tx = std.bytes.Bytes.new()
+    let c = TlsClient.start(r.profile.hello(), r.host, [r.seed; 32], mut tx)?
+    let opened: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for rec in split_records(whole) {
+        let end = at + rec.len()
+        // `None` changes nothing: were the copy no good, every change would seem to be refused.
+        let changes: Vec<Option<u64>> = [.None]
+        for i in at..end { if i % 8 == first { changes.push(.Some(i)) } }
+        for change in changes {
+            let rest = std.slice.to_vec(whole[at..whole.len])
+            if change is .Some(i) { rest[i - at] ^= 0x04 }
+            let rx = std.bytes.Bytes.new()
+            rx.push_bytes(rest)
+            let plain = std.bytes.Bytes.new()
+            let copy = copy_client(c, r, opened)
+            let went = try copy.advance(roots, now, mut rx, mut plain, mut tx)
+            copy.close(mut tx)
+            let passed = went is .Ok(.Open) && (want.is_empty() || std.bytes.eq(plain, want))
+            let may_pass = if change is .Some(i) { free.contains(i) } else { true }
+            if passed != may_pass {
+                c.close(mut tx)
+                return false
+            }
+        }
+        if c.keyed && rec[0] == 23 { opened.push(rec.clone()) }
+        let rx = std.bytes.Bytes.new()
+        rx.push_bytes(rec)
+        let took = try c.advance(roots, now, mut rx, mut std.bytes.Bytes.new(), mut tx)
+        if took.is_err() { break }
+        at = end
+    }
+    c.close(mut tx)
+    at == whole.len
+}
+
+/// Only a byte nothing checks may change on the way to an open connection. Eight tests share the
+/// bytes so that they run side by side.
+priv fn flip_every_eighth(first: u64) -> bool fails { HelloError, std.Malformed, tls.CertRejected } {
     let r = recording_openssl_retry_p256()
     let whole = std.text.from_hex(r.bytes)?
-    let now = std.time.Timestamp { ns: r.at * 1_000_000_000 }
     // The version in a plain record's header is the one thing nothing checks (§5.1).
     let free: Vec<u64> = []
     let end: u64 = 0
-    while !(replay(r, whole.view_of()[0..end], now)?.end is .Ok(.Open)) {
-        if whole[end] != 23 {
+    // The handshake is the first seven records; tickets follow.
+    for rec in split_records(whole).view_of()[0..7] {
+        if rec[0] != 23 {
             free.push(end + 1)
             free.push(end + 2)
         }
-        end += 5 + std.bytes.load_u16_be(whole, end + 3).to_u64()
+        end += rec.len()
     }
-    let i = first
-    while i < end {
-        whole[i] ^= 0x04
-        let opened = replay(r, whole.view_of()[0..end], now)?.end is .Ok(.Open)
-        if opened != free.contains(i) { return false }
-        whole[i] ^= 0x04
-        i += 8
-    }
-    end > 1000
+    end > 1000 && only_free_bytes_change(r, whole.view_of()[0..end], free, "", first)?
 }
 
 test "no changed byte gets past the handshake, 1 of 8" { assert flip_every_eighth(0)? }

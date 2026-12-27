@@ -67,7 +67,6 @@ test "Proxy.parse never traps on mutated or random URLs and Show never leaks cre
             }
         }
     }
-    assert true
 }
 
 test "HTTP CONNECT handles arbitrary byte cuts, rejects hostile/mutated and oversized replies, and stays Closed" (seed: u64) {

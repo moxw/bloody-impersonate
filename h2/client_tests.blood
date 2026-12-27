@@ -15,7 +15,14 @@ priv fn converse(mut c: H2Client, mut server: http.H2Conn, mut up: std.bytes.Byt
                     if std.bytes.eq(h.name, ":method") || std.bytes.eq(h.name, ":path") || std.bytes.eq(h.name, "cookie") { said.push_bytes(h.value) }
                 }
                 said.push_u64(message.body.len())
-                for i in 0u64..down { said.push_byte((i % 251).to_u8()) }
+                // Byte i is i % 251, laid down in blocks of a whole number of rounds.
+                let block: Vec<u8> = [(i % 251).to_u8() for i in 0u64..251 * 64]
+                let left = down
+                while left > 0 {
+                    let n = std.num.min(left, block.len())
+                    said.push_bytes(block.view_of()[0..n])
+                    left -= n
+                }
                 server.respond(stream, http.H2Message.response(200, said), mut to_client)?
             }
         }

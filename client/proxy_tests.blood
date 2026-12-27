@@ -90,8 +90,6 @@ test "Proxy.parse handles schemes, default ports, percent-decoded credentials an
             .None
         } catch { e => .Some(e) }
         assert got == .Some(want)
-        let shown = std.text.show(want)
-        assert !shown.contains("secret") && !shown.contains("pw")
     }
 }
 

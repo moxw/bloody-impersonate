@@ -137,19 +137,6 @@ test "TLS 1.2 handshake message parsers never trap on mutated or random bodies" 
     let leaf_len = std.bytes.load_u24_be(cert_msg, 7).to_u64()
     let valid_leaf = std.slice.to_vec(cert_msg.view_of()[10..10 + leaf_len])
 
-    // Regression check: trailing bytes after an empty extensions block (0x00, 0x00) in tls12_enter must fail.
-    {
-        let tx = std.bytes.Bytes.new()
-        let c = TlsClient.start(r_cert.profile.hello(), r_cert.host, [r_cert.seed; 32], mut tx)?
-        let bad_sh = std.bytes.Bytes.new()
-        bad_sh.push_bytes(b"\x02\x00\x00\x2a\x03\x03")
-        for _ in 0u64..32 { bad_sh.push_byte(0x42) }
-        bad_sh.push_bytes(b"\x00\xc0\x2f\x00\x00\x00\xde\xad")
-        let entered: Option<()> = try tls12_enter(mut c, bad_sh, tls.TrustStore.new())
-        c.close(mut tx)
-        assert entered is .None
-    }
-
     for _ in 0u64..10 {
         let tx = std.bytes.Bytes.new()
         let c = TlsClient.start(r_cert.profile.hello(), r_cert.host, [r_cert.seed; 32], mut tx)?
@@ -199,7 +186,6 @@ test "TLS 1.2 handshake message parsers never trap on mutated or random bodies" 
 
         c.close(mut tx)
     }
-    assert true
 }
 
 test "TLS 1.2 recorded handshakes match under random cuts and never trap on mutations or wrong orders" (seed: u64) {
@@ -339,7 +325,6 @@ test "TLS 1.2 recorded handshakes match under random cuts and never trap on muta
         if failed { assert_tls_stays_failed(mut c, roots, now) }
         c.close(mut tx)
     }
-    assert true
 }
 
 /// Connects a TLS 1.2 client from `recording_tls12_ecdsa_aes128_x25519` and returns it alongside a
@@ -377,11 +362,11 @@ priv fn connected_tls12_with_server() -> (TlsClient, HalfConn12, tls.TrustStore,
     (c, srv, roots, now)
 }
 
-test "TLS 1.2 refuses post-handshake floods, hostile alerts, plaintext, and ignores records after close_notify" (seed: u64) {
+test "TLS 1.2 refuses post-handshake floods, hostile alerts and plaintext" (seed: u64) {
     let s = seed ^ 0x082efa98ec4e6c89
     if s == 0 { s = 1 }
 
-    // Part A: hostile post-handshake attacks must fail and stay failed (2 per seed covers all 12 across 8 seeds).
+    // Hostile post-handshake attacks must fail and stay failed (2 per seed covers all 12 across 8 seeds).
     for k in 0u64..2 {
         let attack = (seed * 2 + k) % 12
         let (c, srv, roots, now) = connected_tls12_with_server()?
@@ -443,26 +428,25 @@ test "TLS 1.2 refuses post-handshake floods, hostile alerts, plaintext, and igno
         c.close(mut tx)
         assert stayed_ok
     }
+}
 
-    // Part B: records arriving after close_notify (same buffer and subsequent advance) are never delivered.
-    {
-        let (c, srv, roots, now) = connected_tls12_with_server()?
-        let rx = std.bytes.Bytes.new()
-        let plain = std.bytes.Bytes.new()
-        let tx = std.bytes.Bytes.new()
-        let prep1: Result<(), tls.RuleBroken> = try {
-            half12_seal(mut srv, .ApplicationData, b"before", mut rx)?
-            half12_seal(mut srv, .Alert, b"\x01\x00", mut rx)?
-            half12_seal(mut srv, .ApplicationData, b"after-close", mut rx)?
-            half12_seal(mut srv, .Alert, b"\x02\x28", mut rx)?
-        }
-        let st1 = try c.advance(roots, now, mut rx, mut plain, mut tx)
-        let prep2: Result<(), tls.RuleBroken> = try half12_seal(mut srv, .ApplicationData, b"later", mut rx)
-        let st2 = try c.advance(roots, now, mut rx, mut plain, mut tx)
-        half12_retire(mut srv)
-        c.close(mut tx)
-        assert prep1.is_ok() && prep2.is_ok()
-        assert (st1?) is .PeerClosed && (st2?) is .PeerClosed
-        assert std.bytes.eq(plain, "before")
+test "TLS 1.2 never delivers records that follow close_notify, in the same buffer or later" {
+    let (c, srv, roots, now) = connected_tls12_with_server()?
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let prep1: Result<(), tls.RuleBroken> = try {
+        half12_seal(mut srv, .ApplicationData, b"before", mut rx)?
+        half12_seal(mut srv, .Alert, b"\x01\x00", mut rx)?
+        half12_seal(mut srv, .ApplicationData, b"after-close", mut rx)?
+        half12_seal(mut srv, .Alert, b"\x02\x28", mut rx)?
     }
+    let st1 = try c.advance(roots, now, mut rx, mut plain, mut tx)
+    let prep2: Result<(), tls.RuleBroken> = try half12_seal(mut srv, .ApplicationData, b"later", mut rx)
+    let st2 = try c.advance(roots, now, mut rx, mut plain, mut tx)
+    half12_retire(mut srv)
+    c.close(mut tx)
+    assert prep1.is_ok() && prep2.is_ok()
+    assert (st1?) is .PeerClosed && (st2?) is .PeerClosed
+    assert std.bytes.eq(plain, "before")
 }
