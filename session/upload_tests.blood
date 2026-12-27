@@ -234,42 +234,154 @@ test "an upload that fails partway sends nothing more, not even a goodbye" {
     }
 }
 
+/// Like `WireNet`, but says nothing of the server hanging up: there is just nothing to read yet.
+priv layer QuietNet: std.sys.Net needs { std.sys.Net, Wire } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let got = Wire.read()
+        if got.is_empty() { fail std.sys.io(.WouldBlock, "") }
+        into.push_bytes(got)
+        got.len()
+    }
+    ..
+}
+
+/// Like `WireNet`, but reports a reset once the answer is read.
+priv layer ResetNet: std.sys.Net needs { std.sys.Net, Wire } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let got = Wire.read()
+        if got.is_empty() { fail std.sys.io_of(std.os.ECONNRESET, "") }
+        into.push_bytes(got)
+        got.len()
+    }
+    ..
+}
+
+/// Every send takes 3 ms. The second one finds the task cancelled when `cancels`.
+priv layer SlowNet(cancels: bool): std.sys.Net needs { std.sys.Net, std.sys.Clock.TestControl, Wire } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if cancels && Wire.sends() == 1 { fail std.sys.io_of(std.os.ECANCELED, "") }
+        std.sys.Clock.TestControl.advance(std.time.millis(3))
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    ..
+}
+
+priv const PLAIN_UPLOAD: UploadCase = UploadCase { profile: .Firefox160, v12: false, record_max: 16384, key_update: false }
+
+/// `texts` as the server would send them, each in a record of its own.
+priv fn sealed_answer(texts: Vec<str>) -> std.bytes.Bytes {
+    let server = tls.HalfConn.from_secret(.Aes128GcmSha256, [0x66; 32])
+    let out = std.bytes.Bytes.new()
+    for t in texts { server.seal(.ApplicationData, t, mut out) }
+    server.wipe()
+    out
+}
+
+/// Uploads 1 MB, with `answer` there from the start, and tells how that ended. `later` comes once the head was
+/// taken. The socket has room again by then, and must see nothing more.
+priv fn turned_down(answer: [u8], later: [u8]) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Wire }
+    fails { HelloError, tls.RuleBroken, std.sys.IoError, http.BadUrl } {
+    let body = upload_body(1_000_000)
+    Wire.answer(std.slice.to_vec(answer))
+    let facts = upload_facts(body.len())?
+    let l = upload_link(PLAIN_UPLOAD)?
+    let end = try link_open_head(mut l, facts, [], body, deadline_in(1000))
+    Wire.set(std.u64.MAX, 0, std.u64.MAX)
+    if later.len > 0 { Wire.answer(std.slice.to_vec(later)) }
+    let told = match move end {
+        .Ok(head) => {
+            let LinkHead { status, h1, wire_done, .. } = head
+            let text = std.bytes.Bytes.new()
+            let rest: Result<(), RequestError> = try {
+                while link_read_wire(mut l, mut h1, mut wire_done, mut false, mut false, mut text, 0, deadline_in(1000), 1000)? {}
+            }
+            "$status ${text.view_of().to_str() ?? "?"}${if rest is .Err(error) { " then ${std.text.show(error)}" } else { "" }}"
+        }
+        .Err(lost) => "${std.text.show(lost.error)}${if lost.again is .Never { ", never again" } else { "" }}"
+    }
+    assert !l.usable
+    close_link(move l)
+    assert Wire.sent().is_empty()
+    told
+}
+
+priv const HUNG_UP: str = "RequestError.Connection { error: ConnError.Io { error: Broken pipe } }"
+
 test "an answer that came before the server hung up on an upload is taken" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, WireStore, WireNet, WirePoll } {
-        let u = UploadCase { profile: .Firefox160, v12: false, record_max: 16384, key_update: false }
-        let body = upload_body(1_000_000)
-        for (answer, taken) in [
-            // Though it says nothing of closing, half a request went out: the connection is spent.
-            ("HTTP/1.1 413 L\r\nContent-Length: 3\r\n\r\nbig", true)
-            // These answer nothing yet.
-            ("HTTP/1.1 100 Continue\r\n\r\n", false)
-            ("HTTP/1.1 413 L\r\nContent-Le", false)
-        ] {
-            let server = tls.HalfConn.from_secret(.Aes128GcmSha256, [0x66; 32])
-            let reply = std.bytes.Bytes.new()
-            server.seal(.ApplicationData, answer, mut reply)
-            server.wipe()
-            Wire.set(std.u64.MAX, 0, 300_000)
-            Wire.answer(std.bytes.Bytes.into_vec(move reply))
-            let facts = upload_facts(body.len())?
-            let l = upload_link(u)?
-            let end = try link_open_head(mut l, facts, [], body, deadline_in(1000))
-            let came: Option<(u16, bool)> = .None
-            let text = std.bytes.Bytes.new()
-            match move end {
-                .Ok(head) => {
-                    let LinkHead { status, h1, wire_done, .. } = head
-                    let more = link_read_wire(mut l, mut h1, mut wire_done, mut false, mut false, mut text, 0, deadline_in(1000), 1000) ?? false
-                    came = .Some((status, more && wire_done))
-                }
-                .Err(lost) => assert lost.error is .Connection { error: .Io { error: std.sys.IoError { kind: .BrokenPipe, .. } } }
+        let whole = sealed_answer(["HTTP/1.1 413 L\r\nContent-Length: 3\r\n\r\nbig"])
+        // In the first step, and in the second. Though the answer says nothing of closing, the connection is spent.
+        for cut in [100_000u64, 300_000] {
+            Wire.set(std.u64.MAX, 0, cut)
+            assert turned_down(whole, "")? == "413 big"
+            provide { ResetNet } {
+                Wire.set(std.u64.MAX, 0, cut)
+                assert turned_down(whole, "")? == "413 big"
             }
-            let usable = l.usable
+        }
+        // Before any of the request went out it answers something else.
+        Wire.set(std.u64.MAX, 0, 0)
+        assert turned_down(whole, "")? == HUNG_UP
+        let bad = whole.clone()
+        let byte = bad.slice_mut(6, 7)
+        byte[0] = byte[0] ^ 1
+        Wire.set(std.u64.MAX, 0, 300_000)
+        assert turned_down(bad, "")?.ends_with(", never again")
+        for (answer, told) in [
+            // These answer nothing yet.
+            ("HTTP/1.1 100 Continue\r\n\r\n", HUNG_UP)
+            ("HTTP/1.1 413 L\r\nContent-Le", HUNG_UP)
+            ("HTTP/1.1 413 L\r\nContent-Length: x\r\n\r\n", "RequestError.H1 { error: H1Error.Malformed }, never again")
+            // What is missing is noticed.
+            ("HTTP/1.1 413 L\r\nContent-Length: 3\r\n\r\nb", "413 b then RequestError.Connection { error: ConnError.CutShort }")
+            ("HTTP/1.1 413 L\r\n\r\nbig", "413 big then RequestError.Connection { error: ConnError.CutShort }")
+        ] {
+            Wire.set(std.u64.MAX, 0, 300_000)
+            assert turned_down(sealed_answer([answer.clone()]), "")? == told
+        }
+    }
+}
+
+test "reading a refusal sends none of the upload it cut short" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, WireStore, WireNet, QuietNet, WirePoll } {
+        let head = sealed_answer(["HTTP/1.1 413 L\r\nContent-Length: 3\r\n\r\n"])
+        let both = sealed_answer(["HTTP/1.1 413 L\r\nContent-Length: 3\r\n\r\n", "big"])
+        Wire.set(std.u64.MAX, 0, 300_000)
+        assert turned_down(head, both.view_range(head.len(), both.len()))? == "413 big"
+        // Nor does an alert follow about a record that doesn't open.
+        Wire.set(std.u64.MAX, 0, 300_000)
+        assert turned_down(head, both.view_range(0, head.len()))?.starts_with("413  then RequestError.Connection { error: ConnError.Tls")
+    }
+}
+
+test "an upload that is cancelled or out of time ends, though an answer waits and the socket has room" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, WireStore, WireNet, WirePoll } {
+        let whole = sealed_answer(["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"])
+        provide { SlowNet(true) } {
             Wire.set(std.u64.MAX, 0, std.u64.MAX)
+            assert turned_down(whole, "")? == "RequestError.Connection { error: ConnError.Io { error: Operation canceled } }"
+        }
+        provide { SlowNet(false) } {
+            let body = upload_body(1_000_000)
+            Wire.set(std.u64.MAX, 0, std.u64.MAX)
+            let facts = upload_facts(body.len())?
+            let l = upload_link(PLAIN_UPLOAD)?
+            let end = try link_open_head(mut l, facts, [], body, deadline_in(5))
+            assert end is .Err(Lost { error: .Connection { error: .TimedOut }, again: .Never })
+            assert Wire.sends() == 2
             close_link(move l)
-            assert !usable && Wire.sent().is_empty()
-            assert came == if taken { .Some((413u16, true)) } else { .None }
-            assert std.bytes.eq(text, if taken { "big" } else { "" })
+        }
+    }
+}
+
+test "a connection on which half a record waits is not used again" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, WireStore, WireNet, QuietNet, WirePoll } {
+        let early = sealed_answer(["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"])
+        for n in [0u64, 1, 18, early.len()] {
+            Wire.answer(std.slice.to_vec(early.view_range(0, n)))
+            let l = upload_link(PLAIN_UPLOAD)?
+            assert link_is_live(mut l) == (n == 0)
+            close_link(move l)
         }
     }
 }

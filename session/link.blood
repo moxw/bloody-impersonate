@@ -116,14 +116,9 @@ priv fn open_link(options: SessionOptions, url: http.Url, roots: tls.TrustStore,
 }
 
 priv fn close_link(move l: Link) needs { std.sys.Net, std.sys.Poll } {
-    let Link { conn, h2, is_h2, usable, .. } = l
+    let Link { conn, h2, usable, .. } = l
     // Never what is left in `l.tx`: after a failed write that is a request, part of it sent already.
     let bye = std.bytes.Bytes.new()
-    // Over HTTP/1.1 the same goes for what is left sealed, and nothing can follow half a record.
-    if !is_h2 && !usable && !conn.tx.is_empty() {
-        conn.tx.clear()
-        retire(mut conn.tls)
-    }
     if usable && h2 is .Some(c) { h2_close(mut c, mut bye) }
     conn_close_with(move conn, bye)
 }
@@ -131,8 +126,8 @@ priv fn close_link(move l: Link) needs { std.sys.Net, std.sys.Poll } {
 /// Reads what came while the link sat idle, and answers whether it is still good.
 priv fn link_is_live(mut l: Link) -> bool needs { std.sys.Net, std.sys.Clock } {
     if !l.usable || !(l.conn.read_ready(mut l.rx) ?? false) { return false }
-    // Over HTTP/1.1 nobody speaks out of turn.
-    let .Some(h2) = std.mem.replace(mut l.h2, .None) else { return l.rx.is_empty() }
+    // Over HTTP/1.1 nobody speaks out of turn, not even half a record.
+    let .Some(h2) = std.mem.replace(mut l.h2, .None) else { return l.rx.is_empty() && l.conn.rx.is_empty() }
     let _ = h2.advance(mut l.rx, mut l.tx) ?? return false
     let ready = h2.ready()
     l.h2 = .Some(h2)
@@ -215,33 +210,65 @@ priv fn link_open_head(mut l: Link, f: HeaderFacts, move headers: Vec<Header>, b
     }
 }
 
+/// What a server that hung up on a request had answered before that. Fails with `error` if it had not.
+priv fn answer_before_hangup(mut l: Link, mut reply: H1Reply, move error: ConnError) -> (u16, Vec<Header>)
+    needs { std.sys.Net, std.sys.Clock } fails { Lost } {
+    // Still all of the first step: nothing went out, and whatever came is no answer to it.
+    let unsent = !l.tx.is_empty() && l.conn.tx.len() >= l.tx.len()
+    // Part of the request is lost, so what is left of it must never go out, whatever becomes of the socket.
+    l.conn.mute = true
+    l.tx.clear()
+    let hung_up = error is .Io { error: std.sys.IoError { kind, .. } } && http.internal.io_kind_is_peer_closed(kind)
+    if unsent || !hung_up { fail lost_conn(move error) }
+    // All that will ever come has come.
+    let open = true
+    while open {
+        let had = l.rx.len()
+        try { open = l.conn.read_ready(mut l.rx)? } catch {
+            bad => {
+                if bad is .Tls { .. } { fail lost_conn(move bad) }
+                // A reset can follow the answer.
+                open = false
+                l.rx.push_bytes(l.conn.plain)
+                l.conn.plain.clear()
+            }
+        }
+        if l.rx.len() == had { break }
+        let got: Option<(u16, Vec<Header>)> = try { h1_advance_head(mut reply, mut l.rx, false)? } catch {
+            bad => fail Lost { error: .H1 { error: bad }, again: .Never }
+        }
+        if got is .Some(head) {
+            reply.keep_open = false
+            return head
+        }
+    }
+    fail lost_conn(move error)
+}
+
 priv fn link_open_head_h1(mut l: Link, f: HeaderFacts, headers: Vec<Header>, body: [u8], deadline: u64) -> LinkHead
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
     push_h1_request(f.method, f.url.target, headers, "", mut l.tx)
+    let reply = new_h1_reply(f.method == "HEAD", std.u64.MAX)
     // Whole records at a time, so that they end where they would if all were sealed at once.
     let step = H1_SEND_STEP - H1_SEND_STEP % l.conn.tls.negotiated.record_max
     let at = std.num.min(step - l.tx.len() % step, body.len)
     l.tx.push_bytes(body[0..at])
-    flush_link(mut l, deadline)?
-    let reply = new_h1_reply(f.method == "HEAD", std.u64.MAX)
-    while at < body.len {
-        let end = std.num.min(at + step, body.len)
-        try { l.conn.write(body[at..end], deadline)? } catch {
-            error => {
-                // A server that turns an upload down can hang up on the rest of it. Its answer counts then.
-                if error is .Io { .. } {
-                    let _ = l.conn.read_ready(mut l.rx) ?? false
-                    let early = h1_advance_head(mut reply, mut l.rx, l.conn.peer_closed) ?? .None
-                    if early is .Some((status, resp_headers)) {
-                        reply.keep_open = false
-                        let wire_done = h1_is_done(reply)
-                        return LinkHead { status, headers: resp_headers, h1: .Some(reply), wire_done }
-                    }
-                }
-                fail lost_conn(move error)
-            }
+    try {
+        l.conn.write(l.tx, deadline)?
+        l.tx.clear()
+        while at < body.len {
+            // A socket that always has room never waits, and only waiting looks at the clock.
+            let _ = left_until(deadline)?
+            let end = std.num.min(at + step, body.len)
+            l.conn.write(body[at..end], deadline)?
+            at = end
         }
-        at = end
+    } catch {
+        error => {
+            let (status, resp_headers) = answer_before_hangup(mut l, mut reply, move error)?
+            let wire_done = h1_is_done(reply)
+            return LinkHead { status, headers: resp_headers, h1: .Some(reply), wire_done }
+        }
     }
     loop {
         let open = fill_link(mut l, deadline)?
