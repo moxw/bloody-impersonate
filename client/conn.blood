@@ -110,9 +110,11 @@ priv fn dial_first(addrs: Vec<std.sys.SocketAddr>, mut poller: std.sys.Poller, d
     let events: Vec<std.sys.PollEvent> = []
     let last = ConnError.TimedOut
     let next: u64 = 0
-    // Zero: at once.
+    // Zero: at once, as after a failure, without the 10 ms RFC 8305 §5 leaves between two.
     let next_at: u64 = 0
     loop {
+        // A cancelled task's wait may end early or find a socket ready, and does not say it was cancelled.
+        if std.tasks.scope_cancelled() { fail .Io { error: std.sys.io_of(std.os.ECANCELED, addrs[0].text()) } }
         if next == addrs.len() && going.is_empty_linear() { fail last }
         let now = std.sys.Clock.now()
         if now >= deadline { fail .TimedOut }
@@ -120,7 +122,8 @@ priv fn dial_first(addrs: Vec<std.sys.SocketAddr>, mut poller: std.sys.Poller, d
             let at = next
             next += 1
             // An even part of the time left, if that is less, or a short deadline would hide the last ones.
-            next_at = now + std.num.clamp((deadline - now) / (addrs.len() - at), NEXT_ADDR_MIN_NS, NEXT_ADDR_NS)
+            let step = std.num.clamp((deadline - now) / (addrs.len() - at), NEXT_ADDR_MIN_NS, NEXT_ADDR_NS)
+            next_at = now + std.num.min(step, deadline - now)
             if going.len_linear() == MAX_DIALING {
                 if going.try_remove(0) is .Some(oldest) { hang_up(move oldest, mut poller) }
             }
@@ -147,11 +150,11 @@ priv fn dial_first(addrs: Vec<std.sys.SocketAddr>, mut poller: std.sys.Poller, d
             going.push_linear(Dialing { at, fd })
         }
         let until = if next < addrs.len() { std.num.min(deadline, next_at) } else { deadline }
-        try { let _ = std.sys.Poll.wait(mut poller, mut events, .Some(until - now))? } catch { error => fail .Io { error } }
-        // A cancelled task's wait ends early, and does not say why.
-        if events.is_empty() && std.tasks.scope_cancelled() {
-            fail .Io { error: std.sys.io_of(std.os.ECANCELED, addrs[next - 1].text()) }
-        }
+        // Making a socket takes time too.
+        let left = until.saturating_sub(std.sys.Clock.now())
+        try { let _ = std.sys.Poll.wait(mut poller, mut events, .Some(left))? } catch { error => fail .Io { error } }
+        // Too late to be of use, or no longer wanted: the top of the loop says which.
+        if std.tasks.scope_cancelled() || std.sys.Clock.now() >= deadline { continue }
         for e in events {
             for i in 0u64..going.len_linear() {
                 if going.view_linear()[i].at != e.token.raw { continue }

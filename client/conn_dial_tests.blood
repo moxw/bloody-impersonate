@@ -27,7 +27,11 @@ priv struct TestSock {
 
 /// Which poller call fails.
 @derive(Copy, Eq)
-priv enum PollFault { None, Open, Register, Modify, Wait }
+priv enum PollFault {
+    None, Open, Register, Modify, Wait
+    /// Watching the first socket takes 80 ms.
+    SlowRegister
+}
 
 priv struct TestNet {
     priv hosts: Vec<(str, TestHost)>
@@ -108,6 +112,7 @@ priv layer DialPoll(w: std.sync.Mutex<TestNet>, fault: PollFault): std.sys.Poll 
     fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
         if fault == .Register { fail poll_fault() }
         w.with { mut n =>
+            if fault == .SlowRegister && test_sock(fd) == 0 { n.now += 80 * NS_PER_MS }
             n.socks[test_sock(fd)].token = .Some(token.raw)
             n.socks[test_sock(fd)].interest = interest
         }
@@ -161,8 +166,13 @@ priv fn dial_on(w: view std.sync.Mutex<TestNet>, timeout_ms: u64, fault: PollFau
 
 /// Dials `hosts` and answers how it ended and at which millisecond, and the network as it was left.
 priv fn dial_with(hosts: Vec<(str, TestHost)>, timeout_ms: u64, fault: PollFault) -> (str, TestNet) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    dial_from(TEST_START, hosts, timeout_ms, fault)
+}
+
+/// The same, with the clock at `start`.
+priv fn dial_from(start: u64, hosts: Vec<(str, TestHost)>, timeout_ms: u64, fault: PollFault) -> (str, TestNet) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let w = std.sync.Mutex.new(TestNet {
-        hosts: hosts.clone(), now: TEST_START, socks: [], dialed: [], most_open: 0, pollers: 0, waits: 0, bad_closes: 0,
+        hosts: hosts.clone(), now: start, socks: [], dialed: [], most_open: 0, pollers: 0, waits: 0, bad_closes: 0,
     })
     let end = dial_on(w, timeout_ms, fault)
     let net = std.sync.Mutex.into_inner(move w)
@@ -261,6 +271,29 @@ test "a short deadline and a long list still reach the last address" {
     }
 }
 
+test "time spent making a socket counts, and the clock's end is no trap" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        // The first socket takes 80 ms to make.
+        let (got, net) = dial_with([("10.0.0.1", .Answers { ms: 120 })], 100, .SlowRegister)
+        assert got == "ConnError.TimedOut@100" && all_closed(net)
+        let (got, net) = dial_with([("10.0.0.1", .Dead), ("10.0.0.2", .Answers { ms: 1 })], 100, .SlowRegister)
+        assert got == "10.0.0.2@81" && all_closed(net)
+        // Less than one step is left before the clock itself runs out.
+        let (got, net) = dial_from(std.u64.MAX - NS_PER_MS, [("10.0.0.1", .Dead), ("10.0.0.2", .Dead)], 1, .None)
+        assert got.starts_with("ConnError.TimedOut@") && all_closed(net)
+    }
+}
+
+test "a full house gives up its oldest dial, not one that may still answer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let hosts: Vec<(str, TestHost)> = [("10.0.1.$i", TestHost.Dead) for i in 0u64..17]
+        hosts[15].1 = .Answers { ms: 300 }
+        let (got, net) = dial_with(hosts, 30_000, .None)
+        assert got == "10.0.1.15@4050"
+        assert net.dialed.len() == 17 && all_closed(net)
+    }
+}
+
 test "families take turns after the resolver's first choice" {
     for (given, want) in [
         ("", ""), ("::1", "::1"), ("1.1.1.1 ::1", "1.1.1.1 ::1"),
@@ -301,6 +334,25 @@ test "cancelling a task ends its dial" {
             let end = std.sync.Mutex.into_inner(move end)
             assert late
             assert end == std.text.show(ConnError.Io { error: std.sys.io_of(std.os.ECANCELED, "127.0.0.1:443") })
+        }
+    }
+}
+
+test "a task already cancelled dials nothing, though a server would answer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, Loopback } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let token = std.tasks.scope_token()
+            token.cancel()
+            let end = try {
+                let (fd, poller) = dial("one.test", port, deadline_in(20_000))?
+                std.sys.Poll.close(mut poller) ?? ()
+                std.sys.Net.close(move fd) ?? ()
+                "connected"
+            } catch { error => std.text.show(error) }
+            assert end == std.text.show(ConnError.Io { error: std.sys.io_of(std.os.ECANCELED, "127.0.0.1:$port") })
         }
     }
 }
