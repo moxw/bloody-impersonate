@@ -623,8 +623,8 @@ priv fn on_retry(mut c: TlsClient, hello: ServerHelloParts, msg: [u8], now: std.
         let r = body
         let cookie = wire_vec(mut r, msg, 2)?
         wire_done(r)?
-        // Past this no hello has room for it, and no server sends one.
-        if wire_len(cookie) == 0 || wire_len(cookie) > 0x8000 { fail broken(.IllegalParameter) }
+        // Past this a hello that also offers the largest ticket may have no room for it, and no server sends one.
+        if wire_len(cookie) == 0 || wire_len(cookie) > 0x4000 { fail broken(.IllegalParameter) }
         retry.cookie = std.slice.to_vec(msg[cookie.at..cookie.end])
     }
     if retry.group is .None && retry.cookie.is_empty() { fail broken(.IllegalParameter) }

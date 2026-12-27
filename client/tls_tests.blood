@@ -368,6 +368,43 @@ test "HRR with cookie updates the binder, and HRR with another hash drops the ti
     assert ch2_dropped.extension(EXT_PRE_SHARED_KEY) is .None
 }
 
+/// A HelloRetryRequest that changes nothing but a cookie of `len` bytes.
+priv fn cookie_retry(seed: [u8; 32], len: u64) -> std.bytes.Bytes {
+    let exts = std.bytes.Bytes.new()
+    exts.push_bytes(b"\x00\x2b\x00\x02\x03\x04")
+    exts.push_u16_be(EXT_COOKIE)
+    let body = open_len(mut exts, 2)
+    let cookie = open_len(mut exts, 2)
+    for _ in 0..len { exts.push_byte(0x5a) }
+    close_len(mut exts, cookie, 2)
+    close_len(mut exts, body, 2)
+    synthetic_server_hello(seed, 0x1301, true, exts)
+}
+
+test "the largest ticket, name and retry cookie fit one hello, and a larger cookie is refused" {
+    let seed = test_seed(24)
+    let roots = tls.TrustStore.new()
+    let label = std.text.join(["a" for _ in 0u64..63], "")
+    let host = "$label.$label.$label.${label[..61]}"
+    for p in PROFILES {
+        if !spec_offers(p.hello(), EXT_PSK_MODES) { continue }
+        for (len, fits) in [(0x4000u64, true), (0x4001, false), (0x7f00, false)] {
+            let tx = std.bytes.Bytes.new()
+            let ticket = make_test_ticket(host, .Aes128GcmSha256, TICKET_MAX_LEN, 7, test_now())?
+            let c = TlsClient.resume(p.hello(), host, seed, move ticket, roots, test_now(), mut tx)?
+            tx.clear()
+            let retry = cookie_retry(seed, len)
+            let went = try c.advance(roots, test_now(), mut retry, mut std.bytes.Bytes.new(), mut tx)
+            c.close(mut std.bytes.Bytes.new())
+            if fits {
+                assert went is .Ok(.Handshaking) && tx.len() > TICKET_MAX_LEN + len
+            } else {
+                assert went == .Err(TlsError.Tls { error: .Protocol { rule: .IllegalParameter, at: .ServerHello } })
+            }
+        }
+    }
+}
+
 /// A connected client plus the server HalfConn that seals post-handshake records to it.
 priv fn connected_client() -> (TlsClient, tls.HalfConn) fails { HelloError } {
     let tx = std.bytes.Bytes.new()

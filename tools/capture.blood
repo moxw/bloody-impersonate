@@ -895,9 +895,9 @@ priv fn run_capture_server(cfg: CaptureArgs)
     let listener = try {
         std.sys.Net.listen(std.sys.SocketAddr.localhost(cfg.port), std.sys.ListenOptions {})?
     } catch {
-        _ => {
+        err => {
             server.close()
-            fail CaptureFailed { text: "cannot listen on 127.0.0.1:${cfg.port}" }
+            fail CaptureFailed { text: "cannot listen: ${std.text.show(err)}" }
         }
     }
     let actual_port = std.sys.Net.local_port(listener) ?? cfg.port

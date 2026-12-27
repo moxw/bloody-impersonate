@@ -9,27 +9,35 @@ priv struct ExampleOrder {
     qty: u64
 }
 
-pub fn bloody_impersonate.examples.fetch_json.main()
+pub fn bloody_impersonate.examples.fetch_json.main() -> u8
     needs { std.sys.Env, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
-    fails { tls.Error, std.sys.IoError, bloody_impersonate.RequestError, std.Malformed, std.json.Bad } {
+    fails { tls.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
     let args = std.os.args()
     let url = args.get_cloned(0) ?? "https://httpbin.org/post"
     let referer = args.get_cloned(1) ?? "https://httpbin.org/"
     let s = bloody_impersonate.Session.new(bloody_impersonate.SessionOptions { profile: .Chrome154 })?
     defer { s.close() }
     let payload = std.json.encode(ExampleOrder { item: "widget", qty: 3 })
-    let r = s.request(bloody_impersonate.Request {
-        url
-        method: "POST"
-        headers: [
-            bloody_impersonate.Header { name: "Content-Type", value: "application/json" }
-            bloody_impersonate.Header { name: "Referer", value: referer }
-            bloody_impersonate.Header { name: "X-Custom", value: "hello-world" }
-        ]
-        body: std.bytes.of_str(payload)
-        mode: .Fetch
-    })?
+    let r = try {
+        s.request(bloody_impersonate.Request {
+            url
+            method: "POST"
+            headers: [
+                bloody_impersonate.Header { name: "Content-Type", value: "application/json" }
+                bloody_impersonate.Header { name: "Referer", value: referer }
+                bloody_impersonate.Header { name: "X-Custom", value: "hello-world" }
+            ]
+            body: std.bytes.of_str(payload)
+            mode: .Fetch
+        })?
+    } catch {
+        error => {
+            std.sys.Stdio.eprintln("failed: ${std.text.show(error)}")
+            return 1
+        }
+    }
     let text = r.text()?
     let pretty = std.json.format_pretty(text)?
     std.sys.Stdio.write_out("status=${r.status}\n$pretty\n")?
+    0
 }

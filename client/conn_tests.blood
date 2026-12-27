@@ -115,3 +115,12 @@ test "a connection compacts its rx buffer past RX_COMPACT_CAP without losing byt
         }
     }
 }
+
+test "a deadline too far off to count is the last one there is" {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let near = deadline_in(5000)
+        assert near >= now + 5000 * NS_PER_MS && near < now + 60_000 * NS_PER_MS
+        for ms in [std.u64.MAX, std.u64.MAX / NS_PER_MS] { assert deadline_in(ms) > std.u64.MAX - NS_PER_MS }
+    }
+}

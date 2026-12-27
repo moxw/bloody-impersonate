@@ -40,8 +40,11 @@ pub struct Conn {
     priv peer_closed: bool
 }
 
-/// The time `ms` from now, as `Conn` counts deadlines.
-pub fn deadline_in(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * NS_PER_MS }
+/// The time `ms` from now, as `Conn` counts deadlines. `std.u64.MAX` is as good as never.
+pub fn deadline_in(ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    now + std.num.min(ms, (std.u64.MAX - now) / NS_PER_MS) * NS_PER_MS
+}
 
 priv fn left_until(deadline: u64) -> u64 needs { std.sys.Clock } fails { ConnError } {
     let now = std.sys.Clock.now()

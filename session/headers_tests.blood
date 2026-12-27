@@ -82,6 +82,16 @@ test "profile-specific navigation headers match curl-impersonate signatures" {
     assert value_of(request_headers(facts(.Safari2601, .Navigate, "GET", "", true)?, []), "accept-encoding") == "gzip, deflate, br"
 }
 
+test "iPhone profiles name the iOS version that Safari does" {
+    // Safari 26 and later name an iOS 18 release whatever the phone runs.
+    for (p, os, version) in [
+        (Profile.Safari172Ios, "17_2", "17.2"), (.Safari180Ios, "18_0", "18.0"), (.Safari184Ios, "18_4", "18.4"),
+        (.Safari260Ios, "18_6", "26.0"), (.Safari270Ios, "18_7", "27.0"),
+    ] {
+        assert p.user_agent() == "Mozilla/5.0 (iPhone; CPU iPhone OS $os like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/$version Mobile/15E148 Safari/604.1"
+    }
+}
+
 test "Referer, Origin and Sec-Fetch-Site follow the page a request comes from" {
     for (page, site, referer, origin) in [
         ("https://localhost:4711/a?b=c", "same-origin", "https://localhost:4711/a?b=c", "-")

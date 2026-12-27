@@ -76,7 +76,7 @@ After the handshake, measured against Brave 158 and Firefox 161 on a local OpenS
 - The HTTP/2 opening is a TLS record of its own. Each DATA frame is too: at most 16,375 bytes in Chromium, 16,000 in Firefox.
 - Chromium gives flow-control window back at half, Firefox at a third.
 - Asked for a new key, Chromium answers with its next write, Firefox at once.
-- Firefox says GOAWAY and `close_notify` before it closes. Chromium just closes. With a ticket to offer, it leaves out `session_ticket`.
+- Firefox says GOAWAY and `close_notify` before it closes. Chromium just closes. With a TLS 1.3 ticket to offer, Firefox leaves out `session_ticket`.
 
 After a redirect, the headers a browser changes move: Chromium's `sec-ch-ua` group goes behind `Sec-Fetch-Dest`, Firefox's `Referer` ahead of `Origin`.
 
