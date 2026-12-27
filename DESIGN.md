@@ -10,7 +10,7 @@ Blood's cryptography is pre-alpha and unaudited, and so is ours. That is accepte
 
 | Need | Blood v0.0.24 | What we do |
 |---|---|---|
-| Record protection | `tls.HalfConn`, `record_frame`, `push_plain_record`: public | Use it |
+| Record protection | `tls.HalfConn`, `record_frame`, `push_plain_record`: public | Use `record_frame` and `push_plain_record`; own `HalfConn13` over `std.crypto` AEADs so TLS 1.3 strips trailing padding from the end instead of scanning the whole record |
 | Key schedule | `tls.KeySchedule` is public, but takes a 32-byte secret only | Own schedule over the public `hkdf_extract` and `derive_secret`, since a hybrid secret is 64 bytes |
 | Transcript | `tls.hash_into`: public | Keep the messages and hash them at each step: a few KB, five times |
 | Certificates | `verify_server_chain`, `verify_signature`, `TrustStore`: public | Use them |

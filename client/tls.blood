@@ -7,6 +7,11 @@ namespace bloody_impersonate
 priv const IDLE_MAX: u8 = 32
 /// The most plaintext one record holds (§5.1).
 priv const PLAIN_MAX: u64 = 16384
+/// Records sealed under one key before `TlsClient.seal` rotates it (§5.5): 2^23.
+priv const KEY_UPDATE_AFTER13: u64 = 8_388_608
+/// Maximum records decrypted under one key before refusing with `SeqOverflow` (§5.5): 2^24.
+priv const RECORD_READ_LIMIT13: u64 = 16_777_216
+priv const AEAD_TAG_LEN13: u64 = 16
 
 /// Why a connection failed.
 @derive(Eq, Show)
@@ -53,8 +58,8 @@ pub struct TlsClient {
     priv retried: bool
     priv suite: tls.CipherSuite
     priv secrets: Secrets
-    priv read: tls.HalfConn
-    priv write: tls.HalfConn
+    priv read: HalfConn13
+    priv write: HalfConn13
     /// ServerHello came: records both ways are protected.
     priv keyed: bool
     /// The change_cipher_spec that middleboxes look for went out (§D.4).
@@ -79,18 +84,161 @@ pub struct TlsClient {
     priv dead: bool
 }
 
+/// One direction of TLS 1.3 record protection (§5.2, §7.3), held inline so keys wipe in place.
+priv struct HalfConn13 {
+    priv alg: tls.AeadAlg
+    priv key: [u8; 32]
+    priv aes: std.crypto.AesGcmKey
+    priv iv: [u8; 12]
+    priv seq: u64
+    priv live: bool
+}
+
 /// A direction with no key: it seals and opens nothing.
-priv fn unkeyed(suite: tls.CipherSuite) -> tls.HalfConn {
-    let zeros: [u8; 48] = [0; 48]
-    let h = tls.HalfConn.from_secret(suite, zeros[0..suite.hash().len()])
-    h.retire()
-    h
+priv fn half13_unkeyed() -> HalfConn13 {
+    HalfConn13 {
+        alg: .Aes128Gcm,
+        key: [0; 32],
+        aes: std.crypto.Wipe.wipe_blank(),
+        iv: [0; 12],
+        seq: std.u64.MAX,
+        live: false,
+    }
+}
+
+priv fn half13_retire(mut h: HalfConn13) {
+    h.live = false
+    std.mem.volatile_zero(mut h.key)
+    h.aes.wipe()
+    std.mem.volatile_zero(mut h.iv)
+    h.seq = std.u64.MAX
+}
+
+priv fn half13_is_spent(h: HalfConn13) -> bool { h.seq >= KEY_UPDATE_AFTER13 }
+
+@inline(always)
+priv fn half13_nonce(h: HalfConn13) -> [u8; 12] {
+    let n: [u8; 12] = h.iv
+    std.bytes.store_u64_be_slice(mut n, 4, std.bytes.load_u64_be(h.iv, 4) ^ h.seq)
+    n
 }
 
 /// Puts the keys of `secret` in `slot`.
-priv fn install(mut slot: tls.HalfConn, suite: tls.CipherSuite, secret: [u8; 48]) {
-    let old = std.mem.replace(mut slot, tls.HalfConn.from_secret(suite, secret[0..suite.hash().len()]))
-    old.wipe()
+priv fn install(mut slot: HalfConn13, suite: tls.CipherSuite, secret: [u8; 48]) {
+    half13_retire(mut slot)
+    let alg = suite.aead()
+    let hash = suite.hash()
+    let s = secret[0..hash.len()]
+    let klen = alg.key_len()
+    slot.alg = alg
+    tls.hkdf_expand_label(hash, s, "key", "", mut slot.key[0..klen])
+    if alg is .Aes128Gcm | .Aes256Gcm {
+        let ok = (try slot.aes.init_in_place(slot.key[0..klen])).is_ok()
+        std.mem.volatile_zero(mut slot.key)
+        if !ok {
+            half13_retire(mut slot)
+            return
+        }
+    }
+    tls.hkdf_expand_label(hash, s, "iv", "", mut slot.iv)
+    slot.seq = 0
+    slot.live = true
+}
+
+priv fn half13_seal(mut h: HalfConn13, kind: tls.RecordKind, content: [u8], mut out: std.bytes.Bytes)
+    requires content.len <= PLAIN_MAX && !(kind is tls.RecordKind.ChangeCipherSpec) && (content.len > 0 || kind is tls.RecordKind.ApplicationData) {
+    if !h.live || h.seq == std.u64.MAX { return }
+    let rec_body = content.len + 1 + AEAD_TAG_LEN13
+    let header: [u8; 5] = [
+        tls.RecordKind.ApplicationData.code(),
+        0x03,
+        0x03,
+        (rec_body >> 8).to_u8(),
+        (rec_body & 0xff).to_u8(),
+    ]
+    let mark = out.len()
+    out.reserve(tls.RECORD_HEADER_LEN + rec_body)
+    out.push_bytes(header)
+    let inner_type: [u8; 1] = [kind.code()]
+    let nonce = half13_nonce(h)
+    let ok = match h.alg {
+        .Aes128Gcm | .Aes256Gcm => {
+            if h.aes.rounds() == 10u8 || h.aes.rounds() == 14u8 {
+                (try h.aes.seal_spans(nonce, header, content, "", inner_type, mut out)).is_ok()
+            } else {
+                false
+            }
+        }
+        .ChaCha20Poly1305 => {
+            (try std.crypto.chacha20_poly1305_seal_spans(h.key, nonce, header, content, "", inner_type, mut out)).is_ok()
+        }
+    }
+    std.mem.volatile_zero(mut nonce)
+    if !ok {
+        out.truncate_zeroize(mark)
+        return
+    }
+    h.seq += 1
+}
+
+/// Opens one protected TLS 1.3 record, verifying its tag before exposing plaintext and stripping
+/// trailing zero padding from the end to recover the inner content type (§5.2, §5.4).
+priv fn half13_open(mut h: HalfConn13, record: [u8], mut plain: std.bytes.Bytes) -> tls.RecordKind fails { tls.RuleBroken } {
+    if record.len < tls.RECORD_HEADER_LEN { fail broken(.BadRecord) }
+    if record[0] != tls.RecordKind.ApplicationData.code() { fail broken(.BadRecord) }
+    if !h.live || h.seq >= RECORD_READ_LIMIT13 { fail broken(.SeqOverflow) }
+    let body = record[tls.RECORD_HEADER_LEN..record.len]
+    if body.len > tls.RECORD_MAX_CIPHER { fail broken(.RecordOverflow) }
+    if std.bytes.load_u16_be(record, 3).to_u64() != body.len { fail broken(.BadRecord) }
+    if body.len < AEAD_TAG_LEN13 { fail broken(.BadRecordMac) }
+    let mark = plain.len()
+    let nonce = half13_nonce(h)
+    try {
+        match h.alg {
+            .Aes128Gcm | .Aes256Gcm => {
+                try { h.aes.open(nonce, record[0..tls.RECORD_HEADER_LEN], body, mut plain)? } catch { _ => fail broken(.BadRecordMac) }
+            }
+            .ChaCha20Poly1305 => {
+                try { std.crypto.chacha20_poly1305_open(h.key, nonce, record[0..tls.RECORD_HEADER_LEN], body, mut plain)? } catch { _ => fail broken(.BadRecordMac) }
+            }
+        }
+    } catch {
+        err => {
+            std.mem.volatile_zero(mut nonce)
+            fail err
+        }
+    }
+    std.mem.volatile_zero(mut nonce)
+    let end = plain.len()
+    if end - mark > PLAIN_MAX + 1 {
+        plain.truncate_zeroize(mark)
+        fail broken(.RecordOverflow)
+    }
+    let at = end
+    let view = plain.view_of()
+    while at > mark && view[at - 1] == 0 { at -= 1 }
+    if at == mark {
+        plain.truncate_zeroize(mark)
+        fail broken(.BadRecord)
+    }
+    let kind = match tls.RecordKind.from_code(view[at - 1]) {
+        .Some(k) => k
+        .None => {
+            plain.truncate_zeroize(mark)
+            fail broken(.BadRecord)
+        }
+    }
+    if kind is .ChangeCipherSpec {
+        plain.truncate_zeroize(mark)
+        fail broken(.BadRecord)
+    }
+    if at - 1 == mark && !(kind is .ApplicationData) {
+        plain.truncate_zeroize(mark)
+        fail broken(.BadRecord)
+    }
+    plain.truncate_zeroize(at - 1)
+    h.seq += 1
+    kind
 }
 
 /// Appends `spec`'s ClientHello for `host` to `tx` and answers the connection that awaits its
@@ -123,7 +271,7 @@ priv fn start_tls(
     let suite: tls.CipherSuite = .Aes128GcmSha256
     TlsClient {
         spec, host: host.clone(), name, seed, kyber, phase: .ServerHello, retry_group: .None, retried: false, suite,
-        secrets: no_secrets(), read: unkeyed(suite), write: unkeyed(suite), keyed: false, ccs_sent: false,
+        secrets: no_secrets(), read: half13_unkeyed(), write: half13_unkeyed(), keyed: false, ccs_sent: false,
         cert_requested: false, messages, inbox: std.bytes.Bytes.new(), leaf: [], trust: [0; 32], delegated: .None,
         negotiated: Negotiated { alpn: .None, alps: .None, alps_code: 0, record_max: PLAIN_MAX },
         offered, resumed: false, tickets: [], v12: tls12_none(), key_update_pending: false, idle: 0, peer_closed: false, dead: false,
@@ -193,9 +341,9 @@ pub fn TlsClient.seal(mut c: TlsClient, data: [u8], mut tx: std.bytes.Bytes) fai
     if data.len > 0 && c.key_update_pending { update_write_key(mut c, mut tx) }
     let at: u64 = 0
     while at < data.len {
-        if c.write.is_spent() { update_write_key(mut c, mut tx) }
+        if half13_is_spent(c.write) { update_write_key(mut c, mut tx) }
         let n = std.num.min(c.negotiated.record_max, data.len - at)
-        c.write.seal(.ApplicationData, data[at..at + n], mut tx)
+        half13_seal(mut c.write, .ApplicationData, data[at..at + n], mut tx)
         at += n
     }
 }
@@ -209,14 +357,11 @@ pub fn TlsClient.close(move c: TlsClient, mut tx: std.bytes.Bytes) {
 /// Ends the connection without sending close_notify, wiping every key.
 priv fn tls_abort(move c: TlsClient) {
     retire(mut c)
-    let TlsClient { read, write, .. } = c
-    read.wipe()
-    write.wipe()
 }
 
 priv fn retire(mut c: TlsClient) {
-    c.read.retire()
-    c.write.retire()
+    half13_retire(mut c.read)
+    half13_retire(mut c.write)
     wipe_secrets(mut c.secrets)
     tls12_retire(mut c.v12)
     std.mem.volatile_zero(mut c.seed)
@@ -232,7 +377,7 @@ priv fn push_alert(mut c: TlsClient, level: u8, alert: tls.Alert, mut tx: std.by
     let content: [u8; 2] = [level, alert.code()]
     if c.keyed {
         push_ccs(mut c, mut tx)
-        c.write.seal(.Alert, content, mut tx)
+        half13_seal(mut c.write, .Alert, content, mut tx)
     } else {
         tls.push_plain_record(.Alert, TLS_1_2, content, mut tx)
     }
@@ -274,7 +419,7 @@ priv fn take_record(
     }
     let mark = plain.len()
     let inner: tls.RecordKind = if c.keyed {
-        c.read.open(rx[0..total], mut plain)?
+        half13_open(mut c.read, rx[0..total], mut plain)?
     } else {
         plain.push_bytes(rx[tls.RECORD_HEADER_LEN..total])
         kind
@@ -512,7 +657,7 @@ priv fn on_finished(mut c: TlsClient, msg: [u8], mut tx: std.bytes.Bytes) fails 
     out.push_bytes(mine[0..n])
     std.mem.volatile_zero(mut mine)
     // BoringSSL puts its whole flight in one record.
-    c.write.seal(.Handshake, out, mut tx)
+    half13_seal(mut c.write, .Handshake, out, mut tx)
     c.messages.push_bytes(out.view_range(out.len() - 4 - n, out.len()))
     enter_resumption(mut c.secrets, hash, c.messages)
     install(mut c.read, c.suite, c.secrets.server)
@@ -562,7 +707,7 @@ priv fn on_key_update(mut c: TlsClient, msg: [u8], mut tx: std.bytes.Bytes) fail
 /// Announces the next write key under this one, then moves to it (§7.2).
 priv fn update_write_key(mut c: TlsClient, mut tx: std.bytes.Bytes) {
     c.key_update_pending = false
-    c.write.seal(.Handshake, b"\x18\x00\x00\x01\x00", mut tx)
+    half13_seal(mut c.write, .Handshake, b"\x18\x00\x00\x01\x00", mut tx)
     update_secret(mut c.secrets.client, c.suite.hash())
     install(mut c.write, c.suite, c.secrets.client)
 }

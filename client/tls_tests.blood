@@ -549,3 +549,103 @@ test "a retry that drops the ticket adds no session_ticket the first Firefox hel
     let ch2_exts = hello_extension_codes(tx2.view_range(6, tx2.len()))?
     assert !ch2_exts.contains(EXT_SESSION_TICKET)
 }
+
+/// Seals raw inner plaintext bytes (including content type and optional padding) under `h`'s key
+/// and current sequence number, for testing `HalfConn13.open` edge cases.
+priv fn seal_raw_inner13(h: HalfConn13, inner: [u8]) -> std.bytes.Bytes {
+    let rec_body = inner.len + AEAD_TAG_LEN13
+    let header: [u8; 5] = [
+        tls.RecordKind.ApplicationData.code(),
+        0x03,
+        0x03,
+        (rec_body >> 8).to_u8(),
+        (rec_body & 0xff).to_u8(),
+    ]
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(header)
+    let nonce = half13_nonce(h)
+    assert (try h.aes.seal_spans(nonce, header, inner, "", "", mut out)).is_ok()
+    out
+}
+
+test "HalfConn13 matches tls.HalfConn wire output, strips padding, checks rules and wipes" {
+    let secret: [u8; 48] = [0x42; 48]
+    // 1. Wire-identical seal and round-trip open across all three TLS 1.3 cipher suites.
+    for suite in [tls.CipherSuite.Aes128GcmSha256, .Aes256GcmSha384, .ChaCha20Poly1305Sha256] {
+        let w = half13_unkeyed()
+        let r = half13_unkeyed()
+        install(mut w, suite, secret)
+        install(mut r, suite, secret)
+        let ref_w = tls.HalfConn.from_secret(suite, secret[0..suite.hash().len()])
+        for msg in ["", "hello", "0123456789abcdef"] {
+            let wire = std.bytes.Bytes.new()
+            let ref_wire = std.bytes.Bytes.new()
+            half13_seal(mut w, .ApplicationData, msg, mut wire)
+            ref_w.seal(.ApplicationData, msg, mut ref_wire)
+            assert std.bytes.eq(wire, ref_wire)
+            let plain = std.bytes.Bytes.new()
+            let kind = try half13_open(mut r, wire, mut plain)
+            assert kind is .Ok(.ApplicationData) && std.bytes.eq(plain, msg)
+        }
+        ref_w.wipe()
+        half13_retire(mut w)
+        half13_retire(mut r)
+    }
+
+    // 2. Trailing zero padding (1, 16, 255 bytes) is stripped from the end.
+    let h = half13_unkeyed()
+    install(mut h, .Aes128GcmSha256, secret)
+    for pad in [1u64, 16, 255] {
+        let inner = std.bytes.Bytes.new()
+        inner.push_bytes(b"payload")
+        inner.push_byte(tls.RecordKind.ApplicationData.code())
+        for _ in 0u64..pad { inner.push_byte(0) }
+        let rec = seal_raw_inner13(h, inner)
+        let plain = std.bytes.Bytes.new()
+        plain.push_bytes(b"keep:")
+        let kind = half13_open(mut h, rec, mut plain)?
+        assert kind is .ApplicationData && std.bytes.eq(plain, b"keep:payload")
+    }
+
+    // 3. Invalid inner plaintexts and bad tags fail with the exact rule and leave `plain` untouched.
+    let plain = std.bytes.Bytes.new()
+    plain.push_bytes(b"prefix")
+    // All-zero inner plaintext -> BadRecord.
+    let all_zero = seal_raw_inner13(h, [0u8; 8])
+    assert (try half13_open(mut h, all_zero, mut plain)) == .Err(tls.RuleBroken { rule: .BadRecord })
+    assert std.bytes.eq(plain, b"prefix")
+    // Inner ChangeCipherSpec -> BadRecord.
+    let inner_ccs = seal_raw_inner13(h, [tls.RecordKind.ChangeCipherSpec.code(), 0])
+    assert (try half13_open(mut h, inner_ccs, mut plain)) == .Err(tls.RuleBroken { rule: .BadRecord })
+    assert std.bytes.eq(plain, b"prefix")
+    // Unknown inner content type -> BadRecord.
+    let unknown = seal_raw_inner13(h, b"abc\xff")
+    assert (try half13_open(mut h, unknown, mut plain)) == .Err(tls.RuleBroken { rule: .BadRecord })
+    assert std.bytes.eq(plain, b"prefix")
+    // Empty inner Handshake and Alert -> BadRecord.
+    let empty_hs = seal_raw_inner13(h, [tls.RecordKind.Handshake.code(), 0, 0])
+    assert (try half13_open(mut h, empty_hs, mut plain)) == .Err(tls.RuleBroken { rule: .BadRecord })
+    let empty_alert = seal_raw_inner13(h, [tls.RecordKind.Alert.code()])
+    assert (try half13_open(mut h, empty_alert, mut plain)) == .Err(tls.RuleBroken { rule: .BadRecord })
+    assert std.bytes.eq(plain, b"prefix")
+    // Inner plaintext longer than PLAIN_MAX + 1 -> RecordOverflow.
+    let too_long = Vec.filled<u8>(PLAIN_MAX + 2, 0)
+    too_long[0] = tls.RecordKind.ApplicationData.code()
+    let rec_over = seal_raw_inner13(h, too_long)
+    assert (try half13_open(mut h, rec_over, mut plain)) == .Err(tls.RuleBroken { rule: .RecordOverflow })
+    assert std.bytes.eq(plain, b"prefix")
+    // Tampered AEAD tag -> BadRecordMac.
+    let good = seal_raw_inner13(h, [tls.RecordKind.ApplicationData.code()])
+    let bad_tag = std.slice.to_vec(good.view_of())
+    bad_tag[bad_tag.len() - 1] = bad_tag[bad_tag.len() - 1] ^ 1
+    assert (try half13_open(mut h, bad_tag, mut plain)) == .Err(tls.RuleBroken { rule: .BadRecordMac })
+    assert std.bytes.eq(plain, b"prefix")
+
+    // 4. Sequence limit and retire wipe.
+    h.seq = RECORD_READ_LIMIT13
+    assert (try half13_open(mut h, good, mut plain)) == .Err(tls.RuleBroken { rule: .SeqOverflow })
+    half13_retire(mut h)
+    assert !h.live && h.seq == std.u64.MAX
+    assert std.bytes.eq(h.key, [0u8; 32]) && std.bytes.eq(h.iv, [0u8; 12])
+    assert (try half13_open(mut h, good, mut plain)) == .Err(tls.RuleBroken { rule: .SeqOverflow })
+}
