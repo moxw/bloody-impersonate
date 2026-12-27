@@ -946,6 +946,16 @@ priv fn tls12_on_finished(mut c: TlsClient, msg: [u8], mut tx: std.bytes.Bytes) 
     c.phase = .Connected
 }
 
+/// Whether application data may go out before the server's Finished (False Start, RFC 7918 §4).
+/// A whitelist of suites and groups would add nothing: `tls12_suite` takes only ECDHE with an AEAD of
+/// 128 bits or more, ServerKeyExchange only the hello's own curves, and `tls12_enter` refuses a
+/// server that says TLS 1.3 was taken away. Our Finished goes out first in a full handshake alone,
+/// and by then the chain, the name and the key exchange's signature have been checked.
+priv fn tls12_may_send_early(c: TlsClient) -> bool {
+    c.spec.false_start && !c.dead && c.v12.active && !c.resumed && c.v12.write_keyed
+        && c.phase is .Finished && c.negotiated.alpn is .Some(_)
+}
+
 /// Seals TLS 1.2 application data records.
 priv fn tls12_seal(mut c: TlsClient, data: [u8], mut tx: std.bytes.Bytes) fails { TlsError } {
     let at: u64 = 0

@@ -146,6 +146,9 @@ pub struct HelloSpec {
     pub defer_key_update: bool = false
     /// Chromium closes connections with a bare TCP FIN and no TLS `close_notify`.
     pub omit_close_notify: bool = false
+    /// In a full TLS 1.2 handshake, BoringSSL lets data out behind its own Finished, one round trip
+    /// before the server's arrives (False Start, RFC 7918).
+    pub false_start: bool = false
 }
 
 /// The groups a hello built from this spec sends shares for, GREASE left out.

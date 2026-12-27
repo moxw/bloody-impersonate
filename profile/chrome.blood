@@ -72,6 +72,9 @@ priv fn chrome_hello(era: ChromeEra) -> HelloSpec {
         permute: era.permute
         defer_key_update: true
         omit_close_notify: true
+        // Chromium's releases from 100 to 157 do; its main branch stopped in December 2026. NSS doesn't
+        // once it has offered ECH, real or GREASE, and what Safari does isn't published.
+        false_start: true
     }
 }
 

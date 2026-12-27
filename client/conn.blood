@@ -88,6 +88,14 @@ pub struct ConnOptions {
 /// Connects to `host` and finishes a handshake that opens with `spec`, all before `deadline`.
 pub fn Conn.open(move spec: HelloSpec, host: str, port: u16, roots: tls.TrustStore, move options: ConnOptions, deadline: u64) -> Conn
     needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ConnError } {
+    conn_open_with(move spec, host, port, roots, move options, false, deadline)?
+}
+
+/// Like `Conn.open`. With `early` it may answer as soon as the server can be written to, before its
+/// Finished: the first `read` then checks that, and gives nothing out if it is wrong or missing.
+priv fn conn_open_with(
+    move spec: HelloSpec, host: str, port: u16, roots: tls.TrustStore, move options: ConnOptions, early: bool, deadline: u64,
+) -> Conn needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ConnError } {
     let ConnOptions { proxy, user_agent, ticket: offered } = options
     errdefer { wipe_opt_ticket(mut offered) }
     let random = std.sys.Random.bytes(32) ?? fail .NoRandom
@@ -126,6 +134,7 @@ pub fn Conn.open(move spec: HelloSpec, host: str, port: u16, roots: tls.TrustSto
         c.flush(deadline)?
         while c.advance(roots)? is .Handshaking {
             c.flush(deadline)?
+            if early && tls12_may_send_early(c.tls) { break }
             c.fill(deadline)?
         }
         c.flush(deadline)?
@@ -147,6 +156,9 @@ priv fn watch(fd: std.os.Fd) -> std.sys.Poller needs { std.sys.Net, std.sys.Poll
 
 /// The protocol the server chose from ALPN.
 pub fn Conn.alpn(c: Conn) -> Option<str> { c.tls.alpn() }
+
+/// Whether the server's Finished was right: until then nothing shows who had a hand in the handshake.
+priv fn conn_is_verified(c: Conn) -> bool { c.tls.phase is .Connected }
 
 /// Whether this connection resumed from a session ticket.
 pub fn Conn.resumed(c: Conn) -> bool { c.tls.resumed() }

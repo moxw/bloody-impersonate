@@ -130,9 +130,9 @@ priv fn start_tls(
     }
 }
 
-/// The protocol the server chose from ALPN, once the handshake is over.
+/// The protocol the server chose from ALPN, once `seal` works.
 pub fn TlsClient.alpn(c: TlsClient) -> Option<str> {
-    if c.phase is .Connected { c.negotiated.alpn.clone() } else { .None }
+    if c.phase is .Connected || tls12_may_send_early(c) { c.negotiated.alpn.clone() } else { .None }
 }
 
 /// The server's ALPS settings: HTTP/2 frames, when the protocol is `h2`.
@@ -186,9 +186,11 @@ pub fn TlsClient.advance(
     if c.peer_closed { .PeerClosed } else if c.phase is .Connected { .Open } else { .Handshaking }
 }
 
-/// Seals `data` into as many records as it takes.
+/// Seals `data` into as many records as it takes. With `HelloSpec.false_start` this can work while
+/// `advance` still answers `Handshaking`: only the server can read what goes out then, but nothing
+/// yet shows that the handshake was not tampered with.
 pub fn TlsClient.seal(mut c: TlsClient, data: [u8], mut tx: std.bytes.Bytes) fails { TlsError } {
-    if c.dead || !(c.phase is .Connected) { fail .Closed }
+    if c.dead || !(c.phase is .Connected || tls12_may_send_early(c)) { fail .Closed }
     if c.v12.active { return tls12_seal(mut c, data, mut tx)? }
     if data.len > 0 && c.key_update_pending { update_write_key(mut c, mut tx) }
     let at: u64 = 0

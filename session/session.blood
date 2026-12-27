@@ -351,7 +351,9 @@ priv fn Session.open_once(mut s: Session, mut f: HeaderFacts, extra: Vec<Header>
             }
             .Err(lost) => {
                 s.return_link(move link)
-                // A server may close an idle connection just as a request goes out on it.
+                // A server may close an idle connection just as a request goes out on it. A new one gets
+                // no second try: its request can be out before the server's Finished, and whoever cut
+                // it off may have let the server act on it.
                 let again = match lost.again { .Never => false, .IfIdempotent => reused && idempotent, .Always => true }
                 if !again || tries == TRIES_MAX { fail lost.error }
             }
@@ -363,7 +365,7 @@ priv fn Session.open_once(mut s: Session, mut f: HeaderFacts, extra: Vec<Header>
 /// Puts a still-usable connection back into `s.links`, or closes it otherwise.
 priv fn Session.return_link(mut s: Session, move link: Link) needs { std.sys.Net, std.sys.Poll } {
     s.collect_tickets(mut link)
-    if link.usable {
+    if link.usable && conn_is_verified(link.conn) {
         s.links.push_linear(move link)
         if s.links.len_linear() > IDLE_LINKS_MAX {
             if s.links.try_remove(0) is .Some(oldest) {

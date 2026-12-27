@@ -87,7 +87,7 @@ priv fn open_link(options: SessionOptions, url: http.Url, roots: tls.TrustStore,
     needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RequestError } {
     let profile = options.profile
     let with = ConnOptions { proxy: options.proxy.clone(), user_agent: profile.user_agent(), ticket }
-    let conn = try { Conn.open(profile.hello(), url.host, url.port, roots, move with, deadline)? } catch { error => fail .Connection { error } }
+    let conn = try { conn_open_with(profile.hello(), url.host, url.port, roots, move with, true, deadline)? } catch { error => fail .Connection { error } }
     let is_h2 = conn.alpn() == .Some("h2")
     let tx = std.bytes.Bytes.new()
     let h2: Option<H2Client> = .None

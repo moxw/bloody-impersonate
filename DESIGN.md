@@ -23,7 +23,7 @@ Blood's cryptography is pre-alpha and unaudited, and so is ours. That is accepte
 | ALPS (17513, 17613) | None | Sent; when the server answers, the client's own EncryptedExtensions follows |
 | X25519MLKEM768 | None (`types.blood` reserves the code point) | `kem/kyber.blood`: ML-KEM-768 and the round-3 Kyber Chrome 124 used |
 | P-384 and P-521 shares | P-384 exists but is not negotiated; no P-521 | Both, when a server asks for one with a retry or picks it in TLS 1.2 (`kem/p521.blood`) |
-| TLS 1.2 | None | `client/tls12.blood`: ECDHE with AES-GCM or ChaCha20. The CBC and static-RSA suites browsers still offer are refused by name when a server picks one |
+| TLS 1.2 | None | `client/tls12.blood`: ECDHE with AES-GCM or ChaCha20. The CBC and static-RSA suites browsers still offer are refused by name when a server picks one. Chromium profiles send the first request before the server's Finished (False Start, RFC 7918) |
 | Session tickets | None | `client/ticket.blood`: TLS 1.3 and 1.2, each used once, for the host that gave it, under the trust store that vouched for it |
 | HTTP/2 SETTINGS | Fixed: `2:0;3:0;(4);6` | Own framing, any settings in any order |
 | HTTP/2 pseudo-header order | Buffered requests fix `:method` first; `open_stream` takes a caller's list | Own HEADERS, in the profile's order |

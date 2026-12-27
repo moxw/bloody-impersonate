@@ -1,0 +1,555 @@
+/// TLS 1.2 False Start (RFC 7918) against a scripted server that can hold its Finished back, get it
+/// wrong or leave it out. Nothing here measures time: a server that waits for the request before its
+/// Finished gets none from a client that waits too.
+namespace bloody_impersonate
+
+/// What the server does once it has the client's Finished.
+@derive(Copy, Eq, Show)
+priv enum Script12 {
+    /// Waits for the request, then finishes the handshake and answers.
+    Good
+    /// Finishes first, as servers do.
+    Prompt
+    /// As `Good`, with every handshake message after the request in records of one byte.
+    Tiny
+    /// The rest wait for the request too, then:
+    WrongFinished
+    HangUp
+    /// A ticket and ChangeCipherSpec, then nothing more.
+    HangUpKeyed
+    /// Finished under no key.
+    NoChangeCipherSpec
+    /// An answer in the clear, ahead of ChangeCipherSpec.
+    PlainAnswer
+    /// An answer under the right key, ahead of Finished.
+    EarlyAnswer
+    Alert
+    /// Nothing, until the client leaves.
+    Silent
+}
+
+priv const TICKET12: str = "a ticket of the scripted server"
+
+/// The server's side of a TLS 1.2 connection: ECDHE-ECDSA over X25519, AES-128-GCM.
+priv struct Server12 {
+    priv messages: std.bytes.Bytes
+    priv client_random: Vec<u8>
+    priv master: [u8; 48]
+    priv read: HalfConn12
+    priv write: HalfConn12
+}
+
+priv fn server12() -> Server12 {
+    Server12 { messages: std.bytes.Bytes.new(), client_random: [], master: [0; 48], read: half12_unkeyed(), write: half12_unkeyed() }
+}
+
+priv const RANDOM12: [u8; 32] = [0x42; 32]
+
+priv fn server12_message(mut s: Server12, kind: u8, body: [u8], mut tx: std.bytes.Bytes) {
+    let msg = std.bytes.Bytes.new()
+    msg.push_byte(kind)
+    msg.push_u24_be(body.len.to_u32())
+    msg.push_bytes(body)
+    s.messages.push_bytes(msg)
+    tls.push_plain_record(.Handshake, TLS_1_2, msg, mut tx)
+}
+
+priv fn server12_install(mut s: Server12) fails { tls.RuleBroken } {
+    let randoms = std.bytes.Bytes.new()
+    randoms.push_bytes(RANDOM12)
+    randoms.push_bytes(s.client_random)
+    let block: [u8; 40] = [0; 40]
+    tls12_prf(.Sha256, s.master, "key expansion", randoms, mut block)
+    half12_install(mut s.read, .Aes128Gcm, block[0..16], block[32..36])?
+    half12_install(mut s.write, .Aes128Gcm, block[16..32], block[36..40])?
+}
+
+/// Answers the ClientHello record `hello` up to ServerHelloDone, or with a ServerHello alone when
+/// `resume` holds the master secret of the ticket it brought.
+priv fn server12_hello(mut s: Server12, hello: [u8], pki: TestPki, alpn: str, ask_cert: bool, resume: Option<[u8; 48]>) -> std.bytes.Bytes fails { tls.RuleBroken } {
+    let tx = std.bytes.Bytes.new()
+    s.messages.push_bytes(hello[5..hello.len])
+    s.client_random = std.slice.to_vec(hello[11..43])
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(TLS_1_2)
+    b.push_bytes(RANDOM12)
+    if resume is .Some(_) { b.push_bytes(hello[43..76]) } else { b.push_byte(0) }
+    b.push_u16_be(0xc02b)
+    b.push_byte(0)
+    let exts = open_len(mut b, 2)
+    b.push_bytes(b"\xff\x01\x00\x01\x00\x00\x17\x00\x00")
+    // Only a full handshake with a client that takes tickets brings one.
+    if resume is .None && server12_offered(hello, EXT_SESSION_TICKET) is .Some(_) { b.push_bytes(b"\x00\x23\x00\x00") }
+    if !alpn.is_empty() {
+        b.push_u16_be(EXT_ALPN)
+        let body = open_len(mut b, 2)
+        let list = open_len(mut b, 2)
+        b.push_byte(alpn.len().to_u8())
+        b.push_bytes(alpn)
+        close_len(mut b, list, 2)
+        close_len(mut b, body, 2)
+    }
+    close_len(mut b, exts, 2)
+    server12_message(mut s, HS_SERVER_HELLO, b, mut tx)
+    if resume is .Some(master) {
+        s.master = master
+        server12_install(mut s)?
+        return tx
+    }
+    b.clear()
+    let list = open_len(mut b, 3)
+    let cert = open_len(mut b, 3)
+    b.push_bytes(pki.leaf)
+    close_len(mut b, cert, 3)
+    close_len(mut b, list, 3)
+    server12_message(mut s, HS_CERTIFICATE, b, mut tx)
+    b.clear()
+    b.push_bytes(b"\x03\x00\x1d\x20")
+    let _ = push_ecdhe_public(mut b, test_seed(12), GROUP_X25519)
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(s.client_random)
+    signed.push_bytes(RANDOM12)
+    signed.push_bytes(b)
+    b.push_u16_be(0x0403)
+    let sig = open_len(mut b, 2)
+    b.push_bytes(tls.ecdsa_p256_sign(LEAF_KEY, std.crypto.sha256(signed)))
+    close_len(mut b, sig, 2)
+    server12_message(mut s, HS_SERVER_KEY_EXCHANGE, b, mut tx)
+    if ask_cert { server12_message(mut s, HS_CERTIFICATE_REQUEST, b"\x01\x40\x00\x02\x04\x03\x00\x00", mut tx) }
+    server12_message(mut s, HS_SERVER_HELLO_DONE, b"", mut tx)
+    tx
+}
+
+priv fn server12_offered(hello: [u8], code: u16) -> Option<Vec<u8>> {
+    let parsed = ClientHello.parse(hello) ?? return .None
+    let body = parsed.extension(code) ?? return .None
+    .Some(std.slice.to_vec(body))
+}
+
+/// Takes the client's key exchange, ChangeCipherSpec and Finished, or the last two of a resumed
+/// handshake, and answers whether they are right.
+priv fn server12_client_flight(mut s: Server12, records: Vec<Vec<u8>>, resumed: bool) -> bool fails { tls.RuleBroken } {
+    if records.len() != if resumed { 2 } else { 3 } { return false }
+    if !resumed {
+        let sent = records[0].view_of()
+        s.messages.push_bytes(sent[5..sent.len])
+        let shared = std.bytes.Bytes.new()
+        let kept: Option<KyberKey> = .None
+        push_shared_secret(mut shared, test_seed(12), GROUP_X25519, false, mut kept, sent[sent.len - 32..sent.len]) ?? return false
+        tls12_master_secret(.Sha256, shared, s.messages, mut s.master)
+        server12_install(mut s)?
+    }
+    let want: [u8; 12] = [0; 12]
+    tls12_verify_data(.Sha256, s.master, "client finished", s.messages, mut want)
+    let got = std.bytes.Bytes.new()
+    let kind = half12_open(mut s.read, records[records.len() - 1], mut got)?
+    s.messages.push_bytes(got)
+    kind is .Handshake && got.len() == 16 && std.bytes.eq(got.view_range(4, 16), want)
+}
+
+/// Appends the server's ticket, ChangeCipherSpec and Finished, as `script` has them.
+priv fn server12_finish(mut s: Server12, script: Script12, ticket: bool, mut tx: std.bytes.Bytes) fails { tls.RuleBroken } {
+    let step: u64 = if script is .Tiny { 1 } else { 1000 }
+    if script is .Alert {
+        tls.push_plain_record(.Alert, TLS_1_2, b"\x02\x28", mut tx)
+        return
+    }
+    if ticket {
+        let nst = build_nst12(300, TICKET12)
+        s.messages.push_bytes(nst)
+        let at: u64 = 0
+        while at < nst.len() {
+            tls.push_plain_record(.Handshake, TLS_1_2, nst.view_of()[at..std.num.min(at + step, nst.len())], mut tx)
+            at += step
+        }
+    }
+    let answer = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"
+    if script is .PlainAnswer { tls.push_plain_record(.ApplicationData, TLS_1_2, answer, mut tx) }
+    if !(script is .NoChangeCipherSpec) { tls.push_plain_record(.ChangeCipherSpec, TLS_1_2, b"\x01", mut tx) }
+    if script is .HangUpKeyed { return }
+    if script is .EarlyAnswer { half12_seal(mut s.write, .ApplicationData, answer, mut tx)? }
+    let fin = std.bytes.Bytes.new()
+    fin.push_bytes(b"\x14\x00\x00\x0c")
+    let verify: [u8; 12] = [0; 12]
+    tls12_verify_data(.Sha256, s.master, "server finished", s.messages, mut verify)
+    if script is .WrongFinished { verify[11] ^= 1 }
+    fin.push_bytes(verify)
+    s.messages.push_bytes(fin)
+    if script is .NoChangeCipherSpec { return tls.push_plain_record(.Handshake, TLS_1_2, fin, mut tx) }
+    let at: u64 = 0
+    while at < fin.len() {
+        half12_seal(mut s.write, .Handshake, fin.view_range(at, std.num.min(at + step, fin.len())), mut tx)?
+        at += step
+    }
+}
+
+/// Reads `n` whole records.
+priv fn recv_records12(fd: std.os.Fd, mut rx: std.bytes.Bytes, n: u64) -> Vec<Vec<u8>> needs { std.sys.Net } {
+    let out: Vec<Vec<u8>> = []
+    while out.len() < n {
+        while rx.len() < 5 || rx.len() < 5 + std.bytes.load_u16_be(rx, 3).to_u64() {
+            if (std.sys.Net.recv_upto(fd, mut rx, 65536) ?? 0) == 0 { return out }
+        }
+        let end = 5 + std.bytes.load_u16_be(rx, 3).to_u64()
+        out.push(std.slice.to_vec(rx.view_range(0, end)))
+        rx.consume(end)
+    }
+    out
+}
+
+/// Reads one record of application data into `plain`: false when the client left or sent another kind.
+priv fn recv_data12(fd: std.os.Fd, mut s: Server12, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let got = recv_records12(fd, mut rx, 1)
+    if got.is_empty() { return false }
+    (half12_open(mut s.read, got[0], mut plain) ?? return false) is .ApplicationData
+}
+
+/// Whether `plain` starts with a whole HTTP/1.1 request, and where that ends.
+priv fn h1_request_end(plain: std.bytes.Bytes) -> Option<u64> {
+    let head = std.bytes.find(plain, 0, plain.len(), "\r\n\r\n")
+    if head == plain.len() { return .None }
+    let text = std.text.lower(plain.view_range(0, head).to_str() ?? "")
+    let body: u64 = 0
+    for line in text.split("\r\n") {
+        if line.starts_with("content-length: ") { body = std.num.parse_u64(line[16..line.len()].clone()) ?? 0 }
+    }
+    if plain.len() < head + 4 + body { .None } else { .Some(head + 4 + body) }
+}
+
+/// Serves one connection by `script` and answers its requests with what it saw, up to `requests` of
+/// them. Logs `early` when the first came ahead of its Finished, `resumed`, and each request.
+priv fn serve12_one(
+    fd: std.os.Fd, pki: TestPki, alpn: str, ask_cert: bool, script: Script12, requests: u64, mut master: Option<[u8; 48]>, mut log: Vec<str>,
+) needs { std.sys.Net } fails { tls.RuleBroken } {
+    let s = server12()
+    let rx = std.bytes.Bytes.new()
+    let hello = recv_records12(fd, mut rx, 1)
+    if hello.is_empty() { return }
+    let offered = server12_offered(hello[0], EXT_SESSION_TICKET)
+    let resume: Option<[u8; 48]> = if offered is .Some(t) && std.bytes.eq(t, TICKET12) { master } else { .None }
+    let resumed = resume is .Some(_)
+    let tx = server12_hello(mut s, hello[0], pki, alpn, ask_cert, resume)?
+    if resumed { server12_finish(mut s, script, false, mut tx)? }
+    std.sys.Net.send(fd, tx) ?? ()
+    tx.clear()
+    if !server12_client_flight(mut s, recv_records12(fd, mut rx, if resumed { 2 } else { 3 }), resumed)? {
+        log.push("bad client flight")
+        return
+    }
+    let plain = std.bytes.Bytes.new()
+    if resumed {
+        log.push("resumed")
+    } else {
+        master = .Some(s.master)
+        if !(script is .Prompt) {
+            while if alpn == "h2" { plain.len() < 100 } else { h1_request_end(plain) is .None } {
+                if !recv_data12(fd, mut s, mut rx, mut plain) {
+                    log.push("nothing early")
+                    return
+                }
+            }
+            log.push("early")
+        }
+        if script is .HangUp { return }
+        if script is .Silent {
+            while recv_data12(fd, mut s, mut rx, mut plain) {}
+            return
+        }
+        server12_finish(mut s, script, offered is .Some(_), mut tx)?
+        std.sys.Net.send(fd, tx) ?? ()
+        tx.clear()
+    }
+    if script is .HangUpKeyed { return }
+    let out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Server, http.H2Config { max_body: 10_000_000 }, mut out)
+    if alpn != "h2" { out.clear() }
+    let count: u64 = 0
+    while count < requests {
+        if alpn == "h2" {
+            let at: u64 = 0
+            loop {
+                let .Some(event) = (h2.receive(plain, mut at, mut out) ?? .None) else { break }
+                let http.H2Event.Message { stream, message } = event else { continue }
+                let path = ""
+                for h in message.headers { if std.bytes.eq(h.name, ":path") { path = h.value.view_of().to_str() ?? "" } }
+                log.push("$path ${message.body.len()}")
+                h2.respond(stream, http.H2Message.response(200, "h2 $path"), mut out) ?? ()
+                count += 1
+            }
+            plain.consume(at)
+        } else if h1_request_end(plain) is .Some(end) {
+            let path = (plain.view_range(0, 200).to_str() ?? "? ?").split(" ")[1].clone()
+            let head = std.bytes.find(plain, 0, plain.len(), "\r\n\r\n")
+            log.push("$path ${end - head - 4}")
+            plain.consume(end)
+            out.push_bytes("HTTP/1.1 200 OK\r\nContent-Length: ${path.len() + 3}\r\n\r\nh1 $path")
+            count += 1
+        }
+        if !out.is_empty() {
+            half12_seal(mut s.write, .ApplicationData, out, mut tx)?
+            std.sys.Net.send(fd, tx) ?? ()
+            out.clear()
+            tx.clear()
+        } else if count < requests && !recv_data12(fd, mut s, mut rx, mut plain) {
+            return
+        }
+    }
+}
+
+/// Serves one connection after another, each by its own script and number of requests.
+priv fn serve12(listener: std.os.Fd, pki: TestPki, alpn: str, ask_cert: bool, plan: Vec<(Script12, u64)>) -> Vec<str> needs { std.sys.Net } {
+    let log: Vec<str> = []
+    let master: Option<[u8; 48]> = .None
+    for (script, requests) in plan {
+        let fd = std.sys.Net.accept(listener) ?? return log
+        defer { std.sys.Net.close(move fd) ?? () }
+        serve12_one(fd, pki, alpn, ask_cert, script, requests, mut master, mut log) ?? log.push("server failed")
+    }
+    log
+}
+
+/// A client of the scripted server that did not get a good Finished: how its request ended, and what
+/// it kept.
+priv struct Outcome12 { priv error: str, priv links: u64, priv tickets: u64 }
+
+priv fn fetch12(port: u16, pki: TestPki, profile: Profile, move r: Request, timeout_ms: u64) -> Outcome12
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let s = Session.with_roots(SessionOptions { profile, timeout_ms }, test_roots(pki) ?? tls.TrustStore.new()) ?? return Outcome12 { error: "no session", links: 0, tickets: 0 }
+    let error = visit(mut s, move r)
+    let out = Outcome12 { error, links: s.links.len_linear(), tickets: s.tickets.len() }
+    s.close()
+    out
+}
+
+/// Visits every one of `paths`, posting `body` when it isn't empty, and drops the connection after each
+/// path that ends in `!`.
+priv fn tour12(port: u16, pki: TestPki, profile: Profile, paths: Vec<str>, body: Vec<u8>) -> Vec<str>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let s = Session.with_roots(SessionOptions { profile, timeout_ms: 8000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return []
+    let out: Vec<str> = []
+    for path in paths {
+        let method = if body.is_empty() { "GET" } else { "POST" }
+        out.push(visit(mut s, Request { url: "https://$HOST:$port$path", method, body: body.clone() }))
+        if path.ends_with("!") { while s.links.try_remove(0) is .Some(l) { close_link(move l) } }
+    }
+    s.close()
+    out
+}
+
+test "a request goes out before the server's Finished in a full TLS 1.2 handshake, and never in a resumed one" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            for (alpn, name) in [("h2", "h2"), ("http/1.1", "h1")] {
+                for (ask_cert, script) in [(false, Script12.Good), (true, Script12.Good), (false, Script12.Tiny)] {
+                    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+                    let port = std.sys.Net.local_port(listener) ?? 0
+                    // One connection for two requests, then its ticket for the next.
+                    let (log, got) = all {
+                        serve12(listener, pki, alpn, ask_cert, [(script, 2), (script, 1)]),
+                        tour12(port, pki, .Chrome154, ["/a", "/b!", "/c"], [])
+                    }
+                    std.sys.Net.close(move listener) ?? ()
+                    assert log == ["early", "/a 0", "/b! 0", "resumed", "/c 0"]
+                    assert got == ["200 $name /a", "200 $name /b!", "200 $name /c"]
+                }
+            }
+        }
+    }
+}
+
+test "a body larger than the socket's buffers goes out early whole" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let body: Vec<u8> = Vec.filled<u8>(8_000_000, 0x61)
+            for (alpn, name) in [("h2", "h2"), ("http/1.1", "h1")] {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+                let port = std.sys.Net.local_port(listener) ?? 0
+                let (log, got) = all { serve12(listener, pki, alpn, false, [(Script12.Good, 1)]), tour12(port, pki, .Chrome154, ["/up"], body) }
+                std.sys.Net.close(move listener) ?? ()
+                assert log == ["early", "/up 8000000"] && got == ["200 $name /up"]
+            }
+        }
+    }
+}
+
+test "without a good Finished an early request fails by name, is not sent again, and leaves nothing behind" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let cases: Vec<(Script12, ConnError, u64)> = [
+                (.WrongFinished, .Tls { error: proto_err(.BadFinished, .Finished) }, 8000)
+                (.HangUp, .CutShort, 8000)
+                (.HangUpKeyed, .CutShort, 8000)
+                (.NoChangeCipherSpec, .Tls { error: proto_err(.UnexpectedMessage, .Finished) }, 8000)
+                (.PlainAnswer, .Tls { error: proto_err(.UnexpectedMessage, .Finished) }, 8000)
+                (.EarlyAnswer, .Tls { error: proto_err(.UnexpectedMessage, .Finished) }, 8000)
+                (.Alert, .Tls { error: .Tls { error: .Alert { code: 40, at: .Finished } } }, 8000)
+                (.Silent, .TimedOut, 3000)
+            ]
+            for alpn in ["h2", "http/1.1"] {
+                for (script, want, timeout_ms) in cases {
+                    // A GET is one that a dropped idle connection would have sent again.
+                    for method in ["GET", "POST"] {
+                        // The one case that has to wait: once is enough.
+                        if script is .Silent && method == "POST" { continue }
+                        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+                        let port = std.sys.Net.local_port(listener) ?? 0
+                        let (log, got) = all {
+                            serve12(listener, pki, alpn, false, [(script, 0)]),
+                            fetch12(port, pki, .Chrome154, Request { url: "https://$HOST:$port/", method: method.clone() }, timeout_ms)
+                        }
+                        // The client is done, so a second connection of its would be waiting here.
+                        std.sys.Net.set_nonblocking(listener, true) ?? ()
+                        let again = try std.sys.Net.accept(listener)
+                        std.sys.Net.close(move listener) ?? ()
+                        let dialed = match move again {
+                            .Ok(fd) => {
+                                std.sys.Net.close(move fd) ?? ()
+                                true
+                            }
+                            .Err(_) => false
+                        }
+                        assert log == ["early"] && !dialed
+                        assert got.error == std.text.show(RequestError.Connection { error: want.clone() })
+                        assert got.links == 0 && got.tickets == 0
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Opens a connection the public way and as a `Session` does, and answers whether each was verified and
+/// whether the session would use the second again.
+priv fn open_both(port: u16, pki: TestPki) -> (bool, bool, u64) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let roots = test_roots(pki) ?? tls.TrustStore.new()
+    let public = Conn.open(Profile.Chrome154.hello(), HOST, port, roots, ConnOptions {}, deadline_in(8000)) ?? return (false, true, 1)
+    let whole = conn_is_verified(public)
+    public.close()
+    let s = Session.with_roots(SessionOptions { timeout_ms: 8000 }, roots) ?? return (whole, true, 1)
+    let url = http.Url { scheme: .Https, host: HOST, port, target: "/" }
+    let link = open_link(s.options, url, s.roots, .None, deadline_in(8000)) ?? {
+        s.close()
+        return (whole, true, 1)
+    }
+    let early = conn_is_verified(link.conn)
+    // As if a whole answer had been read: only the missing Finished keeps it out.
+    let r = ResponseStream {
+        status: 200, headers: [], url: "", link, h1: .None, timeout_ms: 8000,
+        wire_done: true, saw_wire: false, failed: false, decoder: new_stream_decoder(""),
+    }
+    r.close(mut s)
+    let kept = s.links.len_linear()
+    s.close()
+    (whole, early, kept)
+}
+
+test "Conn.open still waits for Finished, and a session keeps no connection that hasn't had it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let port = std.sys.Net.local_port(listener) ?? 0
+            let (_, (whole, early, kept)) = all {
+                serve12(listener, pki, "http/1.1", false, [(Script12.Prompt, 1), (Script12.Silent, 0)]),
+                open_both(port, pki)
+            }
+            std.sys.Net.close(move listener) ?? ()
+            assert whole && !early && kept == 0
+        }
+    }
+}
+
+/// Hands a client of `spec` the scripted server's flight one record at a time and answers whether it
+/// would seal data after each, then after the server's Finished.
+priv fn seals_after(spec: HelloSpec, alpn: str, ticket: Option<[u8; 48]>) -> Vec<bool> fails { HelloError, TlsError, tls.CertWriteError, tls.CertRejected } {
+    let pki = test_pki()?
+    let roots = test_roots(pki)?
+    let now = test_now()
+    let to_server = std.bytes.Bytes.new()
+    let c = if ticket is .Some(master) {
+        let t = make_test_ticket12(HOST, .Aes128GcmSha256, 0xc02b, TICKET12.len(), now) ?? return []
+        t.trust = roots.fingerprint()
+        t.psk = psk_bytes(master)
+        TlsClient.resume(spec.clone(), HOST, test_seed(5), move t, roots, now, mut to_server)?
+    } else {
+        TlsClient.start(spec.clone(), HOST, test_seed(5), mut to_server)?
+    }
+    let out: Vec<bool> = []
+    let s = server12()
+    let plain = std.bytes.Bytes.new()
+    let probe = std.bytes.Bytes.new()
+    let end: Result<(), TlsError> = try {
+        let flight = server12_hello(mut s, to_server, pki, alpn, false, ticket) ?? fail TlsError.Closed
+        to_server.clear()
+        if ticket is .Some(_) { server12_finish(mut s, .Good, false, mut flight) ?? fail TlsError.Closed }
+        for rec in split_records(flight) {
+            let rx = std.bytes.Bytes.new()
+            rx.push_bytes(rec)
+            let _ = c.advance(roots, now, mut rx, mut plain, mut to_server)?
+            // Data is sealed under the next number, so keep it apart and take the number back.
+            let seq = c.v12.write.seq
+            let sealed = (try c.seal("x", mut probe)).is_ok()
+            // The protocol is told as soon as data can go out, and no sooner.
+            if !alpn.is_empty() && c.alpn() != (if sealed { Option.Some(alpn.clone()) } else { Option.None }) { fail TlsError.Closed }
+            out.push(sealed)
+            c.v12.write.seq = seq
+        }
+        if ticket is .None {
+            if !(server12_client_flight(mut s, split_records(to_server), false) ?? false) { fail TlsError.Closed }
+            let rx = std.bytes.Bytes.new()
+            server12_finish(mut s, .Good, server12_offered_by(spec, EXT_SESSION_TICKET), mut rx) ?? fail TlsError.Closed
+            let _ = c.advance(roots, now, mut rx, mut plain, mut to_server)?
+            out.push((try c.seal("x", mut probe)).is_ok())
+        }
+    }
+    c.close(mut to_server)
+    end?
+    out
+}
+
+priv fn server12_offered_by(spec: HelloSpec, code: u16) -> bool { spec_offers(spec, code) }
+
+test "only Chromium profiles start early, and only once the whole server flight has been checked" {
+    let chromium: Vec<str> = [
+        "chrome100", "chrome110", "chrome123", "chrome124", "chrome131", "chrome131_android", "chrome133a", "chrome136",
+        "chrome142", "chrome150", "chrome154", "edge101",
+    ]
+    for p in PROFILES {
+        let early = chromium.contains(p.name())
+        assert p.hello().false_start == early
+        // ServerHello, Certificate, ServerKeyExchange, ServerHelloDone, and then Finished.
+        assert seals_after(p.hello(), "h2", .None)? == [false, false, false, early, true]
+    }
+    // No ALPN, no early data.
+    assert seals_after(Profile.Chrome154.hello(), "", .None)? == [false, false, false, false, true]
+    // Resumed: ServerHello, ChangeCipherSpec, Finished.
+    assert seals_after(Profile.Chrome154.hello(), "h2", .Some([0x5a; 48]))? == [false, false, true]
+}
+
+test "a server that signs the wrong key exchange gets no early data" {
+    let pki = test_pki()?
+    let roots = test_roots(pki)?
+    // The signature's last byte, a byte of the key, and the group: P-256, offered but not what was signed.
+    for part in [0u64, 1, 2] {
+        let to_server = std.bytes.Bytes.new()
+        let c = TlsClient.start(Profile.Chrome154.hello(), HOST, test_seed(5), mut to_server)?
+        let s = server12()
+        let answer = server12_hello(mut s, to_server, pki, "h2", false, .None) ?? std.bytes.Bytes.new()
+        let flight = split_records(answer)
+        let ske = flight[2].len()
+        let at: u64 = if part == 0 { ske - 1 } else if part == 1 { 20 } else { 11 }
+        flight[2][at] ^= if part == 2 { 0x0a } else { 1 }
+        let rx = std.bytes.Bytes.new()
+        for rec in flight { rx.push_bytes(rec) }
+        to_server.clear()
+        let end = try c.advance(roots, test_now(), mut rx, mut std.bytes.Bytes.new(), mut to_server)
+        let sent = try c.seal("secret", mut to_server)
+        c.close(mut std.bytes.Bytes.new())
+        assert end == .Err(proto_err(.BadCertificateVerify, .CertificateVerify)) && sent == .Err(TlsError.Closed)
+        // One alert in the clear is all that went out.
+        assert to_server.len() == 7 && to_server.byte(0) == 21
+    }
+}
