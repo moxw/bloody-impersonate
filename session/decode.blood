@@ -135,13 +135,8 @@ priv struct StreamDecoder {
 }
 
 priv fn new_stream_decoder(encodings: str) -> StreamDecoder {
-    let parsed: Result<Vec<Coding>, DecodeError> = try parse_codings(encodings)
-    let stack = match move parsed {
-        .Ok(s) => s
-        .Err(error) => return StreamDecoder { layers: [], inputs: [], refuse: .Some(error), scratch: [], done: false }
-    }
-    if stack.is_empty() {
-        return StreamDecoder { layers: [], inputs: [], refuse: .None, scratch: [], done: false }
+    let stack = try { parse_codings(encodings)? } catch {
+        error => return StreamDecoder { layers: [], inputs: [], refuse: .Some(error), scratch: [], done: false }
     }
     let layers: Vec<StreamLayer> = []
     let inputs: Vec<std.bytes.Bytes> = []
@@ -275,14 +270,11 @@ priv fn step_layer_push(mut layers: Vec<StreamLayer>, idx: u64, chunk: [u8], max
     }
 }
 
+/// Only for a layer that is not done yet: `pull_layer` answers for one that is.
 priv fn step_layer_finish(mut layers: Vec<StreamLayer>, idx: u64, max_out: u64, mut out: Vec<u8>) -> (u64, bool) fails { DecodeError } {
     let layer = std.mem.replace(mut layers[idx], .Empty)
     match move layer {
-        .Gzip { dec, done } => {
-            if done {
-                layers[idx] = .Gzip { dec, done: true }
-                return (0, true)
-            }
+        .Gzip { dec, .. } => {
             let res: Result<u64, std.compress.gzip.Error> = try dec.finish_bounded(max_out, mut out)
             let finished = dec.is_finished()
             layers[idx] = .Gzip { dec, done: finished }
@@ -292,31 +284,19 @@ priv fn step_layer_finish(mut layers: Vec<StreamLayer>, idx: u64, max_out: u64, 
                 .Err(_) => fail .Broken
             }
         }
-        .Deflate { dec, done } => {
-            if done {
-                layers[idx] = .Deflate { dec, done: true }
-                return (0, true)
-            }
+        .Deflate { dec, .. } => {
             let res: Result<(u64, bool), DecodeError> = try deflate_finish(mut dec, max_out, mut out)
             let finished = match res { .Ok((_, f)) => f, .Err(_) => false }
             layers[idx] = .Deflate { dec, done: finished }
             res?
         }
-        .Brotli { dec, done } => {
-            if done {
-                layers[idx] = .Brotli { dec, done: true }
-                return (0, true)
-            }
+        .Brotli { dec, .. } => {
             let res: Result<(u64, bool), DecodeError> = try brotli_finish(mut dec, max_out, mut out)
             let finished = match res { .Ok((_, f)) => f, .Err(_) => false }
             layers[idx] = .Brotli { dec, done: finished }
             res?
         }
-        .Zstd { dec, done } => {
-            if done {
-                layers[idx] = .Zstd { dec, done: true }
-                return (0, true)
-            }
+        .Zstd { dec, .. } => {
             let before = out.len()
             let res: Result<u64, std.compress.zstd.Error> = try dec.finish_reuse(mut out)
             layers[idx] = .Zstd { dec, done: res.is_ok() }

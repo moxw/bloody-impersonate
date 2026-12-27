@@ -128,7 +128,7 @@ test "HTTP/1.1 streaming reads with random chunk and read sizes match whole-body
             }
         }
         let stream_body = std.bytes.Bytes.new()
-        let done = h1_is_done(r_stream)
+        let done = r_stream.done
         let guard_iters: u64 = 0
         while !done {
             guard_iters += 1
@@ -179,7 +179,7 @@ test "HTTP/1.1 streaming reads with random chunk and read sizes match whole-body
                 match (try h1_advance_head(mut r, mut rx, eof)) {
                     .Ok(.Some(_)) => {
                         have_head = true
-                        if h1_is_done(r) { break }
+                        if r.done { break }
                     }
                     .Ok(.None) => if eof { break }
                     .Err(_) => break

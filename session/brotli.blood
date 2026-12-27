@@ -11,7 +11,6 @@ priv const BR_ROOT_BITS: u64 = 8
 priv const BR_ROOT_SIZE: u64 = 256
 priv const BR_CMD_SYMBOLS: u64 = 704
 priv const BR_WHOLE_BLOCK: u64 = 16_777_216
-priv const BR_DICT_LEN: u64 = 122_784
 
 /// RFC 7932 Appendix A: log2 of word count per length `0..=24` and starting byte offset in the
 /// 122,784-byte static dictionary.
@@ -899,18 +898,18 @@ priv fn br_win_append(mut d: BrotliDecoder, src: [u8]) {
     if n == 0 || d.ring_cap == 0 { return }
     if d.win.len() < d.ring_cap {
         if d.win.len() + n <= d.ring_cap {
-            vec_push_bytes(mut d.win, src)
+            d.win.push_bytes(src)
             d.win_pos = d.win.len() & d.ring_mask
             return
         }
         if n >= d.ring_cap {
             d.win.clear()
-            vec_push_bytes(mut d.win, src[n - d.ring_cap..n])
+            d.win.push_bytes(src[n - d.ring_cap..n])
             d.win_pos = 0
             return
         }
         let space = d.ring_cap - d.win.len()
-        vec_push_bytes(mut d.win, src[0..space])
+        d.win.push_bytes(src[0..space])
         let wrap = n - space
         d.win.copy_from_slice(0, src, space, wrap)
         d.win_pos = wrap
@@ -1718,7 +1717,7 @@ priv fn brotli_push_bounded(mut d: BrotliDecoder, chunk: [u8], max_step_out: u64
                 if left > 0 && room > 0 && pos < chunk.len() {
                     let take = std.num.min(std.num.min(left, room), chunk.len() - pos)
                     let slice = chunk[pos..pos + take]
-                    vec_push_bytes(mut out, slice)
+                    out.push_bytes(slice)
                     if take >= 2 {
                         d.p2 = slice[take - 2]
                         d.p1 = slice[take - 1]

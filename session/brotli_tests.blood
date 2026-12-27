@@ -92,7 +92,6 @@ priv fn br_encode_dist0(dist: u64) -> (u64, u64, u64) {
 }
 
 test "embedded Brotli static dictionary matches RFC 7932 Appendix A SHA-256" {
-    assert BR_STATIC_DICT.len() == BR_DICT_LEN
     // RFC 7932 Appendix A published SHA-256 of the 122,784-byte static dictionary.
     let hash = std.crypto.sha256(BR_STATIC_DICT)
     let hex = std.enc.hex_str(hash)

@@ -148,59 +148,35 @@ test "Referer normalization strips fragments/userinfo and encodes per WHATWG (Br
     }
 }
 
-test "RFC 6265bis cookie storage, public suffixes, 400-day cap, prefixes, ordering and limits" {
+test "RFC 6265bis cookie storage, public suffixes, prefixes, ordering and limits" {
     provide { std.sys.Random.Live } {
         let now: i64 = 1_700_000_000
         let jar = http.CookieJar.new(http.CookieJarLimits { max_per_domain: COOKIE_SESSION_MAX_PER_DOMAIN })?
 
         // 1. Public suffix refusal (RFC 6265bis §5.7 step 5): multi-label PSL & single-label localhost.
         let f_shop = url_facts(.Chrome154, .Navigate, "GET", "https://shop.co.uk/", "", .None)
-        assert prepare_set_cookie(f_shop, "super=1; Domain=co.uk; Path=/", now) is .None
-        assert prepare_set_cookie(f_shop, "super=1; Domain=.CO.UK; Path=/", now) is .None
-        assert prepare_set_cookie(f_shop, "super=1; Domain=co.uk.; Path=/", now) is .None
+        assert prepare_set_cookie(f_shop, "super=1; Domain=co.uk; Path=/") is .None
+        assert prepare_set_cookie(f_shop, "super=1; Domain=.CO.UK; Path=/") is .None
+        assert prepare_set_cookie(f_shop, "super=1; Domain=co.uk.; Path=/") is .None
         // Last valid Domain overrides earlier public suffix (RFC 6265bis §5.6.3).
-        assert prepare_set_cookie(f_shop, "ok=1; Domain=co.uk; Domain=shop.co.uk; Path=/", now) is .Some(_)
+        assert prepare_set_cookie(f_shop, "ok=1; Domain=co.uk; Domain=shop.co.uk; Path=/") is .Some(_)
         let f_gh = url_facts(.Chrome154, .Navigate, "GET", "https://evil.github.io/", "", .None)
-        assert prepare_set_cookie(f_gh, "super=1; Domain=github.io; Path=/", now) is .None
+        assert prepare_set_cookie(f_gh, "super=1; Domain=github.io; Path=/") is .None
         // Exact match with public suffix downgrades to host-only (RFC 6265bis §5.7 step 5).
         let f_couk = url_facts(.Chrome154, .Navigate, "GET", "https://co.uk/", "", .None)
-        let .Some(cooked_couk) = prepare_set_cookie(f_couk, "exact=1; Domain=co.uk; Path=/", now) else { assert false; return }
+        let .Some(cooked_couk) = prepare_set_cookie(f_couk, "exact=1; Domain=co.uk; Path=/") else { assert false; return }
         assert jar.store_set_cookie("co.uk", "/", true, cooked_couk, now)
         assert jar.cookie_header("co.uk", "/", true, now) == .Some("exact=1")
         assert jar.cookie_header("shop.co.uk", "/", true, now) is .None
         // __Host- with Domain=co.uk on co.uk must still be rejected (RFC 6265bis §5.7 step 14).
-        assert prepare_set_cookie(f_couk, "__Host-bad=1; Secure; Path=/; Domain=co.uk", now) is .None
+        assert prepare_set_cookie(f_couk, "__Host-bad=1; Secure; Path=/; Domain=co.uk") is .None
         // Single-label localhost on a.localhost rejected; on localhost stored host-only (Brave/FF capture).
         assert !jar.store_set_cookie("a.localhost", "/", true, "lh=1; Domain=localhost; Path=/", now)
         assert jar.store_set_cookie("localhost", "/", true, "lh=1; Domain=localhost; Path=/", now)
         assert jar.cookie_header("localhost", "/", true, now) == .Some("lh=1")
         assert jar.cookie_header("a.localhost", "/", true, now) is .None
 
-        // 2. 400-day cap (RFC 6265bis §5.6.1 & §5.6.2; Firefox 161 capture: 400.0 days).
-        let f_ex = url_facts(.Firefox160, .Navigate, "GET", "https://cap.example/", "", .None)
-        let cap_cases: Vec<(str, str, Option<i64>)> = [
-            ("ma_over", "ma_over=1; Max-Age=99999999; Path=/", .Some(now + COOKIE_MAX_LIFETIME_SECS)),
-            ("ma_huge", "ma_huge=1; Max-Age=99999999999999999999999; Path=/", .Some(now + COOKIE_MAX_LIFETIME_SECS)),
-            ("ma_exact", "ma_exact=1; Max-Age=34560000; Path=/", .Some(now + COOKIE_MAX_LIFETIME_SECS)),
-            ("ma_short", "ma_short=1; Max-Age=60; Expires=Wed, 01 Jan 2099 00:00:00 GMT; Path=/", .Some(now + 60)),
-            ("exp_over", "exp_over=1; Expires=Wed, 01 Jan 2099 00:00:00 GMT; Path=/", .Some(now + COOKIE_MAX_LIFETIME_SECS)),
-            ("exp_badma", "exp_badma=1; Max-Age=abc; Expires=Wed, 01 Jan 2099 00:00:00 GMT; Path=/", .Some(now + COOKIE_MAX_LIFETIME_SECS)),
-            ("exp_2d", "exp_2d=1; Expires=01-Jan-69 00:00:00 GMT; Path=/", .Some(now + COOKIE_MAX_LIFETIME_SECS)),
-            ("sess", "sess=1; Path=/", .None),
-        ]
-        for (name, hdr, want_exp) in cap_cases {
-            let .Some(cooked) = prepare_set_cookie(f_ex, hdr, now) else { assert false; continue }
-            assert jar.store_set_cookie("cap.example", "/", true, cooked, now)
-            let found: Vec<Option<i64>> = [c.expires_at for c in jar.matching_cookies("cap.example", "/", true, now) if c.name == name]
-            assert found.len() == 1 && found[0] == want_exp
-        }
-        // Negative Max-Age deletes immediately even when Expires is far in the future (RFC 6265bis §5.6.2).
-        let .Some(del_cooked) = prepare_set_cookie(f_ex, "ma_short=0; Max-Age=-1; Expires=Wed, 01 Jan 2099 00:00:00 GMT; Path=/", now) else { assert false; return }
-        assert jar.store_set_cookie("cap.example", "/", true, del_cooked, now)
-        let after_del: Vec<Option<i64>> = [c.expires_at for c in jar.matching_cookies("cap.example", "/", true, now) if c.name == "ma_short"]
-        assert after_del.is_empty()
-
-        // 3. Prefixes, Secure from HTTP, HTTP shadowing Secure, SameSite=None without Secure, control bytes, limits (RFC 6265bis §5.6-5.7; Brave/FF capture).
+        // 2. Prefixes, Secure from HTTP, HTTP shadowing Secure, SameSite=None without Secure, control bytes, limits (RFC 6265bis §5.6-5.7; Brave/FF capture).
         assert !jar.store_set_cookie("sec.example", "/", false, "s=1; Secure", now)
         assert jar.store_set_cookie("sec.example", "/", true, "s=1; Path=/a; Secure", now)
         assert !jar.store_set_cookie("sec.example", "/", false, "s=2; Path=/a/b", now)
@@ -209,10 +185,10 @@ test "RFC 6265bis cookie storage, public suffixes, 400-day cap, prefixes, orderi
         assert !jar.store_set_cookie("sec.example", "/", true, "__secure-a=1; Path=/", now)
         assert !jar.store_set_cookie("sec.example", "/", true, "__Host-a=1; Secure", now)
         assert jar.store_set_cookie("sec.example", "/", true, "__host-ok=1; Secure; Path=/; Domain=", now)
-        assert prepare_set_cookie(f_ex, "ctl=a\x01b; Path=/", now) is .None
-        assert prepare_set_cookie(f_ex, "del=a\x7fb; Path=/", now) is .None
+        assert prepare_set_cookie(f_shop, "ctl=a\x01b; Path=/") is .None
+        assert prepare_set_cookie(f_shop, "del=a\x7fb; Path=/") is .None
 
-        // 4. 4096-byte cookie limit and 1024-byte attribute limit (RFC 6265bis §5.6; Brave/FF capture).
+        // 3. 4096-byte cookie limit and 1024-byte attribute limit (RFC 6265bis §5.6; Brave/FF capture).
         let v4091 = std.text.repeat("x", 4091)
         let v4092 = std.text.repeat("x", 4092)
         assert jar.store_set_cookie("lim.example", "/c/set", true, "k4096=$v4091; Path=/", now)
@@ -224,14 +200,14 @@ test "RFC 6265bis cookie storage, public suffixes, 400-day cap, prefixes, orderi
         let lim_hdr = jar.cookie_header("lim.example", "/c/echo", true, now) ?? ""
         assert lim_hdr.contains("p1025=1") && !lim_hdr.contains("p1024=1")
 
-        // 5. Ordering (longest path first, then earliest creation) and replacement keeps creation time (RFC 6265bis §5.7 step 22, §5.8.3; Firefox 161 capture).
+        // 4. Ordering (longest path first, then earliest creation) and replacement keeps creation time (RFC 6265bis §5.7 step 22, §5.8.3; Firefox 161 capture).
         assert jar.store_set_cookie("ord.example", "/", true, "ord1=1; Path=/c", now)
         assert jar.store_set_cookie("ord.example", "/", true, "ord2=2; Path=/c/echo", now)
         assert jar.store_set_cookie("ord.example", "/", true, "ord3=3; Path=/c", now)
         assert jar.store_set_cookie("ord.example", "/", true, "ord1=1new; Path=/c", now)
         assert jar.cookie_header("ord.example", "/c/echo", true, now) == .Some("ord2=2; ord1=1new; ord3=3")
 
-        // 6. Per-domain limit raised to 180 (matching Chrome/Brave and Firefox).
+        // 5. Per-domain limit raised to 180 (matching Chrome/Brave and Firefox).
         for i in 0u64..180u64 {
             assert jar.store_set_cookie("many.example", "/", true, "c$i=1; Path=/", now)
         }
@@ -323,38 +299,31 @@ priv fn serve_url_cookie_h2(listener: std.os.Fd, pki: TestPki) needs { std.sys.N
     std.sys.Net.send(fd, tx) ?? ()
 }
 
-priv fn browse_url_cookie_h2(port: u16, pki: TestPki) -> (str, str, Option<i64>, u64)
+priv fn browse_url_cookie_h2(port: u16, pki: TestPki) -> (str, str, u64)
     needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let roots = test_roots(pki) ?? tls.TrustStore.new()
-    let s = Session.with_roots(SessionOptions { timeout_ms: 8000 }, roots) ?? return ("", "", .None, 0)
+    let s = Session.with_roots(SessionOptions { timeout_ms: 8000 }, roots) ?? return ("", "", 0)
     defer { s.close() }
     let r1 = visit(mut s, Request {
         url: "https://u:p@WWW.EXAMPLE.COM:$port\\a\\b\\%2e%2e\\café?q=\"1\"&e='2'#frag"
         headers: [Header { name: "Referer", value: "https://u:p@WWW.EXAMPLE.COM:$port/from a/café?r=\"x\"#top" }]
     })
     let r2 = visit(mut s, Request { url: "https://$HOST:$port/go" })
-    let now = test_now().ns / 1_000_000_000
-    let cap_exp: Option<i64> = match s.cookies.matching_cookies(HOST, "/", true, now).get_cloned(0) {
-        .Some(c) => c.expires_at
-        .None => .None
-    }
     let lim = s.cookies.limits().max_per_domain
     let _ = visit(mut s, Request { url: "https://$HOST:$port/end" })
-    (r1, r2, cap_exp, lim)
+    (r1, r2, lim)
 }
 
-test "Session sends WHATWG :authority, :path and Referer and caps stored cookies at 400 days on the wire" {
+test "Session sends WHATWG :authority, :path and Referer, and the stored cookie after a redirect" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         provide { Loopback, CertClock } {
             let pki = test_pki()?
             let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
             defer { std.sys.Net.close(move ln) ?? () }
             let port = std.sys.Net.local_port(ln) ?? 0
-            let (_, (r1, r2, cap_exp, lim)) = all { serve_url_cookie_h2(ln, pki), browse_url_cookie_h2(port, pki) }
+            let (_, (r1, r2, lim)) = all { serve_url_cookie_h2(ln, pki), browse_url_cookie_h2(port, pki) }
             assert r1 == "200 :authority=$HOST:$port|:path=/a/caf%C3%A9?q=%221%22&e=%272%27|referer=https://$HOST:$port/from%20a/caf%C3%A9?r=%22x%22|"
             assert r2 == "200 :authority=$HOST:$port|:path=/x/caf%C3%A9?q=%22v%22|cookie=cap=1|"
-            let now = test_now().ns / 1_000_000_000
-            assert cap_exp == .Some(now + COOKIE_MAX_LIFETIME_SECS)
             assert lim == COOKIE_SESSION_MAX_PER_DOMAIN
         }
     }

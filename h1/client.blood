@@ -193,14 +193,6 @@ priv fn h1_advance(mut r: H1Reply, mut rx: std.bytes.Bytes, closed: bool) -> Opt
     .Some(Response { status: r.status, headers, body: std.bytes.Bytes.into_vec(move body) })
 }
 
-priv fn h1_is_done(r: H1Reply) -> bool { r.done }
-
-priv fn h1_set_max_body(mut r: H1Reply, max_body: u64) { r.max_body = max_body }
-
-priv fn h1_peer_closed(r: H1Reply) -> bool { r.peer_closed }
-
-priv fn h1_mark_closed(mut r: H1Reply) { r.peer_closed = true }
-
 /// Whether the connection can carry another request (RFC 9112 §9.3).
 priv fn h1_keeps_open(r: H1Reply, rx: std.bytes.Bytes) -> bool {
     r.done && r.keep_open && !r.peer_closed && rx.is_empty()

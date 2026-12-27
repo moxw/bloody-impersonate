@@ -203,8 +203,7 @@ priv fn site_name(s: Site) -> str {
 
 /// `host`, or `host:port` when the port is not the scheme's default (443 for https, 80 for http).
 priv fn authority_of(url: http.Url) -> str {
-    let default_port: u16 = if url.scheme is .Https { 443 } else { 80 }
-    if url.port == default_port { url.host.clone() } else { "${url.host}:${url.port}" }
+    if url.port == http.default_port(url.scheme) { url.host.clone() } else { "${url.host}:${url.port}" }
 }
 
 /// What the browser itself puts in the header `name` (lowercase), if it sends it.
@@ -258,18 +257,13 @@ priv fn slots_have(slots: [(str, str)], lower: str) -> bool {
     false
 }
 
-priv fn list_has(names: Vec<str>, target: str) -> bool {
-    for n in names { if n == target { return true } }
-    false
-}
-
 /// The request's headers, in the profile's order. A header in `extra` takes the place of the
 /// browser's own with that name, or drops it when its value is empty. Referer and Cookie are not
 /// looked for in `extra`: they are part of the facts.
 priv fn request_headers(f: HeaderFacts, extra: Vec<Header>) -> Vec<Header> {
     let ph = profile_headers(f.profile)
-    let extra_lower: Vec<str> = if extra.is_empty() { [] } else { [std.text.lower(h.name) for h in extra] }
-    let preflight = f.mode is .Fetch && f.method == "OPTIONS" && list_has(extra_lower, "access-control-request-method")
+    let extra_lower: Vec<str> = [std.text.lower(h.name) for h in extra]
+    let preflight = f.mode is .Fetch && f.method == "OPTIONS" && extra_lower.contains("access-control-request-method")
     let slots: [(str, str)] = match (ph.family, f.mode) {
         (.Chromium, .Navigate) => if f.redirected { CHROMIUM_NAVIGATE_REDIRECTED } else { CHROMIUM_NAVIGATE }
         (.Chromium, .Fetch) => if preflight {
@@ -284,7 +278,7 @@ priv fn request_headers(f: HeaderFacts, extra: Vec<Header>) -> Vec<Header> {
             FIREFOX_PREFLIGHT
         } else if f.redirected {
             if f.site is .SameOrigin { FIREFOX_FETCH_REDIRECTED } else { FIREFOX_FETCH_REDIRECTED_AWAY }
-        } else if f.body_len == 0 && (f.method == "POST" || f.method == "PUT") && !list_has(extra_lower, "content-type") {
+        } else if f.body_len == 0 && (f.method == "POST" || f.method == "PUT") && !extra_lower.contains("content-type") {
             FIREFOX_FETCH_EMPTY_BODY
         } else {
             FIREFOX_FETCH
@@ -293,15 +287,6 @@ priv fn request_headers(f: HeaderFacts, extra: Vec<Header>) -> Vec<Header> {
         (.Safari18, _) => SAFARI_ORDER
     }
     let out: Vec<Header> = Vec.with_capacity<Header>(slots.len + extra.len())
-    if extra.is_empty() {
-        for (wire, lower) in slots {
-            if lower == "*" { continue }
-            if own_header(f, ph, lower) is .Some(value) {
-                out.push(Header { name: if f.http2 { lower.clone() } else { wire.clone() }, value })
-            }
-        }
-        return out
-    }
     for (wire, lower) in slots {
         let given = false
         for j in 0u64..extra.len() {
