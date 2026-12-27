@@ -9,6 +9,8 @@ namespace bloody_impersonate
 priv const DECODE_LAYERS_MAX: u64 = 8
 /// Most decoded bytes produced by one incremental decompression read, bounding expansion.
 priv const STREAM_DECODE_STEP: u64 = 65_536
+/// Longest encoded body a stream tries to decode in one go, bounding what a failed try costs.
+priv const STREAM_WHOLE_MAX: u64 = 8_192
 
 /// Why a response body could not be decoded.
 @derive(Copy, Eq, Show)
@@ -163,6 +165,36 @@ priv fn stream_decoder_is_plain(sd: StreamDecoder) -> bool { sd.layers.is_empty(
 /// Appends wire bytes to the outermost layer's input buffer.
 priv fn stream_decoder_feed(mut sd: StreamDecoder, bytes: [u8]) {
     if !sd.inputs.is_empty() { sd.inputs[0].push_bytes(bytes) }
+}
+
+/// Decodes `body`, which must be the whole of it, into `out` in one go: for a short body that is much
+/// faster than the incremental layers. Answers `.None` when it can't, and the caller feeds `body` to
+/// the layers instead, so every error still comes from them.
+///
+/// It must accept nothing the layers refuse. So raw deflate, where std ignores trailing bytes, is left
+/// to them, and so is zstd, which has other window limits and gains nothing.
+priv fn stream_decoder_whole(mut sd: StreamDecoder, body: [u8], mut out: std.bytes.Bytes) -> Option<StreamDecodeStep> {
+    if body.len() > STREAM_WHOLE_MAX || sd.layers.len() != 1 { return .None }
+    sd.scratch.clear()
+    // Room is made first for gzip and brotli, which may else double it past what they are allowed to fill.
+    let ok = match sd.layers[0] {
+        .Gzip { .. } => {
+            sd.scratch.reserve(STREAM_DECODE_STEP)
+            (try std.compress.gzip.decompress_into(body, STREAM_DECODE_STEP, mut sd.scratch)).is_ok()
+        }
+        .Brotli { .. } => {
+            sd.scratch.reserve(STREAM_DECODE_STEP)
+            (try brotli.decompress_into(body, STREAM_DECODE_STEP, mut sd.scratch)).is_ok()
+        }
+        .Deflate { .. } if body.len() >= 2 && deflate_is_zlib_header(body[0], body[1]) =>
+            (try std.compress.deflate.inflate_zlib_into(body, std.compress.deflate.Options { max_out: STREAM_DECODE_STEP, size_hint: STREAM_DECODE_STEP }, mut sd.scratch)).is_ok()
+        _ => false
+    }
+    if !ok { return .None }
+    sd.done = true
+    if sd.scratch.is_empty() { return .Some(.Done) }
+    out.push_bytes(sd.scratch.view_of())
+    .Some(.Produced)
 }
 
 /// Pulls at most `STREAM_DECODE_STEP` decoded bytes into `out`.

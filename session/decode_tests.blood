@@ -3,6 +3,8 @@ namespace bloody_impersonate
 // Independent test vectors for "hello bloody world" (18 B) and "a" * 64 (64 B):
 // gzip and zlib/raw deflate from Python 3.14 (gzip, zlib), brotli from Node.js zlib.brotliCompressSync,
 // zstd from the zstd CLI.
+priv const MSG_ONCE: str = "hello bloody world"
+priv const MSG_TWICE: str = "hello bloody worldhello bloody world"
 priv const VEC_GZ_MSG: str = "1f8b08000000000002ffcb48cdc9c95748cac9cf4fa95428cf2fca490100c0ef6c0b12000000"
 priv const VEC_GZ_REP: str = "1f8b08000000000002ff4b4ca40c00005565b48940000000"
 priv const VEC_GZ_EMPTY: str = "1f8b08000000000002ff03000000000000000000"
@@ -151,5 +153,148 @@ test "incremental stream decoder decodes every coding and stack byte-by-byte and
         let (got, max_step) = run_stream_decode(enc, compressed.view_of(), 0)?
         assert got.len() == big.len() && max_step > 0 && max_step <= STREAM_DECODE_STEP
         assert std.bytes.eq(got.view_of(), big.view_of())
+    }
+}
+
+/// What reading `body` to its end gives: the decoded bytes, how it failed, and the most one pull gave.
+/// With `whole` it goes as `ResponseStream.read` does when all of `body` comes at once.
+priv fn read_to_end(enc: str, body: [u8], whole: bool) -> (Vec<u8>, Option<DecodeError>, u64) {
+    let sd = new_stream_decoder(enc)
+    let out = std.bytes.Bytes.new()
+    let most: u64 = 0
+    if whole && !body.is_empty() {
+        if stream_decoder_whole(mut sd, body, mut out) is .Some(_) { most = out.len() }
+    }
+    if !sd.done { stream_decoder_feed(mut sd, body) }
+    let error: Option<DecodeError> = loop {
+        let before = out.len()
+        match (try stream_decoder_pull(mut sd, true, !body.is_empty(), mut out)) {
+            .Ok(.Produced) => most = std.num.max(most, out.len() - before)
+            .Ok(.Done) => break .None
+            .Ok(.NeedWire) => break .Some(DecodeError.Broken)
+            .Err(e) => break .Some(e)
+        }
+    }
+    (std.bytes.Bytes.into_vec(move out), error, most)
+}
+
+priv fn joined_bytes(parts: Vec<[u8]>) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for p in parts { all.push_bytes(p) }
+    all
+}
+
+test "a short body that came whole decodes in one go, after what `out` already holds" {
+    for (enc, hex) in [("gzip", VEC_GZ_MSG), (" X-GZIP, identity", VEC_GZ_MSG), ("deflate", VEC_ZLIB_MSG), ("br", VEC_BR_MSG)] {
+        let sd = new_stream_decoder(enc)
+        let out = std.bytes.Bytes.new()
+        out.push_str("kept ")
+        assert stream_decoder_whole(mut sd, std.text.from_hex(hex)?.view_of(), mut out) == .Some(StreamDecodeStep.Produced)
+        assert std.bytes.eq(out, "kept hello bloody world")
+        assert stream_decoder_pull(mut sd, true, true, mut out)? == .Done
+    }
+    // An empty page ends at once.
+    let sd = new_stream_decoder("gzip")
+    let out = std.bytes.Bytes.new()
+    assert stream_decoder_whole(mut sd, std.text.from_hex(VEC_GZ_EMPTY)?.view_of(), mut out) == .Some(StreamDecodeStep.Done)
+    assert out.is_empty() && stream_decoder_pull(mut sd, true, true, mut out)? == .Done
+}
+
+test "a body gives the same bytes and error in one go as in pieces, whatever is wrong with it" {
+    let gz = std.text.from_hex(VEC_GZ_MSG)?
+    let zl = std.text.from_hex(VEC_ZLIB_MSG)?
+    let raw = std.text.from_hex(VEC_RAW_MSG)?
+    let br = std.text.from_hex(VEC_BR_MSG)?
+    let zst = std.text.from_hex(VEC_ZSTD_MSG)?
+    // Raw deflate whose first two bytes also make a zlib header: a stored "A", then an empty last block.
+    let looks_zlib = std.text.from_hex("780100feff41010000ffff")?
+    assert std.bytes.eq(decode_body("deflate", looks_zlib.clone(), 64)?, "A")
+    let ok: Option<DecodeError> = .None
+    let broken: Option<DecodeError> = .Some(DecodeError.Broken)
+    let cases: Vec<(str, Vec<u8>, str, Option<DecodeError>)> = [
+        // gzip: members follow one another, and zero padding is allowed after any of them.
+        ("gzip", gz.clone(), MSG_ONCE, ok)
+        ("gzip", joined_bytes([gz, gz]), MSG_TWICE, ok)
+        ("gzip", joined_bytes([gz, b"\0\0\0\0\0\0\0"]), MSG_ONCE, ok)
+        ("gzip", joined_bytes([gz, b"\0\0\0", gz, b"\0"]), MSG_TWICE, ok)
+        ("gzip", joined_bytes([gz, b"x"]), MSG_ONCE, broken)
+        ("gzip", joined_bytes([gz, gz.view_of()[0..15]]), "hello bloody worldhell", broken)
+        ("gzip", gz.view_of()[0..gz.len() - 1].to_vec(), MSG_ONCE, broken)
+        ("gzip", std.text.from_hex(VEC_GZ_EMPTY)?, "", ok)
+        // zlib: one stream, and nothing after it.
+        ("deflate", zl.clone(), MSG_ONCE, ok)
+        ("deflate", joined_bytes([zl, b"x"]), "", broken)
+        ("deflate", joined_bytes([zl, b"\0"]), "", broken)
+        ("deflate", joined_bytes([zl, zl]), "", broken)
+        ("deflate", zl.view_of()[0..zl.len() - 1].to_vec(), MSG_ONCE, broken)
+        ("deflate", std.text.from_hex("789ccb48cdc9c95748cac9cf4fa95428cf2fca49010042260707")?, "", broken)
+        // Raw deflate: std's own decoder would let trailing bytes pass.
+        ("deflate", raw.clone(), MSG_ONCE, ok)
+        ("deflate", joined_bytes([raw, b"x"]), "", broken)
+        ("deflate", raw.view_of()[0..raw.len() - 3].to_vec(), "hello bloody wor", broken)
+        ("deflate", looks_zlib, "", broken)
+        ("deflate", b"x".to_vec(), "", broken)
+        ("br", br.clone(), MSG_ONCE, ok)
+        ("br", joined_bytes([br, b"x"]), "", broken)
+        ("br", joined_bytes([br, br]), "", broken)
+        ("br", br.view_of()[0..br.len() - 1].to_vec(), MSG_ONCE, broken)
+        ("zstd", zst.clone(), MSG_ONCE, ok)
+        ("zstd", joined_bytes([zst, zst]), MSG_TWICE, ok)
+        ("zstd", joined_bytes([zst, b"x"]), MSG_ONCE, broken)
+        ("gzip, br", std.text.from_hex(VEC_GZIP_BR)?, MSG_ONCE, ok)
+        ("br, gzip", std.text.from_hex(VEC_GZIP_BR)?, "", broken)
+        ("lzma", gz.clone(), "", .Some(DecodeError.Unknown))
+        ("gzip, lzma", gz.clone(), "", .Some(DecodeError.Unknown))
+        ("gzip", [], "", ok)
+        ("br", [], "", ok)
+        ("lzma", [], "", ok)
+    ]
+    for (enc, body, want, error) in cases {
+        for whole in [false, true] {
+            let (got, failed, _) = read_to_end(enc, body.view_of(), whole)
+            assert std.bytes.eq(got, want) && failed == error
+        }
+    }
+}
+
+test "one go is only for one coding, at most `STREAM_WHOLE_MAX` in and one step out" {
+    let out = std.bytes.Bytes.new()
+    // Left to the layers: raw deflate, zstd, stacks, codings nobody knows, and no coding at all.
+    for (enc, hex) in [
+        ("deflate", VEC_RAW_MSG), ("zstd", VEC_ZSTD_MSG), ("gzip, br", VEC_GZIP_BR), ("lzma", VEC_GZ_MSG), ("", VEC_GZ_MSG)
+    ] {
+        let sd = new_stream_decoder(enc)
+        assert stream_decoder_whole(mut sd, std.text.from_hex(hex)?.view_of(), mut out) is .None
+        assert sd.scratch.cap() == 0
+    }
+    // Too long, though valid.
+    let long = std.text.from_hex(VEC_GZ_MSG)?
+    long.push_bytes(Vec.filled<u8>(STREAM_WHOLE_MAX, 0u8).view_of())
+    let sd = new_stream_decoder("gzip")
+    assert stream_decoder_whole(mut sd, long.view_of(), mut out) is .None
+    assert out.is_empty()
+    // Bodies that make the decoders guess their size wrong.
+    let padded = std.compress.gzip.compress(Vec.filled<u8>(STREAM_DECODE_STEP, 'Q').view_of())
+    padded.push(0)
+    let seed: u64 = 7
+    let half = std.compress.gzip.compress(fuzz_body_bytes(3000, mut seed).view_of())
+    for (enc, body) in [("gzip", padded), ("gzip", joined_bytes([half, half])), ("br", std.text.from_hex(VEC_BR_MSG)?)] {
+        let sd = new_stream_decoder(enc)
+        let got = std.bytes.Bytes.new()
+        assert stream_decoder_whole(mut sd, body.view_of(), mut got) is .Some(.Produced)
+        assert sd.scratch.cap() == STREAM_DECODE_STEP
+    }
+    // One step fits. One byte more, or a bomb, gives up without holding more than a step and goes on in steps.
+    for extra in [0u64, 1, 4_000_000] {
+        let page = Vec.filled<u8>(STREAM_DECODE_STEP + extra, 'a')
+        for (enc, body) in [("gzip", std.compress.gzip.compress(page.view_of())), ("deflate", std.compress.deflate.deflate_zlib(page.view_of()))] {
+            assert body.len() <= STREAM_WHOLE_MAX
+            let whole = new_stream_decoder(enc)
+            let got = std.bytes.Bytes.new()
+            assert (stream_decoder_whole(mut whole, body.view_of(), mut got) is .Some(_)) == (extra == 0)
+            assert whole.scratch.cap() <= STREAM_DECODE_STEP && got.is_empty() == (extra > 0)
+            let (all, error, most) = read_to_end(enc, body.view_of(), true)
+            assert std.bytes.eq(all, page) && error is .None && most <= STREAM_DECODE_STEP
+        }
     }
 }
