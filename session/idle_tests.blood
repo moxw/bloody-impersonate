@@ -1,0 +1,430 @@
+/// What a `Session` does with connections between requests: which it uses again, which it closes and how.
+/// A server and a client walk the same list of steps, so every outcome is counted and none is timed.
+namespace bloody_impersonate
+
+/// What the server does to a connection that sits idle.
+@derive(Copy)
+priv enum Fate {
+    Kept
+    /// Closed in good order.
+    Closed
+    /// Closed without a word in TLS.
+    Cut
+    /// HTTP/2 GOAWAY, with the connection left open.
+    GoneAway
+    /// Never read or answered again, and never closed: what a NAT that forgot it looks like.
+    Vanished
+}
+
+/// One request, to the `host`th server.
+priv struct Step {
+    priv host: u64
+    priv method: str = "GET"
+    /// Seconds on the client's clock since the first step.
+    priv at: u64 = 0
+    /// Seconds between reading the last of the answer and closing its stream.
+    priv held: u64 = 0
+    /// Happens to the connection of server `to` while this request waits for its answer.
+    priv fate: Fate = .Kept
+    priv to: u64 = 0
+}
+
+/// How the server saw one step.
+priv struct Seen {
+    /// It came on a new connection.
+    priv fresh: bool
+    /// That one's ClientHello offered a ticket.
+    priv psk: bool
+    /// Everything read for it, past TLS.
+    priv request: Vec<u8>
+    /// Read from the server's last connection before it closed: its final bytes, and whether close_notify came.
+    priv bye: Vec<u8>
+    priv notified: bool
+}
+
+/// The server's end of a connection.
+priv struct Peer {
+    priv host: u64
+    priv fd: std.os.Fd
+    priv session: tls.Session
+    priv is_h2: bool
+    /// Unused over HTTP/1.1.
+    priv h2: http.H2Conn
+    priv rx: std.bytes.Bytes
+}
+
+/// The client's clock, `ns` later than it is.
+priv layer Later(ns: u64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() + ns }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+priv fn drop_peer(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, session, .. } = p
+    session.abort()
+    std.sys.Net.close(move fd) ?? ()
+}
+
+priv fn peer_send(mut p: Peer, out: std.bytes.Bytes) needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.new()
+    let _ = send_tls(p.fd, mut p.session, mut out.clone(), mut tx)
+}
+
+/// Reads one request and answers whether there was one; `got` takes all that came, `notified` whether
+/// close_notify did.
+priv fn peer_request(mut p: Peer, mut got: std.bytes.Bytes, mut notified: bool) -> Option<u32> needs { std.sys.Net } {
+    let tx = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let out = std.bytes.Bytes.new()
+    loop {
+        loop {
+            let opened = p.session.open(mut p.rx, mut got, mut tx) ?? return .None
+            if opened is .PeerClosed { notified = true }
+            if opened is .NeedMore | .PeerClosed { break }
+        }
+        if p.is_h2 {
+            while (p.h2.receive(got, mut at, mut out) ?? .None) is .Some(event) {
+                if event is http.H2Event.Message { stream, .. } { return .Some(stream) }
+            }
+        } else if got.view_of().ends_with("\r\n\r\n") {
+            return .Some(0)
+        }
+        if notified || (std.sys.Net.recv_upto(p.fd, mut p.rx, 65536) ?? 0) == 0 { return .None }
+    }
+}
+
+/// Accepts a connection. Even-numbered servers speak HTTP/2, the others HTTP/1.1.
+priv fn new_peer(listener: std.os.Fd, host: u64, pki: TestPki, mut psk: bool) -> Option<Peer> needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return .None
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    while rx.len() < 5 || rx.len() < 5 + std.bytes.load_u16_be(rx, 3).to_u64() {
+        if (std.sys.Net.recv_upto(fd, mut rx, 65536) ?? 0) == 0 {
+            std.sys.Net.close(move fd) ?? ()
+            return .None
+        }
+    }
+    let hello: Result<ClientHello, BadHello> = try ClientHello.parse(rx)
+    psk = hello is .Ok(ch) && ch.extension(EXT_PRE_SHARED_KEY) is .Some(_)
+    let is_h2 = host % 2 == 0
+    let alpn = if is_h2 { "h2" } else { "http/1.1" }
+    let .Some(session) = test_accept(fd, pki, alpn, mut rx, mut tx) else {
+        std.sys.Net.close(move fd) ?? ()
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Server, http.H2Config { max_body: 1_000_000 }, mut out)
+    if is_h2 { let _ = send_tls(fd, mut session, mut out, mut tx) }
+    .Some(Peer { host, fd, session, is_h2, h2, rx })
+}
+
+/// The peer and the stream of the request it brought. Without one it is closed, and what it left is in `seen`.
+priv fn asked(move held: Option<Peer>, mut seen: Seen) -> Option<(Peer, u32)> needs { std.sys.Net } {
+    let .Some(p) = move held else { return .None }
+    let got = std.bytes.Bytes.new()
+    let stream = peer_request(mut p, mut got, mut seen.notified)
+    seen.request = got.into_vec()
+    if stream is .Some(id) { return .Some((p, id)) }
+    drop_peer(move p)
+    .None
+}
+
+priv fn take_peer(mut peers: Vec<Peer>, host: u64) -> Option<Peer> {
+    for i in 0..peers.len_linear() {
+        if peers.view_linear()[i].host == host { return try peers.swap_remove(i) }
+    }
+    .None
+}
+
+/// Plays the servers' part in `steps`. Ends early when a connection it needs doesn't come, and else
+/// not before the client has closed every connection.
+priv fn serve_steps(ports: Vec<std.os.Fd>, pki: TestPki, steps: Vec<Step>) -> Vec<Seen> needs { std.sys.Net } {
+    let peers = Vec.new_linear<Peer>()
+    let vanished = Vec.new_linear<Peer>()
+    let saw: Vec<Seen> = []
+    for step in steps {
+        let seen = Seen { fresh: false, psk: false, request: [], bye: [], notified: false }
+        let held = match move asked(move take_peer(mut peers, step.host), mut seen) {
+            .Some(both) => Option.Some(both)
+            .None => {
+                seen.fresh = true
+                seen.bye = std.mem.replace(mut seen.request, [])
+                let notified = std.mem.replace(mut seen.notified, false)
+                let newcomer = new_peer(ports.view_linear()[step.host], step.host, pki, mut seen.psk)
+                let answer = asked(move newcomer, mut seen)
+                seen.notified = notified
+                answer
+            }
+        }
+        let .Some((p, id)) = move held else { break }
+        saw.push(seen)
+
+        if !(step.fate is .Kept) {
+            if take_peer(mut peers, step.to) is .Some(q) {
+                let out = std.bytes.Bytes.new()
+                match step.fate {
+                    .Kept => peers.push_linear(move q)
+                    .Vanished => vanished.push_linear(move q)
+                    .Cut => drop_peer(move q)
+                    .GoneAway => {
+                        push_goaway(H2_NO_ERROR, mut out)
+                        peer_send(mut q, out)
+                        peers.push_linear(move q)
+                    }
+                    .Closed => {
+                        let Peer { fd, session, .. } = q
+                        session.close_notify(mut out)
+                        std.sys.Net.send(fd, out) ?? ()
+                        std.sys.Net.close(move fd) ?? ()
+                    }
+                }
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        if p.is_h2 {
+            p.h2.respond(id, http.H2Message.response(200, "ok"), mut out) ?? ()
+        } else {
+            out.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        }
+        peer_send(mut p, out)
+        peers.push_linear(move p)
+    }
+    while (try peers.pop_linear()) is .Ok(p) {
+        let rest = std.bytes.Bytes.new()
+        let notified = false
+        let _ = peer_request(mut p, mut rest, mut notified)
+        drop_peer(move p)
+    }
+    Vec.drain_with(move vanished) { move p => drop_peer(move p) }
+    Vec.drain_with(move peers) { move p => drop_peer(move p) }
+    saw
+}
+
+/// Gives the connection used last a ticket, as if the server had just sent it.
+priv fn plant_ticket(mut s: Session) {
+    let .Ok(l) = try s.links.pop_linear() else { return }
+    if (try make_test_ticket(HOST, .Aes128GcmSha256, 32, 1, test_now())) is .Ok(t) {
+        t.trust = s.roots.fingerprint()
+        l.conn.tls.tickets.push(move t)
+    }
+    s.links.push_linear(move l)
+}
+
+/// Reads the answer at second `at` and closes its stream `held` seconds later.
+priv fn visit_and_hold(mut s: Session, move r: Request, at: u64, held: u64) -> str
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let text = std.bytes.Bytes.new()
+    let stream = provide { Later(at * 1_000_000_000) } {
+        let got = s.open(move r) ?? return "not opened"
+        while got.read(mut text) ?? false {}
+        got
+    }
+    let status = stream.status
+    provide { Later((at + held) * 1_000_000_000) } { stream.close(mut s) }
+    "$status ${text.view_of().to_str() ?? "?"}"
+}
+
+/// Plays the client's part in `steps`, and answers how each ended. The connection of step `ticket_at` gets a ticket.
+priv fn walk_steps(ports: Vec<u16>, pki: TestPki, profile: Profile, steps: Vec<Step>, ticket_at: u64) -> Vec<str>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let ends: Vec<str> = []
+    let s = Session.with_roots(SessionOptions { profile, timeout_ms: 4000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return ends
+    for i in 0..steps.len() {
+        let step = steps[i]
+        let r = Request { url: "https://$HOST:${ports[step.host]}/a", method: step.method.clone() }
+        if step.held == 0 {
+            provide { Later(step.at * 1_000_000_000) } { ends.push(visit(mut s, move r)) }
+        } else {
+            ends.push(visit_and_hold(mut s, move r, step.at, step.held))
+        }
+        if !ends[i].starts_with("200 ") { break }
+        if i == ticket_at { plant_ticket(mut s) }
+        assert s.links.len_linear() <= IDLE_LINKS_MAX
+    }
+    s.close()
+    if ends.len() == steps.len() && ends[ends.len() - 1].starts_with("200 ") { return ends }
+    // A failure: the server may be waiting for a connection that never comes.
+    for port in ports { if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { std.sys.Net.close(move fd) ?? () } }
+    ends
+}
+
+priv const NO_TICKET: u64 = std.u64.MAX
+
+/// Runs every walk over the same `hosts` servers, each with a session of its own.
+priv fn run_walks(hosts: u64, profile: Profile, walks: Vec<Vec<Step>>, ticket_at: u64) -> Vec<Vec<Seen>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { tls.CertWriteError, std.sys.IoError } {
+    let pki = test_pki()?
+    let listeners = Vec.new_linear<std.os.Fd>()
+    defer { Vec.drain_with(move listeners) { move fd => std.sys.Net.close(move fd) ?? () } }
+    let ports: Vec<u16> = []
+    for _ in 0..hosts {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        ports.push(std.sys.Net.local_port(fd) ?? 0)
+        listeners.push_linear(move fd)
+    }
+    let out: Vec<Vec<Seen>> = []
+    provide { Loopback, CertClock } {
+        for steps in walks {
+            let (saw, ends) = all { serve_steps(listeners, pki, steps), walk_steps(ports, pki, profile, steps, ticket_at) }
+            assert ends == ["200 ok" for _ in steps]
+            assert saw.len() == steps.len()
+            out.push(saw)
+        }
+    }
+    out
+}
+
+/// The steps that came on a new connection.
+priv fn fresh_steps(saw: Vec<Seen>) -> Vec<u64> { [i for i in 0..saw.len() if saw[i].fresh] }
+
+priv fn range(from: u64, to: u64) -> Vec<Step> { [Step { host: h } for h in from..to] }
+
+test "one round's connections serve the next: 7 and 30 hosts, HTTP/2 and HTTP/1.1 mixed" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for hosts in [7u64, 30] {
+            let steps: Vec<Step> = []
+            for _ in 0u64..3 { steps.append_move(range(0, hosts)) }
+            let walked = run_walks(hosts, .Chrome154, [steps], NO_TICKET)?
+            let saw = walked[0].clone()
+            assert fresh_steps(saw) == [i for i in 0..hosts]
+        }
+    }
+}
+
+test "past the limit the connection unused the longest goes first, and its ticket stays" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // Server 0 is used again before the 33rd comes, so 1 has to make room.
+        let steps = range(0, IDLE_LINKS_MAX)
+        steps.push(Step { host: 0 })
+        steps.push(Step { host: IDLE_LINKS_MAX })
+        for host in [0u64, 2, 1, 4, 3] { steps.push(Step { host }) }
+        let walked = run_walks(IDLE_LINKS_MAX + 1, .Chrome154, [steps], 1)?
+        let saw = walked[0].clone()
+        // 1 came back on a new connection, and 3 made room for that.
+        let fresh = [i for i in 0..IDLE_LINKS_MAX]
+        fresh.append_copy([IDLE_LINKS_MAX + 1, IDLE_LINKS_MAX + 4, IDLE_LINKS_MAX + 6])
+        assert fresh_steps(saw) == fresh
+        assert [i for i in 0..saw.len() if saw[i].psk] == [IDLE_LINKS_MAX + 4]
+    }
+}
+
+test "many hosts leave no more than the limit open, the last ones used" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // No more, as some systems allow a process only 256 descriptors.
+        let hosts = IDLE_LINKS_MAX + 13
+        let steps = range(0, hosts)
+        steps.append_move(range(hosts - IDLE_LINKS_MAX, hosts))
+        steps.push(Step { host: 0 })
+        let walked = run_walks(hosts, .Firefox160, [steps], NO_TICKET)?
+        let saw = walked[0].clone()
+        let fresh = [i for i in 0..hosts]
+        fresh.push(hosts + IDLE_LINKS_MAX)
+        assert fresh_steps(saw) == fresh
+    }
+}
+
+test "a connection the server ended while it sat idle costs no request" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // POSTs, as those are not sent a second time.
+        for (host, fate) in [(0u64, Fate.Closed), (1, Fate.Closed), (0, Fate.Cut), (1, Fate.Cut), (0, Fate.GoneAway)] {
+            let steps: Vec<Step> = [
+                Step { host, method: "POST" }
+                Step { host: 2, method: "POST", fate, to: host }
+                Step { host, method: "POST" }
+                Step { host: 2, method: "POST" }
+            ]
+            let walked = run_walks(3, .Chrome154, [steps], NO_TICKET)?
+            assert fresh_steps(walked[0]) == [0, 1, 2]
+        }
+    }
+}
+
+test "a connection idle for longer than the browser keeps one is closed as that browser closes it" {
+    assert idle_limit(.Chromium, true) == 300_000_000_000 && idle_limit(.Chromium, false) == 300_000_000_000
+    assert idle_limit(.Firefox, true) == 170_000_000_000 && idle_limit(.Firefox, false) == 115_000_000_000
+    assert idle_limit(.Safari18, true) == 115_000_000_000 && idle_limit(.Safari17, false) == 115_000_000_000
+    let goaway = b"\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // `young` and `old` lie either side of the limit, far enough for the slowest machine.
+        for (profile, host, young, old) in [
+            (Profile.Chrome154, 0u64, 200u64, 300u64), (Profile.Chrome154, 1, 200, 300),
+            (Profile.Firefox160, 0, 120, 170), (Profile.Firefox160, 1, 60, 115),
+            (Profile.Safari260, 0, 60, 115), (Profile.Safari260, 1, 60, 115),
+        ] {
+            let steps: Vec<Step> = [Step { host }, Step { host, at: young }, Step { host, at: young + old }]
+            let walked = run_walks(2, profile, [steps], 1)?
+            let saw = walked[0].clone()
+            assert fresh_steps(saw) == [0, 2] && saw[2].psk
+            let hello = profile.hello()
+            assert saw[2].notified == !hello.omit_close_notify
+            let says_goaway = host == 0 && profile.h2().goaway_on_close
+            assert saw[2].bye == if says_goaway { goaway.to_vec() } else { [] }
+        }
+    }
+}
+
+test "a connection is idle from the end of its answer, not from when its stream is closed" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for host in [0u64, 1] {
+            // Held for less than the limit, then for more.
+            let steps: Vec<Step> = [Step { host, held: 200 }, Step { host, at: 200, held: 301 }, Step { host, method: "POST", at: 501 }]
+            let walked = run_walks(2, .Chrome154, [steps], NO_TICKET)?
+            assert fresh_steps(walked[0]) == [0, 2]
+        }
+    }
+}
+
+test "a full house gives up the connection of a stream closed late, not one used since" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // Server 32 answers first and its stream is closed last.
+        let steps: Vec<Step> = [Step { host: h, at: 100 } for h in 0..IDLE_LINKS_MAX]
+        steps.push(Step { host: IDLE_LINKS_MAX, at: 50, held: 100 })
+        for h in [0u64, IDLE_LINKS_MAX] { steps.push(Step { host: h, at: 150 }) }
+        let walked = run_walks(IDLE_LINKS_MAX + 1, .Chrome154, [steps], NO_TICKET)?
+        let fresh = [i for i in 0..=IDLE_LINKS_MAX]
+        fresh.push(IDLE_LINKS_MAX + 2)
+        assert fresh_steps(walked[0]) == fresh
+    }
+}
+
+test "a connection that vanished without a word is given up unasked, whichever server is next" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for host in [0u64, 1] {
+            let steps: Vec<Step> = [Step { host }, Step { host: 2, fate: .Vanished, to: host }, Step { host: 2, at: 300 }, Step { host, at: 300 }]
+            let walked = run_walks(3, .Chrome154, [steps], NO_TICKET)?
+            let saw = walked[0].clone()
+            assert fresh_steps(saw) == [0, 1, 2, 3]
+        }
+    }
+}
+
+/// `got` without its SETTINGS frames: an ACK is read along with this request or the one before it.
+priv fn without_acks(got: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < got.len() {
+        let end = at + FRAME_HEADER_LEN + std.bytes.load_u24_be(got, at).to_u64()
+        if got[at + 3] != FRAME_SETTINGS { out.push_bytes(got.view_of()[at..end]) }
+        at = end
+    }
+    out.into_vec()
+}
+
+test "a request on a connection used again reads the same however many hosts came between" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for profile in [Profile.Chrome154, Profile.Firefox160, Profile.Safari260] {
+            let near: Vec<Step> = [Step { host: 0 }, Step { host: 0 }, Step { host: 1 }, Step { host: 1 }]
+            let far = range(0, 10)
+            far.push(Step { host: 0 })
+            far.push(Step { host: 1 })
+            let walked = run_walks(10, profile, [near, far], NO_TICKET)?
+            let a = walked[0].clone()
+            let b = walked[1].clone()
+            assert fresh_steps(a) == [0, 2] && fresh_steps(b) == [i for i in 0u64..10]
+            assert !without_acks(a[1].request).is_empty() && without_acks(a[1].request) == without_acks(b[10].request)
+            assert !a[3].request.is_empty() && a[3].request == b[11].request
+        }
+    }
+}
