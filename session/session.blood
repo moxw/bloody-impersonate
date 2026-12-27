@@ -262,6 +262,9 @@ priv fn Session.open_until(mut s: Session, move r: Request, deadline: u64) -> Re
         f.cookie = if both.is_empty() { .None } else { .Some(both) }
 
         let stream = s.open_once(mut f, headers, body, deadline)?
+        // The rest of the body goes out while the answer is read.
+        let lent = link_is_sending(stream.link)
+        if lent { stream.link.body = std.mem.replace(mut body, []) }
         for h in stream.headers {
             if h.name == "set-cookie" {
                 if prepare_set_cookie(f, h.value, now) is .Some(cooked) {
@@ -303,6 +306,7 @@ priv fn Session.open_until(mut s: Session, move r: Request, deadline: u64) -> Re
             }
             if drained is .Err(.Connection { error: .TimedOut }) { timed_out = true }
         }
+        if lent { body = std.mem.replace(mut stream.link.body, []) }
         stream.close_until(mut s, deadline)
         if timed_out { fail .Connection { error: .TimedOut } }
 
@@ -340,7 +344,7 @@ priv fn Session.open_once(mut s: Session, mut f: HeaderFacts, extra: Vec<Header>
             .None => (open_link(s.options, f.url, s.roots, move session_take_ticket(mut s, to), deadline)?, false)
         }
         f.http2 = link.is_h2
-        let end: Result<LinkHead, Lost> = try link_open_head(mut link, f, request_headers(f, extra), body.clone(), deadline)
+        let end: Result<LinkHead, Lost> = try link_open_head(mut link, f, request_headers(f, extra), body, deadline)
         match move end {
             .Ok(head) => {
                 let LinkHead { status, headers, h1, wire_done } = head

@@ -252,7 +252,7 @@ test "HTTP/2 streaming with random read sizes matches whole-body advance and ear
         let wire_s = std.bytes.Bytes.new()
         let srv_s = http.H2Conn.open(.Server, http.H2Config { max_body: 200_000, max_send_body: 200_000, max_send_buffered: 200_000 }, mut down_s)
         let c_s = H2Client.start(spec.clone(), std.u64.MAX, mut up_s)
-        h2_step(mut c_s, mut down_s, mut up_s, false)?
+        h2_step(mut c_s, [], mut down_s, mut up_s, false)?
         c_s.send(request_fields("masp", "GET", HOST, "/eq", []), .None, [], mut up_s)
         let got_status: u16 = 0
         let got_headers: Vec<Header> = []
@@ -279,7 +279,7 @@ test "HTTP/2 streaming with random read sizes matches whole-body advance and ear
                 down_s.consume(step)
             }
             if got_status == 0 {
-                h2_step(mut c_s, mut wire_s, mut up_s, true)?
+                h2_step(mut c_s, [], mut wire_s, mut up_s, true)?
                 if h2_take_head(mut c_s) is .Some((st, hdrs)) {
                     got_status = st
                     got_headers = hdrs
@@ -304,7 +304,7 @@ test "HTTP/2 streaming with random read sizes matches whole-body advance and ear
                     break
                 }
                 if !wire_s.is_empty() {
-                    h2_step(mut c_s, mut wire_s, mut up_s, false)?
+                    h2_step(mut c_s, [], mut wire_s, mut up_s, false)?
                 }
             }
         }
@@ -319,7 +319,7 @@ test "HTTP/2 streaming with random read sizes matches whole-body advance and ear
     let down = std.bytes.Bytes.new()
     let srv = http.H2Conn.open(.Server, http.H2Config { max_body: 200_000, max_send_body: 200_000, max_send_buffered: 200_000 }, mut down)
     let c = H2Client.start(spec.clone(), std.u64.MAX, mut up)
-    h2_step(mut c, mut down, mut up, false)?
+    h2_step(mut c, [], mut down, mut up, false)?
     let big_body = fuzz_body_bytes(40_000, mut s)
     for cancel_mode in 0u64..3 {
         c.send(request_fields("masp", "GET", HOST, "/cancel", []), .None, [], mut up)
@@ -336,25 +336,25 @@ test "HTTP/2 streaming with random read sizes matches whole-body advance and ear
         } else {
             srv.respond_head(sid, h2_head(200, []), false, mut down)?
             srv.respond_data(sid, big_body.view_of(), true, mut down)?
-            h2_step(mut c, mut down, mut up, true)?
+            h2_step(mut c, [], mut down, mut up, true)?
             let _ = h2_take_head(mut c)
             if cancel_mode == 2 {
                 // Step some DATA, read a random slice, then cancel with buffered bytes still held.
-                h2_step(mut c, mut down, mut up, false)?
+                h2_step(mut c, [], mut down, mut up, false)?
                 let take = 1 + fuzz_prng(mut s) % 4096
                 let sink = std.bytes.Bytes.new()
                 let _ = h2_take_data(mut c, take, mut sink, mut up)
             }
             h2_cancel(mut c, mut up)
             // Drain any remaining frames belonging to the cancelled stream (they must be ignored cleanly).
-            h2_step(mut c, mut down, mut up, false)?
+            h2_step(mut c, [], mut down, mut up, false)?
         }
         assert c.ready()
         // Flush RST_STREAM + WINDOW_UPDATE to server.
         let at2: u64 = 0
         while (srv.receive(up, mut at2, mut down)?) is .Some(_) {}
         up.consume(at2)
-        h2_step(mut c, mut down, mut up, false)?
+        h2_step(mut c, [], mut down, mut up, false)?
     }
     // Follow-up normal request on the SAME H2Client must succeed!
     c.send(request_fields("masp", "GET", HOST, "/ok", []), .None, [], mut up)

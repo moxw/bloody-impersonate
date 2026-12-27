@@ -71,6 +71,10 @@ priv struct Link {
     priv rx: std.bytes.Bytes
     /// To be sent with whatever goes out next.
     priv tx: std.bytes.Bytes
+    /// The body of a request whose answer came before all of it was sent.
+    priv body: Vec<u8>
+    /// A write that failed partway. Nothing may follow it.
+    priv lost: Option<Lost>
 }
 
 priv const H2_REFUSED_STREAM: u32 = 7
@@ -110,7 +114,7 @@ priv fn open_link(options: SessionOptions, url: http.Url, roots: tls.TrustStore,
         tx.clear()
         h2 = .Some(client)
     }
-    Link { to: "${url.host}:${url.port}", conn, h2, is_h2, usable: true, rx: std.bytes.Bytes.new(), tx }
+    Link { to: "${url.host}:${url.port}", conn, h2, is_h2, usable: true, rx: std.bytes.Bytes.new(), tx, body: [], lost: .None }
 }
 
 priv fn close_link(move l: Link) needs { std.sys.Net, std.sys.Poll } {
@@ -139,6 +143,7 @@ priv fn lost_conn(move error: ConnError) -> Lost {
 
 /// Sends what `tx` holds. Each HTTP/2 DATA frame goes in a TLS record of its own, as browsers send them.
 priv fn flush_link(mut l: Link, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    if l.lost is .Some(lost) { fail lost.clone() }
     if l.tx.is_empty() { return }
     try {
         let from: u64 = 0
@@ -160,23 +165,51 @@ priv fn flush_link(mut l: Link, deadline: u64) needs { std.sys.Net, std.sys.Poll
     l.tx.clear()
 }
 
+/// Sends the rest of `body` the windows allow, a step at a time. When that fails the next
+/// `flush_link` says so: an answer that came before it still counts.
+priv fn send_body(mut l: Link, mut h2: H2Client, body: [u8], deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while h2_can_send(h2) {
+        try { flush_link(mut l, deadline)? } catch {
+            lost => {
+                l.lost = .Some(lost)
+                // No more of it is framed.
+                h2.stream.body_len = h2.stream.sent
+                return
+            }
+        }
+        pump_body(mut h2, body, H2_SEND_STEP, mut l.tx)
+    }
+}
+
+/// `h2_step` through all of `l.rx`. What a frame lets out of `body` is sent before the next frame is
+/// taken, so everything goes out in the order it would if it were all framed at once.
+priv fn step_link(mut l: Link, mut h2: H2Client, body: [u8], stop_at_head: bool, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { H2Error } {
+    loop {
+        h2_step(mut h2, body, mut l.rx, mut l.tx, stop_at_head)?
+        if !h2_can_send(h2) { return }
+        send_body(mut l, mut h2, body, deadline)
+    }
+}
+
 /// Waits for more, and answers false when the server closed in good order.
 priv fn fill_link(mut l: Link, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
     try { l.conn.read(mut l.rx, deadline)? } catch { error => fail lost_conn(move error) }
 }
 
 /// Sends the request `f` describes and waits until the final response status and headers arrive.
-priv fn link_open_head(mut l: Link, f: HeaderFacts, move headers: Vec<Header>, move body: Vec<u8>, deadline: u64) -> LinkHead
+priv fn link_open_head(mut l: Link, f: HeaderFacts, move headers: Vec<Header>, body: [u8], deadline: u64) -> LinkHead
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
     l.usable = false
     let .Some(h2) = std.mem.replace(mut l.h2, .None) else { return link_open_head_h1(mut l, f, headers, body, deadline)? }
     let priority = if f.mode is .Navigate { h2.spec.priority } else { h2.spec.fetch_priority }
     let fields = request_fields(h2.spec.pseudo_order, f.method, authority_of(f.url), f.url.target, move headers)
-    h2.send(fields, priority, move body, mut l.tx)
+    h2_send(mut h2, fields, priority, body, H2_SEND_STEP, mut l.tx)
+    send_body(mut l, mut h2, body, deadline)
     loop {
         flush_link(mut l, deadline)?
         if !l.rx.is_empty() {
-            try { h2_step(mut h2, mut l.rx, mut l.tx, true)? } catch {
+            try { step_link(mut l, mut h2, body, true, deadline)? } catch {
                 error => {
                     // What it leaves tells the server why. It makes no difference if that is lost.
                     flush_link(mut l, deadline) ?? ()
@@ -208,7 +241,7 @@ priv fn link_open_head(mut l: Link, f: HeaderFacts, move headers: Vec<Header>, m
     }
 }
 
-priv fn link_open_head_h1(mut l: Link, f: HeaderFacts, headers: Vec<Header>, body: Vec<u8>, deadline: u64) -> LinkHead
+priv fn link_open_head_h1(mut l: Link, f: HeaderFacts, headers: Vec<Header>, body: [u8], deadline: u64) -> LinkHead
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
     push_h1_request(f.method, f.url.target, headers, body, mut l.tx)
     flush_link(mut l, deadline)?
@@ -245,6 +278,8 @@ priv fn link_read_wire(
             failed = true
             fail .Connection { error: .CutShort }
         }
+        let body = std.mem.replace(mut l.body, [])
+        defer { l.body = move body }
         loop {
             if h2_buffered_len(h2) > 0 {
                 if max_total < std.u64.MAX && (out.len() > max_total || h2_buffered_len(h2) > max_total - out.len()) {
@@ -269,7 +304,7 @@ priv fn link_read_wire(
                 return false
             }
             if !l.rx.is_empty() {
-                try { h2_step(mut h2, mut l.rx, mut l.tx, false)? } catch {
+                try { step_link(mut l, mut h2, body, false, deadline)? } catch {
                     error => {
                         flush_link(mut l, deadline) ?? ()
                         if error is .Reset { .. } {
@@ -357,9 +392,15 @@ priv fn link_read_wire(
     }
 }
 
+/// Whether the request's body is still going out: `l.body` must hold it then.
+priv fn link_is_sending(l: Link) -> bool {
+    if l.h2 is .Some(h2) { h2.busy && h2.stream.sent < h2.stream.body_len } else { false }
+}
+
 /// Finishes or cancels an open stream on `l`, updating `l.usable` so the caller can pool or close it.
 priv fn link_end_stream(mut l: Link, wire_done: bool, failed: bool, deadline: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    l.body = []
     if l.is_h2 {
         if !failed {
             if std.mem.replace(mut l.h2, .None) is .Some(h2) {
