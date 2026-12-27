@@ -116,8 +116,13 @@ pub fn ResponseStream.read(mut r: ResponseStream, mut out: std.bytes.Bytes) -> b
             .Done => return false
             .NeedWire => {
                 wire.clear()
+                let first = !r.saw_wire
                 let got = link_read_wire(mut r.link, mut r.h1, mut r.wire_done, mut r.saw_wire, mut r.failed, mut wire, STREAM_DECODE_STEP, deadline, std.u64.MAX)?
-                if got { stream_decoder_feed(mut r.decoder, wire.view_of()) }
+                if !got { continue }
+                if first && r.wire_done {
+                    if stream_decoder_whole(mut r.decoder, wire.view_of(), mut out) is .Some(whole) { return whole is .Produced }
+                }
+                stream_decoder_feed(mut r.decoder, wire.view_of())
             }
         }
     }

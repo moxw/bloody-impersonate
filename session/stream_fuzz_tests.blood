@@ -662,6 +662,21 @@ priv fn run_corrupt_stream_client(port: u16, pki: TestPki) -> bool
     after.status == 200 && std.bytes.eq(after.body, "ok")
 }
 
+test "a damaged body gives the same in one go as in pieces" (seed: u64) {
+    let s = seed ^ 0x9e3779b97f4a7c15
+    let plain = fuzz_body_bytes(300 + fuzz_prng(mut s) % 3000, mut s)
+    let gz = std.compress.gzip.compress(plain.view_of())
+    let zl = std.compress.deflate.deflate_zlib(plain.view_of())
+    let br = std.text.from_hex(VEC_BR_MSG)?
+    for i in 0u64..60 {
+        let (enc, body): (str, view Vec<u8>) = match i % 3 { 0 => ("gzip", gz), 1 => ("deflate", zl), _ => ("br", br) }
+        let bad = fuzz_mutate_bytes(body.view_of(), mut s)
+        let (got, error, _) = read_to_end(enc, bad.view_of(), true)
+        let (want, want_error, _) = read_to_end(enc, bad.view_of(), false)
+        assert std.bytes.eq(got, want) && error == want_error
+    }
+}
+
 test "failed ResponseStreams stay failed on subsequent reads over both HTTP/2 and HTTP/1.1" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         provide { Loopback, CertClock } {

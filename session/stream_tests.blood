@@ -513,7 +513,8 @@ test "a stalled stream read fails with TimedOut over both HTTP/2 and HTTP/1.1" {
     }
 }
 
-/// Serves compressed responses over HTTP/2: `/gz`, `/zstd`, `/br`, `/deflate`, `/deflate-raw`, `/big`.
+/// Serves compressed responses over HTTP/2: `/gz`, `/zstd`, `/br`, `/deflate`, `/deflate-raw`, `/big`,
+/// and in one TLS record with their headers `/br-once` and `/gz-extra` (a stray byte follows it).
 priv fn serve_h2_encodings(
     listener: std.os.Fd,
     pki: TestPki,
@@ -570,6 +571,13 @@ priv fn serve_h2_encodings(
             let _ = send_tls(fd, mut session, mut out, mut tx)
             h2.respond_data(stream, raw_b.view_of()[mid..raw_b.len()], true, mut out) ?? ()
             let _ = send_tls(fd, mut session, mut out, mut tx)
+        } else if path == "/br-once" || path == "/gz-extra" {
+            let is_br = path == "/br-once"
+            let whole = if is_br { br.clone() } else { gz.clone() }
+            if !is_br { whole.push('x') }
+            h2.respond_head(stream, h2_head(200, [("content-encoding", if is_br { "br" } else { "gzip" })]), false, mut out) ?? ()
+            h2.respond_data(stream, whole.view_of(), true, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
         } else if path == "/big" {
             h2.respond_head(stream, h2_head(200, []), false, mut out) ?? ()
             h2.respond_data(stream, Vec.filled<u8>(100, 'x').view_of(), true, mut out) ?? ()
@@ -602,6 +610,21 @@ priv fn run_encoding_client(port: u16, pki: TestPki) -> bool
         r.close(mut s)
         if !ok || !std.bytes.eq(out.view_of(), "hello bloody world") { return false }
     }
+
+    // All of it is here at the first read, so that read decodes it to its end in one go.
+    let once = s.open(Request { url: "$at/br-once" }) ?? return false
+    let text = std.bytes.Bytes.new()
+    text.push_str("kept ")
+    let one_go = (once.read(mut text) ?? false) && once.decoder.done && !(once.read(mut text) ?? true)
+    once.close(mut s)
+    if !one_go || !std.bytes.eq(text, "kept hello bloody world") { return false }
+    // With a stray byte after it, the good bytes come first and then the error, as they do in pieces.
+    let extra = s.open(Request { url: "$at/gz-extra" }) ?? return false
+    let good = std.bytes.Bytes.new()
+    let first = extra.read(mut good) ?? false
+    let then: Result<bool, RequestError> = try extra.read(mut good)
+    extra.close(mut s)
+    if !first || !std.bytes.eq(good, "hello bloody world") || then != .Err(RequestError.Body { error: .Broken }) { return false }
 
     let br_req = s.request(Request { url: "$at/br" }) ?? return false
     if br_req.status != 200 || !std.bytes.eq(br_req.body, "hello bloody world") { return false }
@@ -655,6 +678,11 @@ priv fn serve_h1_chunked_keepalive_reg(listener: std.os.Fd, pki: TestPki) needs 
         if req.starts_with("GET /ext ") {
             out.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=abcdefghij\r\nhello\r\n0\r\n\r\n")
             let _ = send_tls(fd, mut session, mut out, mut tx)
+        } else if req.starts_with("GET /gz ") {
+            let gz = std.text.from_hex(VEC_GZ_MSG) ?? break
+            out.push_str("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${gz.len()}\r\n\r\n")
+            out.push_bytes(gz.view_of())
+            let _ = send_tls(fd, mut session, mut out, mut tx)
         } else {
             out.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
             let _ = send_tls(fd, mut session, mut out, mut tx)
@@ -683,11 +711,17 @@ priv fn run_h1_small_take_reg(port: u16, pki: TestPki) -> bool
     }
     stream.close(mut s)
     if !ok || !std.bytes.eq(out, "hello") { return false }
+    // A compressed body that came with its head decodes to its end in one read.
+    let page = s.open(Request { url: "$at/gz" }) ?? return false
+    let text = std.bytes.Bytes.new()
+    let one_go = (page.read(mut text) ?? false) && page.decoder.done && !(page.read(mut text) ?? true)
+    page.close(mut s)
+    if !one_go || !std.bytes.eq(text, "hello bloody world") { return false }
     let after = s.request(Request { url: "$at/done" }) ?? return false
     after.status == 200 && std.bytes.eq(after.body, "ok")
 }
 
-test "link_read_wire drains buffered HTTP/1.1 chunk framing with small max_take without stalling" {
+test "HTTP/1.1 drains buffered chunk framing with small max_take, and a body that came whole decodes in one read" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         provide { Loopback, CertClock } {
             let pki = test_pki()?
