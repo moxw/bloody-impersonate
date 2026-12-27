@@ -5,6 +5,16 @@ A **zero-C, pure-Blood** browser-impersonating TLS + HTTP/2 client library, insp
 > [!WARNING]
 > Blood's `std.crypto` and `pkg/tls` are pre-alpha and unaudited, and so is the cryptography here (ML-KEM-768 included). Don't trust this library with anything secret.
 
+## Try it
+
+[Install Blood](https://github.com/anomalyco/blood#get-started) v0.0.24, then:
+
+```sh
+git clone https://github.com/moxw/bloody-impersonate
+cd bloody-impersonate
+blood run bloody_impersonate.examples.fetch.main
+```
+
 ## Fetch a page as Chrome
 
 ```blood
@@ -47,7 +57,7 @@ while page.read(mut part)? {
 
 `bloody_impersonate.SessionOptions { proxy: .Some(bloody_impersonate.Proxy.parse("http://user:pass@host:8080")?) }` goes through a proxy: `http://` (CONNECT), `socks5://`, or `socks5h://`, which leaves name lookups to the proxy.
 
-A failed request says why: `RequestError` has `is_timeout`, `is_dns`, `is_cert` and `is_proxy`. Four small programs are in `examples/`; try `blood run bloody_impersonate.examples.fetch.main`.
+A failed request says why: `RequestError` has `is_timeout`, `is_dns`, `is_cert` and `is_proxy`. `is_proxy` means the proxy answered but opened no tunnel; one that can't be reached is a plain connection error. `SessionOptions.timeout_ms` (30 seconds by default) doesn't cover looking up a host's name. Four small programs are in `examples/`.
 
 From a shell: `blood run bloody_impersonate.get.main -- https://example.com firefox160`, with a proxy as a third argument.
 
@@ -91,7 +101,7 @@ Both sent the same Chrome 154 request over HTTP/2 and TLS 1.3 (AES-128-GCM, X255
 
 `chrome`, `edge`, `firefox`, `safari` and `tor` name the newest of each. Profiles that share a JA4 differ elsewhere: key shares, HTTP/2 settings or headers.
 
-To see what any client sends, run `blood run bloody_impersonate.capture.main -- 8443` and open `https://localhost:8443/`. It answers with JA3, JA4, the HTTP/2 fingerprint and the headers in order, like `tls.peet.ws`, but on your machine.
+To see what any client sends, run `blood run bloody_impersonate.capture.main -- 8443` and open `https://localhost:8443/`. The server signs its own certificate, so the browser will warn you first; continue past the warning. It answers with JA3, JA4, the HTTP/2 fingerprint and the headers in order, like `tls.peet.ws`, but on your machine.
 
 ## Use it from your package
 

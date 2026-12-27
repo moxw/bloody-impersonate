@@ -312,3 +312,52 @@ test "Brotli fast-path edge splits and tiny meta-blocks with many simple/complex
     let (got_c, _) = run_brotli_stream(complex_trees.view_of(), 64, 4096)?
     assert got_c == want_c && got_c.len() == 8
 }
+
+// Brotli of a Brotli body whose one meta-block holds 2^24 commands that each write nothing, like those
+// of `craft_empty_commands`, then a few more. Google's decoder refuses it with ERROR_FORMAT_BLOCK_SWITCH.
+priv const BR_BR_COMMANDS_RUN_OUT: str = "cfffff7ff8c5660705872d908aac626c2184fc241f17460032bdff7fdf88137a681959e740651200187e29808092e4b000a000fe9700"
+
+/// A meta-block with one block type of each kind and `n` commands, each a 4-byte dictionary word with
+/// its first 4 bytes left out. The commands start in the eleventh byte.
+priv fn craft_empty_commands(n: u64) -> Vec<u8> {
+    let w = BrBitWriter { out: [], buf: 0, count: 0 }
+    br_bw_put(mut w, 0, 1) // WBITS = 16
+    br_bw_put(mut w, 1, 1) // ISLAST = 1
+    br_bw_put(mut w, 0, 3) // ISLASTEMPTY = 0, MNIBBLES = 4
+    br_bw_put(mut w, 65535, 16)
+    br_bw_put(mut w, 0, 3) // NBLTYPESL/I/D = 1
+    br_bw_put(mut w, 3, 2) // NPOSTFIX = 3
+    br_bw_put(mut w, 0, 8) // NDIRECT=0, lit_mode=0, NTREESL=1, NTREESD=1
+    // Literals 20 and 21, so that a code read by mistake finds this one; command 130 (insert 0, copy 4);
+    // distance 176 (11 extra bits).
+    br_bw_put(mut w, 5, 4); br_bw_put(mut w, 20, 8); br_bw_put(mut w, 21, 8)
+    br_bw_put(mut w, 1, 4); br_bw_put(mut w, 130, 10)
+    br_bw_put(mut w, 1, 4); br_bw_put(mut w, 176, 9)
+    for _ in 0..n { br_bw_put(mut w, 260, 11) } // word 0, transform 34
+    br_bw_finish(mut w)
+}
+
+test "a Brotli block that runs out with no other type to switch to is Broken, not a trap" {
+    assert (try run_stream_decode("br, br", std.text.from_hex(BR_BR_COMMANDS_RUN_OUT)?, 0)) == .Err(DecodeError.Broken)
+
+    // The same end for commands and for distances, on the fast path and the byte-at-a-time one.
+    let body = craft_empty_commands(100)
+    for distances in [false, true] {
+        for step in [body.len() - 11, 8] {
+            let d = new_brotli_decoder()
+            let out: Vec<u8> = []
+            let _ = brotli_push_bounded(mut d, body.view_of()[0..11], 0, mut out)?
+            assert d.iblk.count == BR_WHOLE_BLOCK - 1 && d.dblk.count == BR_WHOLE_BLOCK - 1
+            if distances { d.dblk.count = 20 } else { d.iblk.count = 20 }
+            let ended: Result<(), DecodeError> = try {
+                let at: u64 = 11
+                while at < body.len() {
+                    let end = std.num.min(at + step, body.len())
+                    let _ = brotli_push_bounded(mut d, body.view_of()[at..end], 0, mut out)?
+                    at = end
+                }
+            }
+            assert ended == .Err(DecodeError.Broken) && d.iblk.cur == 0 && d.dblk.cur == 0
+        }
+    }
+}

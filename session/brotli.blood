@@ -1006,6 +1006,8 @@ priv fn br_fast_switch_block(
     mut bits: u64,
     mut count: u64,
 ) -> bool {
+    // A lone type has no codes to read a switch with.
+    if blk.ntypes < 2 { return false }
     if count <= 32 {
         bits |= std.bytes.load_u32_le(chunk, pos).to_u64() << count
         pos += 4
@@ -1976,6 +1978,7 @@ priv fn brotli_push_bounded(mut d: BrotliDecoder, chunk: [u8], max_step_out: u64
                     }
                 }
                 if d.iblk.count == 0 {
+                    if d.iblk.ntypes < 2 { fail .Broken }
                     d.phase = .CmdSwitchType
                 } else {
                     d.iblk.count -= 1
@@ -2103,6 +2106,7 @@ priv fn brotli_push_bounded(mut d: BrotliDecoder, chunk: [u8], max_step_out: u64
                 if !d.cmd_explicit {
                     br_start_copy(mut d, d.dist_ring[0], 0)?
                 } else if d.dblk.count == 0 {
+                    if d.dblk.ntypes < 2 { fail .Broken }
                     d.phase = .DistSwitchType
                 } else {
                     d.dblk.count -= 1

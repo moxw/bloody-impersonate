@@ -112,13 +112,13 @@ priv fn safari_headers(p: Profile) -> ProfileHeaders {
         .Safari180 => { h.user_agent = "${mac}18.0 Safari/605.1.15" }
         .Safari180Ios => { h.user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1" }
         .Safari184 => { h.user_agent = "${mac}18.4 Safari/605.1.15" }
-        .Safari184Ios => { h.user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1" }
+        .Safari184Ios => { h.user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1" }
         .Safari260 => {
             h.user_agent = "${mac}26.0 Safari/605.1.15"
             h.accept_encoding = "gzip, deflate, br, zstd"
         }
         .Safari260Ios => {
-            h.user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
+            h.user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
             h.accept_encoding = "gzip, deflate, br, zstd"
         }
         .Safari2601 => { h.user_agent = "${mac}26.0.1 Safari/605.1.15" }
