@@ -31,6 +31,10 @@ priv enum PollFault {
     None, Open, Register, Modify, Wait
     /// Watching the first socket takes 80 ms.
     SlowRegister
+    /// Changing what is watched for takes 80 ms.
+    SlowModify
+    /// The call works, but not before the task is cancelled.
+    LateRegister, LateModify, LateWait
 }
 
 priv struct TestNet {
@@ -103,7 +107,9 @@ priv layer DialNet(w: std.sync.Mutex<TestNet>): std.sys.Net needs { std.sys.Net 
 
 priv fn open_socks(n: TestNet) -> u64 { [s.ready_at for s in n.socks if s.open].len() }
 
-priv layer DialPoll(w: std.sync.Mutex<TestNet>, fault: PollFault): std.sys.Poll needs { std.sys.Poll } {
+priv fn until_cancelled() needs { std.sys.Clock } { while !std.tasks.scope_cancelled() { std.sys.Clock.sleep(std.time.millis(1)) } }
+
+priv layer DialPoll(w: std.sync.Mutex<TestNet>, fault: PollFault): std.sys.Poll needs { std.sys.Poll, std.sys.Clock } {
     fn open() -> std.sys.Poller fails { std.sys.IoError } {
         if fault == .Open { fail poll_fault() }
         w.with { mut n => n.pollers += 1 }
@@ -111,6 +117,7 @@ priv layer DialPoll(w: std.sync.Mutex<TestNet>, fault: PollFault): std.sys.Poll 
     }
     fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
         if fault == .Register { fail poll_fault() }
+        if fault == .LateRegister { until_cancelled() }
         w.with { mut n =>
             if fault == .SlowRegister && test_sock(fd) == 0 { n.now += 80 * NS_PER_MS }
             n.socks[test_sock(fd)].token = .Some(token.raw)
@@ -119,7 +126,9 @@ priv layer DialPoll(w: std.sync.Mutex<TestNet>, fault: PollFault): std.sys.Poll 
     }
     fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
         if fault == .Modify { fail poll_fault() }
+        if fault == .LateModify { until_cancelled() }
         w.with { mut n =>
+            if fault == .SlowModify { n.now += 80 * NS_PER_MS }
             n.socks[test_sock(fd)].token = .Some(token.raw)
             n.socks[test_sock(fd)].interest = interest
         }
@@ -128,6 +137,7 @@ priv layer DialPoll(w: std.sync.Mutex<TestNet>, fault: PollFault): std.sys.Poll 
     fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
         out.clear()
         if fault == .Wait { fail poll_fault() }
+        if fault == .LateWait { until_cancelled() }
         w.with { mut n =>
             n.waits += 1
             let wake = n.now + (timeout_ns ?? 0)
@@ -278,6 +288,11 @@ test "time spent making a socket counts, and the clock's end is no trap" {
         assert got == "ConnError.TimedOut@100" && all_closed(net)
         let (got, net) = dial_with([("10.0.0.1", .Dead), ("10.0.0.2", .Answers { ms: 1 })], 100, .SlowRegister)
         assert got == "10.0.0.2@81" && all_closed(net)
+        // Connected, but too late.
+        let (got, net) = dial_with([("10.0.0.1", .AtOnce)], 50, .SlowRegister)
+        assert got == "ConnError.TimedOut@80" && all_closed(net)
+        let (got, net) = dial_with([("10.0.0.1", .Answers { ms: 1 })], 50, .SlowModify)
+        assert got == "ConnError.TimedOut@81" && all_closed(net)
         // Less than one step is left before the clock itself runs out.
         let (got, net) = dial_from(std.u64.MAX - NS_PER_MS, [("10.0.0.1", .Dead), ("10.0.0.2", .Dead)], 1, .None)
         assert got.starts_with("ConnError.TimedOut@") && all_closed(net)
@@ -287,6 +302,8 @@ test "time spent making a socket counts, and the clock's end is no trap" {
 test "a full house gives up its oldest dial, not one that may still answer" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
         let hosts: Vec<(str, TestHost)> = [("10.0.1.$i", TestHost.Dead) for i in 0u64..17]
+        // Had anything but the first been given up, it would connect at 4025.
+        hosts[0].1 = .Answers { ms: 4025 }
         hosts[15].1 = .Answers { ms: 300 }
         let (got, net) = dial_with(hosts, 30_000, .None)
         assert got == "10.0.1.15@4050"
@@ -353,6 +370,27 @@ test "a task already cancelled dials nothing, though a server would answer" {
                 "connected"
             } catch { error => std.text.show(error) }
             assert end == std.text.show(ConnError.Io { error: std.sys.io_of(std.os.ECANCELED, "127.0.0.1:$port") })
+        }
+    }
+}
+
+test "a task cancelled just as a dial connects gets no connection, and is told which dial that was" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for (last, fault) in [
+            (TestHost.AtOnce, PollFault.LateRegister), (.Answers { ms: 1 }, .LateRegister),
+            (.Answers { ms: 1 }, .LateModify), (.Answers { ms: 1 }, .LateWait), (.Fails { ms: 1, code: std.os.ECONNREFUSED }, .LateWait),
+        ] {
+            let told = std.sync.Mutex.new("")
+            let late = try {
+                with_timeout(std.time.millis(100)) {
+                    let (got, net) = dial_with([("10.0.0.1", .NoRoute), ("10.0.0.2", last)], 1000, fault)
+                    told.with { mut t => t = "$got ${all_closed(net)}" }
+                }
+                false
+            } catch { std.tasks.Timeout => true }
+            let told = std.sync.Mutex.into_inner(move told)
+            assert late && told.starts_with(std.text.show(ConnError.Io { error: std.sys.io_of(std.os.ECANCELED, "10.0.0.2:443") }))
+            assert told.ends_with(" true")
         }
     }
 }

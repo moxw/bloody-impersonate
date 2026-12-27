@@ -113,11 +113,8 @@ priv fn dial_first(addrs: Vec<std.sys.SocketAddr>, mut poller: std.sys.Poller, d
     // Zero: at once, as after a failure, without the 10 ms RFC 8305 §5 leaves between two.
     let next_at: u64 = 0
     loop {
-        // A cancelled task's wait may end early or find a socket ready, and does not say it was cancelled.
-        if std.tasks.scope_cancelled() { fail .Io { error: std.sys.io_of(std.os.ECANCELED, addrs[0].text()) } }
         if next == addrs.len() && going.is_empty_linear() { fail last }
-        let now = std.sys.Clock.now()
-        if now >= deadline { fail .TimedOut }
+        let now = still_wanted(deadline, addrs[next.saturating_sub(1)])?
         if next < addrs.len() && now >= next_at {
             let at = next
             next += 1
@@ -146,15 +143,14 @@ priv fn dial_first(addrs: Vec<std.sys.SocketAddr>, mut poller: std.sys.Poller, d
                 std.sys.Net.close(move fd) ?? ()
                 continue
             }
-            if connected { return fd }
+            if connected { return keep_dial(Dialing { at, fd }, mut poller, deadline, addrs[at])? }
             going.push_linear(Dialing { at, fd })
         }
         let until = if next < addrs.len() { std.num.min(deadline, next_at) } else { deadline }
         // Making a socket takes time too.
         let left = until.saturating_sub(std.sys.Clock.now())
         try { let _ = std.sys.Poll.wait(mut poller, mut events, .Some(left))? } catch { error => fail .Io { error } }
-        // Too late to be of use, or no longer wanted: the top of the loop says which.
-        if std.tasks.scope_cancelled() || std.sys.Clock.now() >= deadline { continue }
+        let _ = still_wanted(deadline, addrs[next - 1])?
         for e in events {
             for i in 0u64..going.len_linear() {
                 if going.view_linear()[i].at != e.token.raw { continue }
@@ -168,14 +164,36 @@ priv fn dial_first(addrs: Vec<std.sys.SocketAddr>, mut poller: std.sys.Poller, d
                         next_at = 0
                         hang_up(move d, mut poller)
                     } else {
-                        let Dialing { fd, .. } = d
-                        return fd
+                        let at = d.at
+                        return keep_dial(move d, mut poller, deadline, addrs[at])?
                     }
                 }
                 break
             }
         }
     }
+}
+
+/// The time, unless it is up or the task was cancelled while it dialed `addr`. A wait does not say that
+/// it was, and can find a socket ready all the same.
+priv fn still_wanted(deadline: u64, addr: std.sys.SocketAddr) -> u64 needs { std.sys.Clock } fails { ConnError } {
+    if std.tasks.scope_cancelled() { fail .Io { error: std.sys.io_of(std.os.ECANCELED, addr.text()) } }
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .TimedOut }
+    now
+}
+
+/// The socket of a dial that connected, if it did in time.
+priv fn keep_dial(move d: Dialing, mut poller: std.sys.Poller, deadline: u64, addr: std.sys.SocketAddr) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    try { let _ = still_wanted(deadline, addr)? } catch {
+        error => {
+            hang_up(move d, mut poller)
+            fail error
+        }
+    }
+    let Dialing { fd, .. } = d
+    fd
 }
 
 priv fn hang_up(move d: Dialing, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
