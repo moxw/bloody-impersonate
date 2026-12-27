@@ -5,7 +5,6 @@ namespace bloody_impersonate
 
 test "dc_parse_spki never traps on mutated or random SPKIs and always rejects rsaEncryption" (seed: u64) {
     let s = seed ^ 0x7f4a7c159e3779b9
-    if s == 0 { s = 1 }
     let bases: Vec<Vec<u8>> = [
         dc_p256_spki(DC_KEY_P256)
         dc_p384_spki(DC_KEY_P384)
@@ -31,7 +30,6 @@ test "dc_parse_spki never traps on mutated or random SPKIs and always rejects rs
 
 test "no mutation of any signed byte of a DelegatedCredential or leaf is ever accepted" (seed: u64) {
     let s = seed ^ 0x369dea0f31a53f85
-    if s == 0 { s = 1 }
     let leaf = std.enc.hex_decode_vec(OSSL_DC_LEAF)?
     let dc_p384 = std.enc.hex_decode_vec(OSSL_DC_P384)?
     let dc_ed = std.enc.hex_decode_vec(OSSL_DC_ED25519)?
@@ -106,7 +104,6 @@ test "no mutation of any signed byte of a DelegatedCredential or leaf is ever ac
 
 test "mutated delegated credentials, Certificate extensions, and CertificateVerify never trap or forge" (seed: u64) {
     let s = seed ^ 0xc6a4a7935bd1e995
-    if s == 0 { s = 1 }
     let ca = std.enc.hex_decode_vec(OSSL_DC_CA)?
     let leaf = std.enc.hex_decode_vec(OSSL_DC_LEAF)?
     let dc_p384 = std.enc.hex_decode_vec(OSSL_DC_P384)?

@@ -1,4 +1,4 @@
-/// One TLS connection over TCP: the only file here that touches a socket.
+/// One TLS connection over TCP. Only this file and client/proxy.blood touch a socket.
 /// Tests: client/conn_tests.blood, client/conn_dial_tests.blood.
 namespace bloody_impersonate
 

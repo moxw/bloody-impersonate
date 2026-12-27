@@ -130,7 +130,7 @@ test "deflate/zlib refuses truncation, trailing garbage, bad checksums, and matc
         assert (try run_deflate_stream(.Auto, extra.view_of(), 1, 0)) == .Err(DecodeError.Broken)
     }
 
-    // Invalid BTYPE=3, bad NLEN, bad Adler-32, FDICT=1 in Zlib mode, dist past CINFO window.
+    // Invalid BTYPE=3, bad NLEN, bad Adler-32, FDICT=1 in Zlib mode.
     for (mode, hex) in [
         (DeflateMode.Raw, "0700")
         (DeflateMode.Raw, "01020000006162")

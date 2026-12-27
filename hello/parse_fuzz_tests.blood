@@ -91,7 +91,6 @@ priv fn exercise_parsed_hello(h: ClientHello) {
 
 test "ClientHello.parse and JA3/JA4 never trap on mutated or random hellos" (seed: u64) {
     let s = seed ^ 0x9e3779b97f4a7c15
-    if s == 0 { s = 1 }
     let bases: Vec<Vec<u8>> = [
         capture(CAPTURE_FIREFOX_161)?
         capture(CAPTURE_BRAVE_158_A)?
@@ -112,7 +111,6 @@ test "ClientHello.parse and JA3/JA4 never trap on mutated or random hellos" (see
 
 test "ClientHello.parse preserves JA4 across arbitrary TLS record splits" (seed: u64) {
     let s = seed ^ 0x517cc1b727220a95
-    if s == 0 { s = 1 }
     let p = PROFILES[fuzz_prng(mut s) % PROFILES.len()]
     let msg = std.bytes.Bytes.new()
     p.hello().write_into(HOST, test_seed(seed), mut msg)?

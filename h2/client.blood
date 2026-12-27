@@ -309,7 +309,8 @@ priv fn h2_take_head(mut c: H2Client) -> Option<(u16, Vec<Header>)> {
 priv fn h2_buffered_len(c: H2Client) -> u64 { if c.busy { c.stream.got.len() } else { 0 } }
 
 /// Moves up to `max_take` buffered DATA bytes (`0` for all) into `dst`, releasing their flow-control
-/// credit and emitting WINDOW_UPDATE frames to `out` once half a window has been consumed.
+/// credit and emitting WINDOW_UPDATE frames to `out` once the share of a window that
+/// the browser waits for has been consumed.
 priv fn h2_take_data(mut c: H2Client, max_take: u64, mut dst: std.bytes.Bytes, mut out: std.bytes.Bytes) -> u64 {
     if !c.busy || c.stream.got.is_empty() { return 0 }
     let avail = c.stream.got.len()

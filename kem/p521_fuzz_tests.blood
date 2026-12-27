@@ -16,29 +16,12 @@ priv fn ref_p521_canon(a: [u8; 66]) -> [u8; 66] {
 }
 
 priv fn ref_p521_add(a: [u8; 66], b: [u8; 66]) -> [u8; 66] {
-    let out: [u8; 66] = [0; 66]
-    let carry: u64 = 0
-    let i: u64 = 66
-    while i > 0 {
-        i -= 1
-        let sum = a[i].to_u64() + b[i].to_u64() + carry
-        out[i] = (sum & 0xff).to_u8()
-        carry = sum >> 8
-    }
-    // Fold bit 521 (2^521 == 1 mod p): bit 1 of out[0] plus any carry out of out[0].
-    let top_carry = (out[0].to_u64() >> 1) + (carry << 7)
+    let (out, carry) = be66_add_raw(a, b)
+    // Fold what is over bit 520 back in at the bottom (2^521 == 1 mod p).
+    let over = (out[0].to_u64() >> 1) + (if carry { 128 } else { 0 })
     out[0] = out[0] & 1u8
-    if top_carry > 0 {
-        let c = top_carry
-        i = 66
-        while i > 0 {
-            i -= 1
-            let sum = out[i].to_u64() + c
-            out[i] = (sum & 0xff).to_u8()
-            c = sum >> 8
-        }
-    }
-    ref_p521_canon(out)
+    let (folded, _) = be66_add_raw(out, scalar_from_u64(over))
+    ref_p521_canon(folded)
 }
 
 priv fn ref_p521_neg(a: [u8; 66]) -> [u8; 66] {
@@ -290,7 +273,6 @@ test "P-521 field arithmetic matches independent Python 3 integer vectors" {
 
 test "P-521 field arithmetic agrees with slow byte-wise reference across random and boundary elements" (seed: u64) {
     let s = seed ^ 0x6a09e667f3bcc908
-    if s == 0 { s = 1 }
     let p_limbs: [u64; 9] = [P521_M58, P521_M58, P521_M58, P521_M58, P521_M58, P521_M58, P521_M58, P521_M58, P521_M57]
 
     for iter in 0u64..16 {
@@ -335,7 +317,6 @@ test "P-521 field arithmetic agrees with slow byte-wise reference across random 
 
 test "P-521 scalar multiplication satisfies (a+b)G = aG + bG, commutativity, doubling, and negation" (seed: u64) {
     let s = seed ^ 0xbb67ae8584caa73b
-    if s == 0 { s = 1 }
     let a = p521_scalar_from_seed(test_seed(seed * 2 + 1))
     let b = p521_scalar_from_seed(test_seed(seed * 2 + 2))
     let ab = scalar_add_mod_n(a, b)

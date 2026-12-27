@@ -21,23 +21,6 @@ priv fn fuzz_body_bytes(n: u64, mut s: u64) -> Vec<u8> {
     out
 }
 
-priv fn push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
-    let digits = b"0123456789abcdef"
-    let buf: [u8; 16] = [0; 16]
-    let n: u64 = 0
-    let x = v
-    loop {
-        buf[n] = digits[x & 15]
-        n += 1
-        x = x >> 4
-        if x == 0 { break }
-    }
-    while n > 0 {
-        n -= 1
-        out.push_byte(buf[n])
-    }
-}
-
 /// Encodes `body` as an HTTP/1.1 chunked body with random chunk sizes (1..max_chunk) and optional extensions/trailers.
 priv fn encode_h1_chunked(body: [u8], mut s: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
@@ -45,7 +28,7 @@ priv fn encode_h1_chunked(body: [u8], mut s: u64) -> Vec<u8> {
     while at < body.len {
         let left = body.len - at
         let take = 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 1024)
-        push_hex_u64(mut out, take)
+        out.push_hex(take, 0, .Lower)
         if fuzz_prng(mut s) % 4 == 0 { out.push_str(";ext=1") }
         out.push_str("\r\n")
         out.push_bytes(body[at..at + take])
@@ -60,7 +43,6 @@ priv fn encode_h1_chunked(body: [u8], mut s: u64) -> Vec<u8> {
 
 test "HTTP/1.1 streaming reads with random chunk and read sizes match whole-body h1_advance" (seed: u64) {
     let s = seed ^ 0x123456789abcdef1
-    if s == 0 { s = 1 }
 
     for _ in 0u64..16 {
         let mode = fuzz_prng(mut s) % 4
@@ -199,7 +181,6 @@ test "HTTP/1.1 streaming reads with random chunk and read sizes match whole-body
 
 test "HTTP/2 streaming with random read sizes matches whole-body advance and early h2_cancel keeps conn usable" (seed: u64) {
     let s = seed ^ 0xfeedfacecafebeef
-    if s == 0 { s = 1 }
     // Use a small 65535-byte window so bodies > 65535 B exercise flow-control WINDOW_UPDATE credit release!
     let spec = H2Spec {
         settings: [Setting { id: SETTINGS_INITIAL_WINDOW_SIZE, value: 65535 }]
@@ -371,7 +352,6 @@ test "HTTP/2 streaming with random read sizes matches whole-body advance and ear
 
 test "StreamDecoder matches decode_body across random chunk sizes and encodings, and rejects corrupt streams" (seed: u64) {
     let s = seed ^ 0xa0761d6478bd642f
-    if s == 0 { s = 1 }
 
     // 1. Equivalence for gzip, zstd, deflate (zlib + raw), and stacked codings across random wire chunk sizes.
     let enc_modes: Vec<str> = ["gzip", "zstd", "deflate-zlib", "deflate-raw", "gzip, zstd", "deflate-zlib, gzip"]
@@ -480,7 +460,6 @@ priv fn serve_session_fuzz(
     listener: std.os.Fd, pki: TestPki, alpn: str, payload: Vec<u8>, enc: str, chunked_h1: bool, seed: u64,
 ) needs { std.sys.Net } {
     let s = seed ^ 0x55aa55aa55aa55aa
-    if s == 0 { s = 1 }
     let done = false
     let accepted: u64 = 0
     while !done && accepted < 8 {
@@ -596,62 +575,12 @@ priv fn run_session_fuzz_client(port: u16, pki: TestPki, want_plain: Vec<u8>, st
     end.status == 200 && std.bytes.eq(end.body, "bye")
 }
 
-/// Serves a corrupt gzip body over H2 or H1, followed by a clean `/done` response.
-priv fn serve_corrupt_stream(listener: std.os.Fd, pki: TestPki, alpn: str) needs { std.sys.Net } {
-    let done = false
-    let accepted: u64 = 0
-    while !done && accepted < 4 {
-        let fd = std.sys.Net.accept(listener) ?? break
-        defer { std.sys.Net.close(move fd) ?? () }
-        accepted += 1
-        let rx = std.bytes.Bytes.new()
-        let tx = std.bytes.Bytes.new()
-        let .Some(session) = test_accept(fd, pki, alpn, mut rx, mut tx) else { break }
-        let plain = std.bytes.Bytes.new()
-        let out = std.bytes.Bytes.new()
-        if alpn == "h2" {
-            let h2 = http.H2Conn.open(.Server, http.H2Config { max_body: 100_000 }, mut out)
-            let _ = send_tls(fd, mut session, mut out, mut tx)
-            let resets: Vec<(u32, u32)> = []
-            loop {
-                let .Some((stream, path)) = next_h2_request(fd, mut session, mut h2, mut rx, mut plain, mut out, mut tx, mut resets) else { break }
-                if path == "/badgz" {
-                    h2.respond_head(stream, h2_head(200, [("content-encoding", "gzip")]), false, mut out) ?? ()
-                    h2.respond_data(stream, b"\x1f\x8b\x08\x00not-valid-gzip-data", true, mut out) ?? ()
-                    let _ = send_tls(fd, mut session, mut out, mut tx)
-                } else {
-                    h2.respond(stream, http.H2Message.response(200, "ok"), mut out) ?? ()
-                    let _ = send_tls(fd, mut session, mut out, mut tx)
-                    done = true
-                    break
-                }
-            }
-        } else {
-            loop {
-                let .Some(req) = read_h1_head(fd, mut session, mut rx, mut plain, mut tx) else { break }
-                if req.starts_with("GET /badgz ") {
-                    out.push_str("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 16\r\n\r\n")
-                    out.push_bytes(b"\x1f\x8b\x08\x00badgzipbytes")
-                    let _ = send_tls(fd, mut session, mut out, mut tx)
-                } else {
-                    out.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                    let _ = send_tls(fd, mut session, mut out, mut tx)
-                    done = true
-                    break
-                }
-            }
-        }
-        session.close_notify(mut tx)
-        std.sys.Net.send(fd, tx) ?? ()
-    }
-}
-
 priv fn run_corrupt_stream_client(port: u16, pki: TestPki) -> bool
     needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let at = "https://$HOST:$port"
     let s = Session.with_roots(SessionOptions { timeout_ms: 4000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return false
     defer { s.close() }
-    let r = s.open(Request { url: "$at/badgz" }) ?? return false
+    let r = s.open(Request { url: "$at/data" }) ?? return false
     let buf = std.bytes.Bytes.new()
     let first: Result<bool, RequestError> = try r.read(mut buf)
     // Once a stream fails to decode, a second read MUST also fail (stays failed).
@@ -659,7 +588,7 @@ priv fn run_corrupt_stream_client(port: u16, pki: TestPki) -> bool
     r.close(mut s)
     if !(first is .Err(.Body { error: .Broken })) || !(second is .Err(.Body { error: .Broken })) { return false }
     let after = s.request(Request { url: "$at/done" }) ?? return false
-    after.status == 200 && std.bytes.eq(after.body, "ok")
+    after.status == 200 && std.bytes.eq(after.body, "bye")
 }
 
 test "a damaged body gives the same in one go as in pieces" (seed: u64) {
@@ -681,10 +610,11 @@ test "failed ResponseStreams stay failed on subsequent reads over both HTTP/2 an
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         provide { Loopback, CertClock } {
             let pki = test_pki()?
+            let damaged = std.slice.to_vec(b"\x1f\x8b\x08\x00not-valid-gzip-data")
             for alpn in ["h2", "http/1.1"] {
                 let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
                 let port = std.sys.Net.local_port(ln) ?? 0
-                let (_, ok) = all { serve_corrupt_stream(ln, pki, alpn), run_corrupt_stream_client(port, pki) }
+                let (_, ok) = all { serve_session_fuzz(ln, pki, alpn, damaged, "gzip", false, 1), run_corrupt_stream_client(port, pki) }
                 std.sys.Net.close(move ln) ?? ()
                 assert ok
             }
@@ -694,7 +624,6 @@ test "failed ResponseStreams stay failed on subsequent reads over both HTTP/2 an
 
 test "Session.open streaming matches Session.request and survives early close on HTTP/2 and HTTP/1.1" (seed: u64) {
     let s = seed ^ 0x3141592653589793
-    if s == 0 { s = 1 }
     // Alternate across H2 and H1 (sized + chunked) and encodings (identity, gzip, zstd) across seeds.
     let alpn = if (seed & 1) == 0 { "h2" } else { "http/1.1" }
     let chunked_h1 = (seed & 2) != 0

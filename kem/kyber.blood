@@ -327,7 +327,7 @@ pub fn KyberKey.from_seed(kind: KyberKind, d: [u8; 32], z: [u8; 32]) -> KyberKey
     input[32] = KY_K.to_u8()
     let g: [u8; 64] = [0; 64]
     std.crypto.sha3_512_into(input[0..if kind is .MlKem768 { 33u64 } else { 32u64 }], mut g)
-    // On the heap, so that moving the key leaves no copies of it behind.
+    // On the heap, so that moving the key leaves no copies of `s` behind.
     let s = Vec.filled<i16>(256 * KY_K, 0)
     for i in 0u64..KY_K {
         ky_noise(g[32..64], i.to_u8(), mut s.items.slice_mut(256 * i, 256 * i + 256))

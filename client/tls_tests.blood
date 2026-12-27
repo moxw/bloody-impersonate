@@ -43,8 +43,9 @@ priv fn trickle(mut c: TlsClient, roots: tls.TrustStore, bytes: [u8], step: u64,
     }
 }
 
-/// Runs a handshake, handing the client `step` bytes at a time.
-priv fn test_connect(p: Profile, n: u64, suites: Vec<tls.CipherSuite>, groups: Vec<tls.Group>, step: u64) -> Pair
+/// Runs a handshake, handing the client `step` bytes at a time. `tls.TlsServer` checks how an
+/// offered `ticket` is framed and that a retry keeps to it, but never takes one.
+priv fn test_connect(p: Profile, n: u64, suites: Vec<tls.CipherSuite>, groups: Vec<tls.Group>, step: u64, move ticket: Option<Ticket> = .None) -> Pair
     fails { tls.CertWriteError, tls.CertRejected, tls.ServerConfigError, tls.Error, HelloError, TlsError } {
     let pki = test_pki()?
     let roots = test_roots(pki)?
@@ -54,7 +55,15 @@ priv fn test_connect(p: Profile, n: u64, suites: Vec<tls.CipherSuite>, groups: V
     let server = test_server(pki, suites, groups)?
     let hs = server.handshake(test_seed(n + 1000))
     server.close()
-    let c = try { TlsClient.start(p.hello(), HOST, test_seed(n), mut to_server)? } catch {
+    let c = try {
+        match move ticket {
+            .Some(t) => {
+                t.trust = roots.fingerprint()
+                TlsClient.resume(p.hello(), HOST, test_seed(n), move t, roots, test_now(), mut to_server)?
+            }
+            .None => TlsClient.start(p.hello(), HOST, test_seed(n), mut to_server)?
+        }
+    } catch {
         err => {
             let _ = hs.abort()
             fail err
@@ -188,55 +197,11 @@ test "close_notify ends the connection" {
     client.close(mut std.bytes.Bytes.new())
 }
 
-/// Runs a handshake offering `ticket` against `tls.TlsServer` (which never selects a PSK, so it
-/// declines and validates PSK framing and HRR consistency).
-priv fn test_connect_declined(p: Profile, n: u64, groups: Vec<tls.Group>, move ticket: Ticket) -> Pair
-    fails { tls.CertWriteError, tls.CertRejected, tls.ServerConfigError, tls.Error, HelloError, TlsError } {
-    let pki = test_pki()?
-    let roots = test_roots(pki)?
-    let to_server = std.bytes.Bytes.new()
-    let to_client = std.bytes.Bytes.new()
-    let plain = std.bytes.Bytes.new()
-    let server = test_server(pki, [], groups, "h2")?
-    let hs = server.handshake(test_seed(n + 1000))
-    server.close()
-    ticket.trust = roots.fingerprint()
-    let c = try { TlsClient.resume(p.hello(), HOST, test_seed(n), move ticket, roots, test_now(), mut to_server)? } catch {
-        err => {
-            let _ = hs.abort()
-            fail err
-        }
-    }
-    let session = loop (hs = hs) {
-        let progress = try { hs.step(mut to_server, mut to_client)? } catch {
-            err => {
-                c.close(mut plain)
-                fail err
-            }
-        }
-        match move progress {
-            .Established { session, .. } => break session
-            .NeedMore { hs: next } => {
-                try { trickle(mut c, roots, to_client, 65536, mut plain, mut to_server)? } catch {
-                    err => {
-                        c.close(mut plain)
-                        let _ = next.abort()
-                        fail err
-                    }
-                }
-                to_client.clear()
-                continue(next)
-            }
-        }
-    }
-    Pair { client: c, server: session, roots }
-}
-
 test "a server that declines an offered ticket still finishes a full handshake, direct and across HRR" {
     let cases: Vec<Vec<tls.Group>> = [[], [tls.Group.Secp256r1]]
     for groups in cases {
         let ticket = make_test_ticket(HOST, .Aes128GcmSha256, 48, 99, test_now())?
-        let pair = test_connect_declined(.Chrome154, 11, groups, move ticket)?
+        let pair = test_connect(.Chrome154, 11, [], groups, 65536, .Some(ticket))?
         assert !pair.client.resumed()
         assert pair.client.retried == !groups.is_empty()
         assert exchange(mut pair, "up", "down")
@@ -287,34 +252,33 @@ priv fn sh_exts(with_share: bool, psk_id: Option<u16>) -> Vec<u8> {
 test "hostile ServerHello pre_shared_key responses are refused" {
     let seed = test_seed(21)
     let roots = tls.TrustStore.new()
-    // 1. Wrong selected_identity (1 when only 0 was offered) -> IllegalParameter.
-    let tx = std.bytes.Bytes.new()
-    let c1 = TlsClient.resume(Profile.Chrome154.hello(), HOST, seed, move make_test_ticket(HOST, .Aes128GcmSha256, 32, 1, test_now())?, tls.TrustStore.new(), test_now(), mut tx)?
-    let rx1 = synthetic_server_hello(seed, 0x1301, false, sh_exts(true, .Some(1)))
-    assert (try c1.advance(roots, test_now(), mut rx1, mut std.bytes.Bytes.new(), mut tx)) == .Err(TlsError.Tls { error: .Protocol { rule: .IllegalParameter, at: .ServerHello } })
-    c1.close(mut tx)
-    // 2. Suite whose hash differs from the ticket's (SHA-384 suite for SHA-256 ticket) -> IllegalParameter.
-    let c2 = TlsClient.resume(Profile.Chrome154.hello(), HOST, seed, move make_test_ticket(HOST, .Aes128GcmSha256, 32, 1, test_now())?, tls.TrustStore.new(), test_now(), mut tx)?
-    let rx2 = synthetic_server_hello(seed, 0x1302, false, sh_exts(true, .Some(0)))
-    assert (try c2.advance(roots, test_now(), mut rx2, mut std.bytes.Bytes.new(), mut tx)) == .Err(TlsError.Tls { error: .Protocol { rule: .IllegalParameter, at: .ServerHello } })
-    c2.close(mut tx)
-    // 3. Missing key_share with pre_shared_key (psk_dhe_ke requires key_share) -> MissingExtension.
-    let c3 = TlsClient.resume(Profile.Chrome154.hello(), HOST, seed, move make_test_ticket(HOST, .Aes128GcmSha256, 32, 1, test_now())?, tls.TrustStore.new(), test_now(), mut tx)?
-    let rx3 = synthetic_server_hello(seed, 0x1301, false, sh_exts(false, .Some(0)))
-    assert (try c3.advance(roots, test_now(), mut rx3, mut std.bytes.Bytes.new(), mut tx)) == .Err(TlsError.Tls { error: .Protocol { rule: .MissingExtension, at: .ServerHello } })
-    c3.close(mut tx)
-    // 4. ServerHello sends pre_shared_key when client offered none -> UnsupportedExtension.
-    let c4 = TlsClient.start(Profile.Chrome154.hello(), HOST, seed, mut tx)?
-    let rx4 = synthetic_server_hello(seed, 0x1301, false, sh_exts(true, .Some(0)))
-    assert (try c4.advance(roots, test_now(), mut rx4, mut std.bytes.Bytes.new(), mut tx)) == .Err(TlsError.Tls { error: .Protocol { rule: .UnsupportedExtension, at: .ServerHello } })
-    c4.close(mut tx)
-    // 5. HelloRetryRequest carries pre_shared_key -> UnsupportedExtension.
-    let hrr_exts = std.bytes.Bytes.new()
-    hrr_exts.push_bytes(b"\x00\x2b\x00\x02\x03\x04\x00\x33\x00\x02\x00\x17\x00\x29\x00\x02\x00\x00")
-    let c5 = TlsClient.resume(Profile.Chrome154.hello(), HOST, seed, move make_test_ticket(HOST, .Aes128GcmSha256, 32, 1, test_now())?, tls.TrustStore.new(), test_now(), mut tx)?
-    let rx5 = synthetic_server_hello(seed, 0x1301, true, hrr_exts)
-    assert (try c5.advance(roots, test_now(), mut rx5, mut std.bytes.Bytes.new(), mut tx)) == .Err(TlsError.Tls { error: .Protocol { rule: .UnsupportedExtension, at: .ServerHello } })
-    c5.close(mut tx)
+    // supported_versions, a key_share for P-256 and pre_shared_key.
+    let retry_exts = std.slice.to_vec(b"\x00\x2b\x00\x02\x03\x04\x00\x33\x00\x02\x00\x17\x00\x29\x00\x02\x00\x00")
+    let cases: Vec<(bool, u16, bool, Vec<u8>, tls.Rule)> = [
+        // Identity 1, when only 0 was offered.
+        (true, 0x1301, false, sh_exts(true, .Some(1)), .IllegalParameter)
+        // A SHA-384 suite for a SHA-256 ticket.
+        (true, 0x1302, false, sh_exts(true, .Some(0)), .IllegalParameter)
+        // No key_share, which psk_dhe_ke needs.
+        (true, 0x1301, false, sh_exts(false, .Some(0)), .MissingExtension)
+        // No ticket was offered.
+        (false, 0x1301, false, sh_exts(true, .Some(0)), .UnsupportedExtension)
+        // A HelloRetryRequest may not carry it.
+        (true, 0x1301, true, retry_exts, .UnsupportedExtension)
+    ]
+    for (offers, suite, retry, exts, rule) in cases {
+        let tx = std.bytes.Bytes.new()
+        let spec = Profile.Chrome154.hello()
+        let c = if offers {
+            TlsClient.resume(spec, HOST, seed, move make_test_ticket(HOST, .Aes128GcmSha256, 32, 1, test_now())?, roots, test_now(), mut tx)?
+        } else {
+            TlsClient.start(spec, HOST, seed, mut tx)?
+        }
+        let rx = synthetic_server_hello(seed, suite, retry, exts)
+        let got = try c.advance(roots, test_now(), mut rx, mut std.bytes.Bytes.new(), mut tx)
+        c.close(mut tx)
+        assert got == .Err(TlsError.Tls { error: .Protocol { rule, at: .ServerHello } })
+    }
 }
 
 test "unexpected Certificate after PSK resumption is refused" {
@@ -333,39 +297,6 @@ test "unexpected Certificate after PSK resumption is refused" {
     let res = try c.advance(tls.TrustStore.new(), test_now(), mut enc, mut std.bytes.Bytes.new(), mut tx)
     assert res == .Err(TlsError.Tls { error: .Protocol { rule: .UnexpectedMessage, at: .Finished } })
     c.close(mut tx)
-}
-
-test "HRR with cookie updates the binder, and HRR with another hash drops the ticket" {
-    let seed = test_seed(23)
-    // 1. Cookie HRR with matching hash keeps the ticket and computes a valid CH2 binder.
-    let tx1 = std.bytes.Bytes.new()
-    let ticket1 = make_test_ticket(HOST, .Aes128GcmSha256, 32, 7, test_now())?
-    let psk_copy = ticket1.psk.clone()
-    let c1 = TlsClient.resume(Profile.Chrome154.hello(), HOST, seed, move ticket1, tls.TrustStore.new(), test_now(), mut tx1)?
-    tx1.clear()
-    let hrr1 = synthetic_server_hello(seed, 0x1301, true, b"\x00\x2b\x00\x02\x03\x04\x00\x2c\x00\x06\x00\x04test")
-    let prefix_len = 4 + 32 + (hrr1.len() - 5)
-    assert (try c1.advance(tls.TrustStore.new(), test_now(), mut hrr1, mut std.bytes.Bytes.new(), mut tx1)) is .Ok(.Handshaking)
-    // c1.messages now holds message_hash(CH1) || HRR || CH2. Verify CH2's trailing 32-byte binder.
-    let prefix1 = std.slice.to_vec(c1.messages.view_range(0, prefix_len))
-    let ch2 = std.slice.to_vec(c1.messages.view_range(prefix_len, c1.messages.len()))
-    c1.close(mut tx1)
-    let parsed = ClientHello.parse(ch2)?
-    assert parsed.extension(EXT_COOKIE) is .Some(_) && parsed.pre_shared_key()? is .Some(_)
-    let want_binder: [u8; 32] = [0; 32]
-    binder_into(psk_copy.view_range(0, 32), .Sha256, prefix1, ch2.view_of()[0..ch2.len() - 35], mut want_binder)
-    assert std.bytes.eq(ch2.view_of()[ch2.len() - 32..ch2.len()], want_binder)
-    // 2. HRR picking SHA-384 drops a SHA-256 ticket in CH2.
-    let tx2 = std.bytes.Bytes.new()
-    let c2 = TlsClient.resume(Profile.Chrome154.hello(), HOST, seed, move make_test_ticket(HOST, .Aes128GcmSha256, 32, 7, test_now())?, tls.TrustStore.new(), test_now(), mut tx2)?
-    tx2.clear()
-    let hrr2 = synthetic_server_hello(seed, 0x1302, true, b"\x00\x2b\x00\x02\x03\x04\x00\x33\x00\x02\x00\x17")
-    let prefix2 = 4 + 48 + (hrr2.len() - 5)
-    assert (try c2.advance(tls.TrustStore.new(), test_now(), mut hrr2, mut std.bytes.Bytes.new(), mut tx2)) is .Ok(.Handshaking)
-    let ch2_dropped_bytes = std.slice.to_vec(c2.messages.view_range(prefix2, c2.messages.len()))
-    c2.close(mut tx2)
-    let ch2_dropped = ClientHello.parse(ch2_dropped_bytes)?
-    assert ch2_dropped.extension(EXT_PRE_SHARED_KEY) is .None
 }
 
 /// A HelloRetryRequest that changes nothing but a cookie of `len` bytes.
@@ -556,35 +487,6 @@ test "a retry changes nothing in the hello but its cookie and a ticket it rules 
             assert lasting_exts(first)? == lasting_exts(second)?
         }
     }
-}
-
-/// The extension codes of a ClientHello in its record.
-priv fn hello_extension_codes(record: [u8]) -> Vec<u16> fails { BadHello } {
-    let hello = ClientHello.parse(record[tls.RECORD_HEADER_LEN..record.len])?
-    [e.code for e in hello.extensions]
-}
-
-test "a retry that drops the ticket adds no session_ticket the first Firefox hello did not have (RFC 8446 §4.1.2)" {
-    let seed = test_seed(601)
-    let now = test_now()
-    let roots = tls.TrustStore.new()
-    let ticket = make_test_ticket(HOST, .Aes128GcmSha256, 32, 7, now)?
-    let tx1 = std.bytes.Bytes.new()
-    let c = TlsClient.resume(Profile.Firefox160.hello(), HOST, seed, move ticket, roots, now, mut tx1)?
-
-    let hrr_exts = std.bytes.Bytes.new()
-    hrr_exts.push_bytes(b"\x00\x2b\x00\x02\x03\x04") // supported_versions = TLS 1.3
-    hrr_exts.push_bytes(b"\x00\x33\x00\x02\x00\x18") // key_share = secp384r1
-    let hrr = synthetic_server_hello(seed, 0x1302, true, hrr_exts.view_of())
-    let tx2 = std.bytes.Bytes.new()
-    let status = try c.advance(roots, now, mut hrr, mut std.bytes.Bytes.new(), mut tx2)
-    c.close(mut std.bytes.Bytes.new())
-
-    assert status is .Ok(.Handshaking)
-    let ch1_exts = hello_extension_codes(tx1.view_of())?
-    assert !ch1_exts.contains(EXT_SESSION_TICKET) && ch1_exts.contains(EXT_PRE_SHARED_KEY)
-    let ch2_exts = hello_extension_codes(tx2.view_range(6, tx2.len()))?
-    assert !ch2_exts.contains(EXT_SESSION_TICKET)
 }
 
 /// Seals raw inner plaintext bytes (including content type and optional padding) under `h`'s key

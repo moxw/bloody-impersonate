@@ -1,6 +1,6 @@
 /// Reads the server's handshake messages (RFC 8446 §4) against what the hello offered. Nothing here
 /// holds keys or touches a socket.
-/// Tests: client/tls_tests.blood.
+/// Tests: client/flight_tests.blood.
 namespace bloody_impersonate
 
 priv const HS_SERVER_HELLO: u8 = 2

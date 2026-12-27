@@ -536,40 +536,20 @@ priv fn serve_h2_encodings(
     let resets: Vec<(u32, u32)> = []
     loop {
         let .Some((stream, path)) = next_h2_request(fd, mut session, mut h2, mut rx, mut plain, mut out, mut tx, mut resets) else { break }
-        if path == "/gz" {
-            h2.respond_head(stream, h2_head(200, [("content-encoding", "gzip")]), false, mut out) ?? ()
-            let mid = gz.len() / 2
-            h2.respond_data(stream, gz.view_of()[0..mid], false, mut out) ?? ()
+        let halved: Option<(str, view Vec<u8>)> = match path {
+            "/gz" => .Some(("gzip", gz))
+            "/zstd" => .Some(("zstd", zst))
+            "/br" => .Some(("br", br))
+            "/deflate" => .Some(("deflate", zlib_b))
+            "/deflate-raw" => .Some(("deflate", raw_b))
+            _ => .None
+        }
+        if halved is .Some((coding, body)) {
+            h2.respond_head(stream, h2_head(200, [("content-encoding", coding)]), false, mut out) ?? ()
+            let mid = body.len() / 2
+            h2.respond_data(stream, body.view_of()[0..mid], false, mut out) ?? ()
             let _ = send_tls(fd, mut session, mut out, mut tx)
-            h2.respond_data(stream, gz.view_of()[mid..gz.len()], true, mut out) ?? ()
-            let _ = send_tls(fd, mut session, mut out, mut tx)
-        } else if path == "/zstd" {
-            h2.respond_head(stream, h2_head(200, [("content-encoding", "zstd")]), false, mut out) ?? ()
-            let mid = zst.len() / 2
-            h2.respond_data(stream, zst.view_of()[0..mid], false, mut out) ?? ()
-            let _ = send_tls(fd, mut session, mut out, mut tx)
-            h2.respond_data(stream, zst.view_of()[mid..zst.len()], true, mut out) ?? ()
-            let _ = send_tls(fd, mut session, mut out, mut tx)
-        } else if path == "/br" {
-            h2.respond_head(stream, h2_head(200, [("content-encoding", "br")]), false, mut out) ?? ()
-            let mid = br.len() / 2
-            h2.respond_data(stream, br.view_of()[0..mid], false, mut out) ?? ()
-            let _ = send_tls(fd, mut session, mut out, mut tx)
-            h2.respond_data(stream, br.view_of()[mid..br.len()], true, mut out) ?? ()
-            let _ = send_tls(fd, mut session, mut out, mut tx)
-        } else if path == "/deflate" {
-            h2.respond_head(stream, h2_head(200, [("content-encoding", "deflate")]), false, mut out) ?? ()
-            let mid = zlib_b.len() / 2
-            h2.respond_data(stream, zlib_b.view_of()[0..mid], false, mut out) ?? ()
-            let _ = send_tls(fd, mut session, mut out, mut tx)
-            h2.respond_data(stream, zlib_b.view_of()[mid..zlib_b.len()], true, mut out) ?? ()
-            let _ = send_tls(fd, mut session, mut out, mut tx)
-        } else if path == "/deflate-raw" {
-            h2.respond_head(stream, h2_head(200, [("content-encoding", "deflate")]), false, mut out) ?? ()
-            let mid = raw_b.len() / 2
-            h2.respond_data(stream, raw_b.view_of()[0..mid], false, mut out) ?? ()
-            let _ = send_tls(fd, mut session, mut out, mut tx)
-            h2.respond_data(stream, raw_b.view_of()[mid..raw_b.len()], true, mut out) ?? ()
+            h2.respond_data(stream, body.view_of()[mid..body.len()], true, mut out) ?? ()
             let _ = send_tls(fd, mut session, mut out, mut tx)
         } else if path == "/br-once" || path == "/gz-extra" {
             let is_br = path == "/br-once"

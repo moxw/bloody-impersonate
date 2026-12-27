@@ -64,7 +64,7 @@ impl std.Show for Proxy {
 /// Why a proxy URL was refused. Never carries the URL or any credentials.
 @derive(Copy, Eq, Show)
 pub enum BadProxy {
-    /// Not a valid URL, or carries a non-root path, query, or fragment.
+    /// Not a valid URL (a broken percent-escape included), or carries a non-root path, query, or fragment.
     BadUrl
     /// Scheme is not `http`, `socks5`, or `socks5h`.
     UnsupportedScheme
@@ -72,7 +72,7 @@ pub enum BadProxy {
     BadHost
     /// Explicit port 0.
     BadPort
-    /// Malformed percent-encoding, `:` in HTTP username (RFC 7617 §2), or SOCKS5 credential over 255 bytes (RFC 1929 §2).
+    /// Escapes that are not UTF-8 once decoded, `:` in HTTP username (RFC 7617 §2), or SOCKS5 credential over 255 bytes (RFC 1929 §2).
     BadCredentials
 }
 

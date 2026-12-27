@@ -237,7 +237,7 @@ test "independent OpenSSL 3.5 P-384 and Ed25519 delegated credentials verify" {
 }
 
 test "hostile RFC 9345 rules: each rule broken once" {
-    // Leaf valid 2026-01-01 to 2027-01-01; test_now() is 2027-01-15 -> use 2027-01-01 to 2027-06-01.
+    // The leaf is valid from 2027-01-01 to 2027-02-05, and it is 2027-02-01.
     // 2027-01-01T00:00:00Z = 1798761600; 2027-02-01T00:00:00Z = 1801440000; 2027-02-05T00:00:00Z = 1801785600
     let nb_sec: i64 = 1798761600
     let now_sec: i64 = 1801440000 // 31 days after notBefore
@@ -335,7 +335,7 @@ test "hostile RFC 9345 rules: each rule broken once" {
     // 7. valid_time checks: expired, > 7 days remaining, and > leaf notAfter.
     let expired_vt: u32 = 31u32 * 86400u32 - 1u32 // expiry = now - 1s
     assert dc_verify_err(dc_build(leaf, expired_vt, 0x0403, spki, 0x0403, LEAF_KEY, ctx), leaf, fx, now)? == .Some(.Expired)
-    // Leaf valid 100 days so we can test 7-day cap cleanly.
+    // A leaf valid until June, so that only the 7-day cap applies.
     let long_leaf = dc_make_leaf(ca, "270101000000Z", "270601000000Z", 1, 1)?
     let exact_7d: u32 = (31u32 + 7u32) * 86400u32
     assert dc_verify_err(dc_build(long_leaf, exact_7d, 0x0403, spki, 0x0403, LEAF_KEY, ctx), long_leaf, fx, now)? is .None

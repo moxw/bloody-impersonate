@@ -108,7 +108,6 @@ priv fn fuzz_h2_frame(mut s: u64, active_stream: u32) -> std.bytes.Bytes {
 
 test "H2Client.apply_alps never traps on mutated or random frames" (seed: u64) {
     let s = seed ^ 0x6a09e667f3bcc908
-    if s == 0 { s = 1 }
     for _ in 0u64..40 {
         let p = PROFILES[fuzz_prng(mut s) % PROFILES.len()]
         let out = std.bytes.Bytes.new()
@@ -128,7 +127,6 @@ test "H2Client.apply_alps never traps on mutated or random frames" (seed: u64) {
 
 test "H2Client.advance never traps, bounds body and frame floods, on arbitrary mutated frame streams" (seed: u64) {
     let s = seed ^ 0xbb67ae8584caa73b
-    if s == 0 { s = 1 }
     for _ in 0u64..25 {
         let p = PROFILES[fuzz_prng(mut s) % PROFILES.len()]
         let out = std.bytes.Bytes.new()
@@ -170,7 +168,6 @@ test "H2Client.advance never traps, bounds body and frame floods, on arbitrary m
 
 test "H2Client agrees with http.H2Conn server across random requests, bodies and chunking" (seed: u64) {
     let s = seed ^ 0x3c6ef372fe94f82b
-    if s == 0 { s = 1 }
     let p = PROFILES[fuzz_prng(mut s) % PROFILES.len()]
     let up = std.bytes.Bytes.new()
     let down = std.bytes.Bytes.new()

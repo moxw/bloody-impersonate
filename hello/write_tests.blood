@@ -205,17 +205,17 @@ priv fn ech_payload_len_of(h: ClientHello) -> u64 {
 
 test "Firefox 160 GREASE ECH payload length matches Firefox 161 captures across names, tickets and hashes" {
     let t0 = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
-    let b50 = repeat_char("b", 50)
-    let h32 = "${repeat_char("a", 22)}.localhost"
-    let h64 = "${repeat_char("a", 54)}.localhost"
-    let h65 = "${repeat_char("a", 55)}.localhost"
-    let h100 = "${repeat_char("a", 39)}.$b50.localhost"
-    let h101 = "${repeat_char("a", 40)}.$b50.localhost"
-    let h107 = "${repeat_char("a", 46)}.$b50.localhost"
-    let h108 = "${repeat_char("a", 47)}.$b50.localhost"
-    let h128 = "${repeat_char("a", 60)}.${repeat_char("b", 57)}.localhost"
-    let h129 = "${repeat_char("a", 60)}.${repeat_char("b", 58)}.localhost"
-    let h152 = "${repeat_char("a", 60)}.${repeat_char("b", 60)}.${repeat_char("c", 20)}.localhost"
+    let b50 = std.text.repeat("b", 50)
+    let h32 = "${std.text.repeat("a", 22)}.localhost"
+    let h64 = "${std.text.repeat("a", 54)}.localhost"
+    let h65 = "${std.text.repeat("a", 55)}.localhost"
+    let h100 = "${std.text.repeat("a", 39)}.$b50.localhost"
+    let h101 = "${std.text.repeat("a", 40)}.$b50.localhost"
+    let h107 = "${std.text.repeat("a", 46)}.$b50.localhost"
+    let h108 = "${std.text.repeat("a", 47)}.$b50.localhost"
+    let h128 = "${std.text.repeat("a", 60)}.${std.text.repeat("b", 57)}.localhost"
+    let h129 = "${std.text.repeat("a", 60)}.${std.text.repeat("b", 58)}.localhost"
+    let h152 = "${std.text.repeat("a", 60)}.${std.text.repeat("b", 60)}.${std.text.repeat("c", 20)}.localhost"
     assert h32.len() == 32 && h64.len() == 64 && h65.len() == 65
     assert h100.len() == 100 && h101.len() == 101 && h107.len() == 107 && h108.len() == 108
     assert h128.len() == 128 && h129.len() == 129 && h152.len() == 152
@@ -294,8 +294,8 @@ test "Firefox 160 GREASE ECH payload length matches Firefox 161 captures across 
 
 test "Chrome 154 GREASE ECH payload stays in {144, 176, 208, 240} across names, tickets and hashes" {
     let t0 = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
-    let h64 = "${repeat_char("a", 54)}.localhost"
-    let h152 = "${repeat_char("a", 60)}.${repeat_char("b", 60)}.${repeat_char("c", 20)}.localhost"
+    let h64 = "${std.text.repeat("a", 54)}.localhost"
+    let h152 = "${std.text.repeat("a", 60)}.${std.text.repeat("b", 60)}.${std.text.repeat("c", 20)}.localhost"
     let allowed: Vec<u64> = [144, 176, 208, 240]
     let spec = Profile.Chrome154.hello()
     // Measured against Brave 158.1.100.59 (Linux).

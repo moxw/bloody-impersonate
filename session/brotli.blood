@@ -994,7 +994,7 @@ priv fn br_start_copy(mut d: BrotliDecoder, dist: u64, dcode: u64) fails { Decod
     }
 }
 
-/// Cold helper for fast-loop block-type switching (needs `pos + 32 <= chunk.len()`).
+/// Cold helper for fast-loop block-type switching (needs `pos + 16 <= chunk.len()`).
 @cold
 @overflow(wrap)
 priv fn br_fast_switch_block(
@@ -1133,7 +1133,7 @@ priv struct BrFastState {
 }
 
 /// `@overflow(wrap)` fast inner loop for compressed Brotli meta-blocks over a `SpareWriter`.
-/// Runs while `>= 32` input bytes and `>= 1` output byte remain; exits cleanly to the slow phase
+/// Runs while `>= 16` input bytes and `>= 1` output byte remain; exits cleanly to the slow phase
 /// machine at chunk boundaries, budget boundaries, or meta-block completion.
 /// Returns `true` if the stream is malformed (`DecodeError.Broken`).
 @inline(never)

@@ -14,18 +14,6 @@ test "refuses bytes after a hello" {
     assert (try ClientHello.parse(long)).is_err()
 }
 
-test "reads one hello split over two records" {
-    let whole = capture(CAPTURE_FIREFOX_161)?
-    let message = whole.view_of()[5..whole.len()]
-    let split = std.bytes.Bytes.new()
-    for (from, to) in [(0u64, 700u64), (700u64, message.len)] {
-        split.push_bytes(b"\x16\x03\x01")
-        split.push_u16_be((to - from).to_u16())
-        split.push_bytes(message[from..to])
-    }
-    assert ClientHello.parse(split)?.ja4()? == ClientHello.parse(whole)?.ja4()?
-}
-
 test "Firefox shares one X25519 key and Chromium makes two" {
     let firefox = ClientHello.parse(capture(CAPTURE_FIREFOX_161)?)?.key_shares()?
     assert firefox[0].group == GROUP_X25519_MLKEM768 && firefox[1].group == GROUP_X25519

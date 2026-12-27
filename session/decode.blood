@@ -116,7 +116,7 @@ priv enum StreamLayer {
 priv enum StreamDecodeStep {
     /// Appended `1..=STREAM_DECODE_STEP` decoded bytes to `out`.
     Produced
-    /// Needs more wire bytes pushed into `stream_decoder_wire_in`.
+    /// Needs more wire bytes from `stream_decoder_feed`.
     NeedWire
     /// Finished cleanly with no more decoded bytes.
     Done
