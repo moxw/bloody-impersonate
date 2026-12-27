@@ -138,7 +138,7 @@ priv fn upload_link(u: UploadCase) -> Link needs { std.sys.Net, std.sys.Poll } f
         fd, poller, tls: client, rx: std.bytes.Bytes.new(), rx_at: 0, tx: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(),
         events: [], empty_roots: tls.TrustStore.new(), peer_closed: false,
     }
-    Link { to: "", conn, h2: .None, is_h2: false, usable: true, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+    Link { to: "", conn, h2: .None, is_h2: false, usable: true, idle_since: 0, idle_max: 0, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
 }
 
 priv fn upload_facts(body_len: u64) -> HeaderFacts fails { http.BadUrl } {
