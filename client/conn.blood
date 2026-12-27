@@ -84,7 +84,9 @@ priv fn dial(host: str, port: u16, deadline: u64) -> (std.os.Fd, std.sys.Poller)
     if addrs.is_empty() { fail .Dns { error: .NotFound { host: bare } } }
     let poller = try { std.sys.Poll.open()? } catch { error => fail .Io { error } }
     errdefer { std.sys.Poll.close(mut poller) ?? () }
-    let fd = dial_first(alternate_families(move addrs), mut poller, deadline)?
+    let (won, addr) = dial_first(alternate_families(move addrs), mut poller, deadline)?
+    // Setting it up and closing the others took time too.
+    let fd = keep_dial(move won, mut poller, deadline, addr)?
     (fd, poller)
 }
 
@@ -103,7 +105,7 @@ priv fn alternate_families(move addrs: Vec<std.sys.SocketAddr>) -> Vec<std.sys.S
 }
 
 /// Leaves `poller` watching nothing but the socket it answers with. All others are closed.
-priv fn dial_first(addrs: Vec<std.sys.SocketAddr>, mut poller: std.sys.Poller, deadline: u64) -> std.os.Fd
+priv fn dial_first(addrs: Vec<std.sys.SocketAddr>, mut poller: std.sys.Poller, deadline: u64) -> (Dialing, std.sys.SocketAddr)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
     let going = Vec.new_linear<Dialing>()
     defer { Vec.drain_with(move going) { move d => hang_up(move d, mut poller) } }
@@ -143,7 +145,7 @@ priv fn dial_first(addrs: Vec<std.sys.SocketAddr>, mut poller: std.sys.Poller, d
                 std.sys.Net.close(move fd) ?? ()
                 continue
             }
-            if connected { return keep_dial(Dialing { at, fd }, mut poller, deadline, addrs[at])? }
+            if connected { return (Dialing { at, fd }, addrs[at]) }
             going.push_linear(Dialing { at, fd })
         }
         let until = if next < addrs.len() { std.num.min(deadline, next_at) } else { deadline }
@@ -165,7 +167,7 @@ priv fn dial_first(addrs: Vec<std.sys.SocketAddr>, mut poller: std.sys.Poller, d
                         hang_up(move d, mut poller)
                     } else {
                         let at = d.at
-                        return keep_dial(move d, mut poller, deadline, addrs[at])?
+                        return (d, addrs[at])
                     }
                 }
                 break

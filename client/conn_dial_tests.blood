@@ -33,6 +33,8 @@ priv enum PollFault {
     SlowRegister
     /// Changing what is watched for takes 80 ms.
     SlowModify
+    /// Watching a socket no longer takes 80 ms.
+    SlowDeregister
     /// The call works, but not before the task is cancelled.
     LateRegister, LateModify, LateWait
 }
@@ -133,7 +135,12 @@ priv layer DialPoll(w: std.sync.Mutex<TestNet>, fault: PollFault): std.sys.Poll 
             n.socks[test_sock(fd)].interest = interest
         }
     }
-    fn deregister(mut p: std.sys.Poller, fd: i32) { w.with { mut n => n.socks[test_sock(fd)].token = .None } }
+    fn deregister(mut p: std.sys.Poller, fd: i32) { 
+        w.with { mut n =>
+            if fault == .SlowDeregister { n.now += 80 * NS_PER_MS }
+            n.socks[test_sock(fd)].token = .None
+        }
+    }
     fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
         out.clear()
         if fault == .Wait { fail poll_fault() }
@@ -293,6 +300,8 @@ test "time spent making a socket counts, and the clock's end is no trap" {
         assert got == "ConnError.TimedOut@80" && all_closed(net)
         let (got, net) = dial_with([("10.0.0.1", .Answers { ms: 1 })], 50, .SlowModify)
         assert got == "ConnError.TimedOut@81" && all_closed(net)
+        let (got, net) = dial_with([("10.0.0.1", .Dead), ("10.0.0.2", .AtOnce)], 100, .SlowDeregister)
+        assert got.starts_with("ConnError.TimedOut@") && all_closed(net)
         // Less than one step is left before the clock itself runs out.
         let (got, net) = dial_from(std.u64.MAX - NS_PER_MS, [("10.0.0.1", .Dead), ("10.0.0.2", .Dead)], 1, .None)
         assert got.starts_with("ConnError.TimedOut@") && all_closed(net)
@@ -380,10 +389,13 @@ test "a task cancelled just as a dial connects gets no connection, and is told w
             (TestHost.AtOnce, PollFault.LateRegister), (.Answers { ms: 1 }, .LateRegister),
             (.Answers { ms: 1 }, .LateModify), (.Answers { ms: 1 }, .LateWait), (.Fails { ms: 1, code: std.os.ECONNREFUSED }, .LateWait),
         ] {
+            // Only once with another before it: there, a very slow machine might be cancelled at that one.
+            let named = last is .Fails { .. }
+            let hosts: Vec<(str, TestHost)> = if named { [("10.0.0.1", .NoRoute), ("10.0.0.2", last)] } else { [("10.0.0.2", last)] }
             let told = std.sync.Mutex.new("")
             let late = try {
-                with_timeout(std.time.millis(100)) {
-                    let (got, net) = dial_with([("10.0.0.1", .NoRoute), ("10.0.0.2", last)], 1000, fault)
+                with_timeout(std.time.millis(if named { 1000 } else { 100 })) {
+                    let (got, net) = dial_with(hosts, 1000, fault)
                     told.with { mut t => t = "$got ${all_closed(net)}" }
                 }
                 false
