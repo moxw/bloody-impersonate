@@ -176,6 +176,8 @@ priv fn stream_decoder_feed(mut sd: StreamDecoder, bytes: [u8]) {
 priv fn stream_decoder_whole(mut sd: StreamDecoder, body: [u8], mut out: std.bytes.Bytes) -> Option<StreamDecodeStep> {
     if body.len() > STREAM_WHOLE_MAX || sd.layers.len() != 1 { return .None }
     sd.scratch.clear()
+    // Else the decoders may double it past what they are allowed to fill.
+    sd.scratch.reserve(STREAM_DECODE_STEP)
     let ok = match sd.layers[0] {
         .Gzip { .. } => (try std.compress.gzip.decompress_into(body, STREAM_DECODE_STEP, mut sd.scratch)).is_ok()
         .Brotli { .. } => (try brotli.decompress_into(body, STREAM_DECODE_STEP, mut sd.scratch)).is_ok()

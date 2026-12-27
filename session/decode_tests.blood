@@ -272,6 +272,17 @@ test "one go is only for one coding, at most `STREAM_WHOLE_MAX` in and one step 
     let sd = new_stream_decoder("gzip")
     assert stream_decoder_whole(mut sd, long.view_of(), mut out) is .None
     assert out.is_empty()
+    // Bodies that make the decoders guess their size wrong.
+    let padded = std.compress.gzip.compress(Vec.filled<u8>(STREAM_DECODE_STEP, 'Q').view_of())
+    padded.push(0)
+    let seed: u64 = 7
+    let half = std.compress.gzip.compress(fuzz_body_bytes(3000, mut seed).view_of())
+    for (enc, body) in [("gzip", padded), ("gzip", joined_bytes([half, half])), ("br", std.text.from_hex(VEC_BR_MSG)?)] {
+        let sd = new_stream_decoder(enc)
+        let got = std.bytes.Bytes.new()
+        assert stream_decoder_whole(mut sd, body.view_of(), mut got) is .Some(.Produced)
+        assert sd.scratch.cap() == STREAM_DECODE_STEP
+    }
     // One step fits. One byte more, or a bomb, gives up without holding more than a step and goes on in steps.
     for extra in [0u64, 1, 4_000_000] {
         let page = Vec.filled<u8>(STREAM_DECODE_STEP + extra, 'a')
