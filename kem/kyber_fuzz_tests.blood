@@ -1,0 +1,108 @@
+/// Structure-aware fuzz and property tests for ML-KEM-768 / round-3 Kyber-768 and key share decoding.
+/// Tests: kem/kyber.blood, hello/share.blood.
+namespace bloody_impersonate
+
+/// Computes the implicit-rejection shared secret for a refused ciphertext (FIPS 203 Alg. 18 / Round3).
+priv fn expected_implicit_reject(kind: KyberKind, z: [u8; 32], ciphertext: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    match kind {
+        .MlKem768 => {
+            let xof = std.crypto.Shake256.new()
+            xof.update(z)
+            xof.update(ciphertext)
+            xof.finish_into_wipe(mut out)
+        }
+        .Round3 => {
+            let last: [u8; 64] = [0; 64]
+            let _ = std.slice.copy_bytes(mut last[0..32], z)
+            let _ = std.slice.copy_bytes(mut last[32..64], std.crypto.sha3_256(ciphertext))
+            std.crypto.shake256_into(last, mut out)
+        }
+    }
+    out
+}
+
+test "KyberKey.open round-trips valid encapsulations and implicitly rejects mutated/malformed ciphertexts" (seed: u64) {
+    let s = seed ^ 0x1f83d9abfb41bd6b
+    if s == 0 { s = 1 }
+    for kind in [KyberKind.MlKem768, KyberKind.Round3] {
+        let d = seed_32(test_seed(seed), "fuzz kyber d")
+        let z = seed_32(test_seed(seed), "fuzz kyber z")
+        let key = KyberKey.from_seed(kind, d, z)
+        // Valid encapsulation via ky_encrypt using random message and coins.
+        let m = seed_32(test_seed(seed + 100), "fuzz m")
+        let input: [u8; 64] = [0; 64]
+        let _ = std.slice.copy_bytes(mut input[0..32], m)
+        let _ = std.slice.copy_bytes(mut input[32..64], std.crypto.sha3_256(key.public()))
+        let g: [u8; 64] = [0; 64]
+        std.crypto.sha3_512_into(input, mut g)
+        let ct = std.bytes.Bytes.with_capacity(KYBER_CIPHERTEXT_LEN)
+        ky_encrypt(key.public(), m, g[32..64], mut ct)
+        let opened = key.open(ct)
+        let want_ok: [u8; 32] = [0; 32]
+        match kind {
+            .MlKem768 => { let _ = std.slice.copy_bytes(mut want_ok, g[0..32]) }
+            .Round3 => {
+                let last: [u8; 64] = [0; 64]
+                let _ = std.slice.copy_bytes(mut last[0..32], g[0..32])
+                let _ = std.slice.copy_bytes(mut last[32..64], std.crypto.sha3_256(ct))
+                std.crypto.shake256_into(last, mut want_ok)
+            }
+        }
+        assert std.bytes.eq(opened, want_ok)
+
+        // Mutate 1 bit of the valid ciphertext -> must match implicit rejection.
+        let bad_ct = std.slice.to_vec(ct.view_of())
+        let at = fuzz_prng(mut s) % KYBER_CIPHERTEXT_LEN
+        bad_ct[at] = bad_ct[at] ^ (1u8 << (fuzz_prng(mut s) % 8).to_u8())
+        assert std.bytes.eq(key.open(bad_ct), expected_implicit_reject(kind, z, bad_ct))
+
+        // Extreme and random malformed 1088-byte ciphertexts: all-0x00, all-0xff, random.
+        let zeros = Vec.filled<u8>(KYBER_CIPHERTEXT_LEN, 0x00)
+        assert std.bytes.eq(key.open(zeros), expected_implicit_reject(kind, z, zeros))
+        let ones = Vec.filled<u8>(KYBER_CIPHERTEXT_LEN, 0xff)
+        assert std.bytes.eq(key.open(ones), expected_implicit_reject(kind, z, ones))
+        let rnd: Vec<u8> = [(fuzz_prng(mut s) & 255).to_u8() for _ in 0u64..KYBER_CIPHERTEXT_LEN]
+        assert std.bytes.eq(key.open(rnd), expected_implicit_reject(kind, z, rnd))
+
+        // Malformed public key with out-of-range 12-bit coefficients (>= q, e.g. 0xfff): ky_encrypt must not trap.
+        let bad_pk = Vec.filled<u8>(KYBER_PUBLIC_LEN, 0xff)
+        let sink = std.bytes.Bytes.with_capacity(KYBER_CIPHERTEXT_LEN)
+        ky_encrypt(bad_pk, m, g[32..64], mut sink)
+        assert sink.len() == KYBER_CIPHERTEXT_LEN
+
+        // Barrett reduction stays exact up to ky_mul_add's true worst-case input (2*3328^2 + 3328 = 22,154,496).
+        let x: u32 = (fuzz_prng(mut s) % 22_154_497).to_u32()
+        let (q, r) = ky_divmod(x)
+        assert q == x / 3329 && r == x % 3329
+
+        // Decapsulation on a zeroized key must not trap.
+        key.zeroize()
+        let _ = key.open(rnd)
+    }
+}
+
+test "push_shared_secret refuses malformed peer shares for every group without trapping" (seed: u64) {
+    let s = seed ^ 0x5be0cd19137e2179
+    if s == 0 { s = 1 }
+    let groups: Vec<u16> = [GROUP_X25519, GROUP_P256, GROUP_P384, GROUP_X25519_MLKEM768, GROUP_X25519_KYBER768, 0x9999]
+    let kseed = test_seed(seed)
+    for g in groups {
+        // Wrong lengths (0, 1, 31, 33, 64, 66, 96, 98, 1088, 1119, 1121).
+        for bad_len in [0u64, 1, 31, 33, 64, 66, 96, 98, 1088, 1119, 1121] {
+            let peer = Vec.filled<u8>(bad_len, (fuzz_prng(mut s) & 255).to_u8())
+            let out = std.bytes.Bytes.new()
+            let r = try push_shared_secret(mut out, kseed, g, false, peer)
+            assert r.is_err()
+        }
+        // All-zero share of exact valid length (low-order X25519 point / invalid EC point).
+        let exact_len: u64 = if g == GROUP_X25519 { 32 } else if g == GROUP_P256 { 65 } else if g == GROUP_P384 { 97 } else if g == GROUP_X25519_MLKEM768 || g == GROUP_X25519_KYBER768 { 32 + KYBER_CIPHERTEXT_LEN } else { 32 }
+        let zero_peer = Vec.filled<u8>(exact_len, 0)
+        let out = std.bytes.Bytes.new()
+        assert (try push_shared_secret(mut out, kseed, g, false, zero_peer)).is_err()
+        // Random share of exact valid length: never traps.
+        let rand_peer: Vec<u8> = [(fuzz_prng(mut s) & 255).to_u8() for _ in 0..exact_len]
+        let out2 = std.bytes.Bytes.new()
+        let _ = try push_shared_secret(mut out2, kseed, g, true, rand_peer)
+    }
+}

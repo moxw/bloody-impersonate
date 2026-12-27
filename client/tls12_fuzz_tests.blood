@@ -1,0 +1,468 @@
+/// Structure-aware fuzz and property tests for TLS 1.2 record layer, handshake parsers,
+/// mutated OpenSSL 3.5 replays, wrong message orders, alerts, and post-close behaviour.
+/// Tests: client/tls12.blood.
+namespace bloody_impersonate
+
+priv fn tls12_all_recordings() -> Vec<Recording> {
+    [
+        recording_tls12_rsa_aes128_x25519()
+        recording_tls12_rsa_aes256_p256_pkcs1()
+        recording_tls12_rsa_chacha_p384()
+        recording_tls12_ecdsa_aes128_x25519()
+        recording_tls12_ecdsa_aes256_p256_sha384()
+        recording_tls12_ecdsa384_chacha_p384()
+        recording_tls12_group_p521()
+        recording_tls12_certreq_noticket()
+        recording_tls12_cert_status()
+        recording_tls12_www_close()
+        recording_tls12_no_ems()
+        recording_tls12_static_rsa()
+        recording_tls12_cbc_suite()
+        recording_tls11_safari184()
+    ]
+}
+
+priv fn tls12_open_recordings() -> Vec<(Recording, str)> {
+    [
+        (recording_tls12_rsa_aes128_x25519(), "21slt olleh\n")
+        (recording_tls12_rsa_aes256_p256_pkcs1(), "1sckp olleh\n")
+        (recording_tls12_rsa_chacha_p384(), "ahcahc olleh\n")
+        (recording_tls12_ecdsa_aes128_x25519(), "asdce olleh\n")
+        (recording_tls12_ecdsa_aes256_p256_sha384(), "ssorc olleh\n")
+        (recording_tls12_ecdsa384_chacha_p384(), "483p olleh\n")
+        (recording_tls12_group_p521(), "125p olleh\n")
+        (recording_tls12_certreq_noticket(), "qertrec olleh\n")
+        (recording_tls12_cert_status(), "psco olleh\n")
+        (recording_tls12_no_ems(), "olleh\n")
+    ]
+}
+
+/// Verifies that a failed `TlsClient` stays permanently failed for both `advance` and `seal`.
+priv fn assert_tls_stays_failed(mut c: TlsClient, roots: tls.TrustStore, now: std.time.Timestamp) {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(b"\x17\x03\x03\x00\x04test")
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    assert (try c.advance(roots, now, mut rx, mut plain, mut tx)) == .Err(TlsError.Closed)
+    assert plain.is_empty()
+    assert (try c.seal("more", mut tx)).err() == .Some(TlsError.Closed)
+}
+
+test "TLS 1.2 record_frame12 and half12_open never trap and reject every tampered record" (seed: u64) {
+    let s = seed ^ 0x243f6a8885a308d3
+    if s == 0 { s = 1 }
+    let algs: Vec<tls.AeadAlg> = [.Aes128Gcm, .Aes256Gcm, .ChaCha20Poly1305]
+    let kinds: Vec<tls.RecordKind> = [.Handshake, .Alert, .ApplicationData]
+    let key: [u8; 32] = seed_32(test_seed(seed), "fuzz12 key")
+    let iv: [u8; 12] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc]
+
+    for alg in algs {
+        let iv_len: u64 = if alg is .ChaCha20Poly1305 { 12 } else { 4 }
+        let w = half12_unkeyed()
+        let rd = half12_unkeyed()
+        half12_install(mut w, alg, key[0..alg.key_len()], iv[0..iv_len])?
+        half12_install(mut rd, alg, key[0..alg.key_len()], iv[0..iv_len])?
+        // Seal one valid record and verify every single-bit mutation is rejected without advancing seq.
+        let kind = kinds[fuzz_prng(mut s) % kinds.len()]
+        let plen = 1 + fuzz_prng(mut s) % 64
+        let payload: Vec<u8> = [(fuzz_prng(mut s) & 255).to_u8() for _ in 0..plen]
+        let sealed = std.bytes.Bytes.new()
+        half12_seal(mut w, kind, payload, mut sealed)?
+        let plain = std.bytes.Bytes.new()
+        for _ in 0u64..16 {
+            let tampered = std.slice.to_vec(sealed.view_of())
+            let at = fuzz_prng(mut s) % tampered.len()
+            tampered[at] ^= (1u8 << (fuzz_prng(mut s) % 8).to_u8())
+            let r: Option<tls.RecordKind> = try half12_open(mut rd, tampered, mut plain)
+            assert r is .None && plain.is_empty() && rd.seq == 0
+        }
+        // The untouched valid record still opens cleanly because failed opens did not advance seq.
+        let got_kind = half12_open(mut rd, sealed, mut plain)?
+        assert got_kind == kind && std.bytes.eq(plain, payload) && rd.seq == 1
+        plain.clear()
+        // Mutated / random records never trap in record_frame12 or half12_open.
+        for _ in 0u64..24 {
+            let m = fuzz_mutate_bytes(sealed.view_of(), mut s)
+            let _: Option<tls.Frame> = try record_frame12(m, fuzz_prng(mut s) % 2 == 0, alg)
+            let _: Option<tls.RecordKind> = try half12_open(mut rd, m, mut plain)
+            plain.clear()
+        }
+        // Empty sealed Handshake / Alert record must be refused by half12_open.
+        let empty_hs = std.bytes.Bytes.new()
+        let seq_before = rd.seq
+        half12_seal(mut w, .Handshake, b"", mut empty_hs)?
+        let r_empty: Option<tls.RecordKind> = try half12_open(mut rd, empty_hs, mut plain)
+        assert r_empty is .None && rd.seq == seq_before
+        half12_retire(mut w)
+        half12_retire(mut rd)
+    }
+
+    // Boundary lengths and versions in record_frame12.
+    for keyed in [false, true] {
+        for alg in algs {
+            let hdr: [u8; 5] = [
+                (fuzz_prng(mut s) & 255).to_u8()
+                (fuzz_prng(mut s) & 255).to_u8()
+                (fuzz_prng(mut s) & 255).to_u8()
+                (fuzz_prng(mut s) & 255).to_u8()
+                (fuzz_prng(mut s) & 255).to_u8()
+            ]
+            let _: Option<tls.Frame> = try record_frame12(hdr, keyed, alg)
+        }
+    }
+}
+
+test "TLS 1.2 handshake message parsers never trap on mutated or random bodies" (seed: u64) {
+    let s = seed ^ 0x13198a2e03707344
+    if s == 0 { s = 1 }
+    let r_cert = recording_tls12_cert_status()
+    let r_cr = recording_tls12_certreq_noticket()
+    let recs_cs = split_records(std.text.from_hex(r_cert.bytes)?)
+    let recs_cr = split_records(std.text.from_hex(r_cr.bytes)?)
+    // recs_cs: 0=SH, 1=Cert, 2=CertStatus, 3=SKE, 4=SHD, 5=NST, 6=CCS, 7=Fin
+    // recs_cr: 0=SH, 1=Cert, 2=SKE, 3=CertReq, 4=SHD
+    let sh_msg = std.slice.to_vec(recs_cs[0].view_of()[5..recs_cs[0].len()])
+    let cert_msg = std.slice.to_vec(recs_cs[1].view_of()[5..recs_cs[1].len()])
+    let cs_msg = std.slice.to_vec(recs_cs[2].view_of()[5..recs_cs[2].len()])
+    let ske_msg = std.slice.to_vec(recs_cs[3].view_of()[5..recs_cs[3].len()])
+    let cr_msg = std.slice.to_vec(recs_cr[3].view_of()[5..recs_cr[3].len()])
+    let shd_msg = std.slice.to_vec(recs_cs[4].view_of()[5..recs_cs[4].len()])
+    let nst_msg = std.slice.to_vec(recs_cs[5].view_of()[5..recs_cs[5].len()])
+    let fin_msg = std.slice.to_vec(b"\x14\x00\x00\x0c\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c")
+
+    let roots = tls.TrustStore.new()
+    roots.insert_der(std.text.from_hex(r_cert.root)?)?
+    let now = std.time.Timestamp { ns: r_cert.at * 1_000_000_000 }
+    // Extract valid leaf DER for SKE testing.
+    let leaf_len = std.bytes.load_u24_be(cert_msg, 7).to_u64()
+    let valid_leaf = std.slice.to_vec(cert_msg.view_of()[10..10 + leaf_len])
+
+    // Regression check: trailing bytes after an empty extensions block (0x00, 0x00) in tls12_enter must fail.
+    {
+        let tx = std.bytes.Bytes.new()
+        let c = TlsClient.start(r_cert.profile.hello(), r_cert.host, [r_cert.seed; 32], mut tx)?
+        let bad_sh = std.bytes.Bytes.new()
+        bad_sh.push_bytes(b"\x02\x00\x00\x2a\x03\x03")
+        for _ in 0u64..32 { bad_sh.push_byte(0x42) }
+        bad_sh.push_bytes(b"\x00\xc0\x2f\x00\x00\x00\xde\xad")
+        let entered: Option<()> = try tls12_enter(mut c, bad_sh, tls.TrustStore.new())
+        c.close(mut tx)
+        assert entered is .None
+    }
+
+    for _ in 0u64..10 {
+        let tx = std.bytes.Bytes.new()
+        let c = TlsClient.start(r_cert.profile.hello(), r_cert.host, [r_cert.seed; 32], mut tx)?
+        // 1. tls12_enter
+        let m_sh = fuzz_mutate_bytes(sh_msg.view_of(), mut s)
+        let _: Option<()> = try tls12_enter(mut c, m_sh, tls.TrustStore.new())
+
+        // Reset TLS 1.2 state for per-message parser fuzzing.
+        c.v12.active = true
+        c.v12.auth = .Rsa
+        c.suite = .Aes128GcmSha256
+        c.leaf = valid_leaf.clone()
+
+        // 2. tls12_on_certificate
+        let m_cert = fuzz_mutate_bytes(cert_msg.view_of(), mut s)
+        if m_cert.len() >= 4 { let _: Option<()> = try tls12_on_certificate(mut c, m_cert, roots, now) }
+
+        // 3. tls12_on_cert_status
+        let m_cs = fuzz_mutate_bytes(cs_msg.view_of(), mut s)
+        if m_cs.len() >= 4 { let _: Option<()> = try tls12_on_cert_status(mut c, m_cs) }
+
+        // 4. tls12_on_server_key_exchange
+        let m_ske = fuzz_mutate_bytes(ske_msg.view_of(), mut s)
+        if m_ske.len() >= 4 { let _: Option<()> = try tls12_on_server_key_exchange(mut c, m_ske) }
+
+        // 5. tls12_on_cert_request
+        let m_cr = fuzz_mutate_bytes(cr_msg.view_of(), mut s)
+        if m_cr.len() >= 4 { let _: Option<()> = try tls12_on_cert_request(mut c, m_cr) }
+
+        // 6. tls12_on_server_hello_done
+        let m_shd = fuzz_mutate_bytes(shd_msg.view_of(), mut s)
+        c.v12.ecdhe_group = GROUP_X25519
+        if m_shd.len() >= 4 { let _: Option<()> = try tls12_on_server_hello_done(mut c, m_shd, mut tx) }
+
+        // 7. tls12_on_new_session_ticket
+        let m_nst = fuzz_mutate_bytes(nst_msg.view_of(), mut s)
+        if m_nst.len() >= 4 { let _: Option<()> = try tls12_on_new_session_ticket(mut c, m_nst, test_now()) }
+
+        // 8. tls12_on_finished
+        let m_fin = fuzz_mutate_bytes(fin_msg.view_of(), mut s)
+        if m_fin.len() >= 4 { let _: Option<()> = try tls12_on_finished(mut c, m_fin, mut tx) }
+
+        // 9. tls12_take_alert
+        let alert_base: [u8; 2] = [(fuzz_prng(mut s) % 4).to_u8(), (fuzz_prng(mut s) & 255).to_u8()]
+        let m_al = fuzz_mutate_bytes(alert_base, mut s)
+        let _: Option<()> = try tls12_take_alert(mut c, m_al)
+
+        c.close(mut tx)
+    }
+    assert true
+}
+
+test "TLS 1.2 recorded handshakes match under random cuts and never trap on mutations or wrong orders" (seed: u64) {
+    let s = seed ^ 0xa4093822299f31d0
+    if s == 0 { s = 1 }
+
+    // 1. Valid recordings split at random byte boundaries always succeed and yield exact plaintext.
+    let valid_recs = tls12_open_recordings()
+    {
+        let (rec, want_plain) = valid_recs[fuzz_prng(mut s) % valid_recs.len()]
+        let wire = std.text.from_hex(rec.bytes)?
+        let roots = tls.TrustStore.new()
+        roots.insert_der(std.text.from_hex(rec.root)?)?
+        let now = std.time.Timestamp { ns: rec.at * 1_000_000_000 }
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let c = TlsClient.start(rec.profile.hello(), rec.host, [rec.seed; 32], mut tx)?
+        let at: u64 = 0
+        let last: Result<TlsStatus, TlsError> = .Ok(.Handshaking)
+        while at < wire.len() {
+            let left = wire.len() - at
+            let step = 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 97)
+            rx.push_bytes(wire.view_of()[at..at + step])
+            at += step
+            last = try c.advance(roots, now, mut rx, mut plain, mut tx)
+            if last.is_err() { break }
+        }
+        c.close(mut tx)
+        assert (last?) is .Open && std.bytes.eq(plain, want_plain)
+    }
+
+    // 2. Hostile mutations, reorderings, injections, and arbitrary cuts on all 14 recordings.
+    let all_recs = tls12_all_recordings()
+    for _ in 0u64..8 {
+        let rec = all_recs[fuzz_prng(mut s) % all_recs.len()]
+        let whole = std.text.from_hex(rec.bytes)?
+        let records = split_records(whole)
+        let wire = std.bytes.Bytes.new()
+        let mode = fuzz_prng(mut s) % 10
+        if mode == 0 && records.len() > 0 {
+            // Drop one record (breaks message order).
+            let drop = fuzz_prng(mut s) % records.len()
+            for i in 0u64..records.len() { if i != drop { wire.push_bytes(records[i]) } }
+        } else if mode == 1 && records.len() >= 2 {
+            // Swap two adjacent or arbitrary records (wrong message order).
+            let a = fuzz_prng(mut s) % records.len()
+            let b = (a + 1 + fuzz_prng(mut s) % (records.len() - 1)) % records.len()
+            for i in 0u64..records.len() {
+                let idx = if i == a { b } else if i == b { a } else { i }
+                wire.push_bytes(records[idx])
+            }
+        } else if mode == 2 && records.len() > 0 {
+            // Duplicate one record.
+            let dup = fuzz_prng(mut s) % records.len()
+            for i in 0u64..records.len() {
+                wire.push_bytes(records[i])
+                if i == dup { wire.push_bytes(records[i]) }
+            }
+        } else if mode == 3 && records.len() > 0 {
+            // Inject ChangeCipherSpec at a random position.
+            let at = fuzz_prng(mut s) % (records.len() + 1)
+            for i in 0u64..records.len() {
+                if i == at { wire.push_bytes(b"\x14\x03\x03\x00\x01\x01") }
+                wire.push_bytes(records[i])
+            }
+            if at == records.len() { wire.push_bytes(b"\x14\x03\x03\x00\x01\x01") }
+        } else if mode == 4 && records.len() > 0 {
+            // Inject HelloRequest (renegotiation) or Alert at a random record boundary.
+            let at = fuzz_prng(mut s) % (records.len() + 1)
+            let inject = if fuzz_prng(mut s) % 2 == 0 {
+                hs_record(b"\x00\x00\x00\x00")
+            } else {
+                let al = std.bytes.Bytes.new()
+                let lvl: u8 = (fuzz_prng(mut s) % 4).to_u8()
+                let desc: u8 = [0u8, 40, 42, 90, 255][fuzz_prng(mut s) % 5]
+                tls.push_plain_record(.Alert, TLS_1_2, [lvl, desc], mut al)
+                al.into_vec()
+            }
+            for i in 0u64..records.len() {
+                if i == at { wire.push_bytes(inject) }
+                wire.push_bytes(records[i])
+            }
+            if at == records.len() { wire.push_bytes(inject) }
+        } else if mode == 5 && records.len() > 0 {
+            // Mutate bytes inside one record (never only bytes 1..2 of record 0).
+            let target = fuzz_prng(mut s) % records.len()
+            for i in 0u64..records.len() {
+                if i == target {
+                    wire.push_bytes(fuzz_mutate_bytes(records[i].view_of(), mut s))
+                } else {
+                    wire.push_bytes(records[i])
+                }
+            }
+        } else if mode == 6 && records.len() > 0 {
+            // Inject plaintext ApplicationData before Connected.
+            let at = fuzz_prng(mut s) % records.len()
+            for i in 0u64..records.len() {
+                if i == at { wire.push_bytes(b"\x17\x03\x03\x00\x05hello") }
+                wire.push_bytes(records[i])
+            }
+        } else if mode == 7 {
+            // Truncate whole stream at a random byte.
+            let keep = fuzz_prng(mut s) % whole.len()
+            wire.push_bytes(whole.view_of()[0..keep])
+        } else if mode == 8 && records.len() > 0 {
+            // Coalesce a random handshake fragment with CCS or another record.
+            wire.push_bytes(records[0])
+            wire.push_bytes(hs_record(b"\x14\x00\x00"))
+            for i in 1u64..records.len() { wire.push_bytes(records[i]) }
+        } else {
+            // Pure random bytes.
+            wire.push_bytes(fuzz_mutate_bytes(b"", mut s))
+        }
+
+        let roots = tls.TrustStore.new()
+        roots.insert_der(std.text.from_hex(rec.root)?)?
+        let now = std.time.Timestamp { ns: rec.at * 1_000_000_000 }
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let c = TlsClient.start(rec.profile.hello(), rec.host, [rec.seed; 32], mut tx)?
+        let failed = false
+        let at: u64 = 0
+        while at < wire.len() {
+            let left = wire.len() - at
+            let step = 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 73)
+            rx.push_bytes(wire.view_range(at, at + step))
+            at += step
+            let res = try c.advance(roots, now, mut rx, mut plain, mut tx)
+            if res.is_err() {
+                failed = true
+                break
+            }
+            if res is .Ok(.PeerClosed) { break }
+        }
+        if failed { assert_tls_stays_failed(mut c, roots, now) }
+        c.close(mut tx)
+    }
+    assert true
+}
+
+/// Connects a TLS 1.2 client from `recording_tls12_ecdsa_aes128_x25519` and returns it alongside a
+/// server `HalfConn12` initialized at the exact next read sequence number.
+priv fn connected_tls12_with_server() -> (TlsClient, HalfConn12, tls.TrustStore, std.time.Timestamp)
+    fails { HelloError, std.Malformed, tls.CertRejected, tls.RuleBroken, TlsError } {
+    let r = recording_tls12_ecdsa_aes128_x25519()
+    let recs = split_records(std.text.from_hex(r.bytes)?)
+    let roots = tls.TrustStore.new()
+    roots.insert_der(std.text.from_hex(r.root)?)?
+    let now = std.time.Timestamp { ns: r.at * 1_000_000_000 }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    for i in 0u64..7 { rx.push_bytes(recs[i]) }
+    let c = TlsClient.start(r.profile.hello(), r.host, [r.seed; 32], mut tx)?
+    let st = try { c.advance(roots, now, mut rx, mut plain, mut tx)? } catch {
+        err => {
+            c.close(mut tx)
+            fail err
+        }
+    }
+    if !(st is .Open) {
+        c.close(mut tx)
+        fail .Closed
+    }
+    let srv = half12_unkeyed()
+    try { half12_install(mut srv, c.suite.aead(), c.v12.read.key[0..16], c.v12.read.iv[0..4])? } catch {
+        err => {
+            c.close(mut tx)
+            fail err
+        }
+    }
+    srv.seq = c.v12.read.seq
+    (c, srv, roots, now)
+}
+
+test "TLS 1.2 refuses post-handshake floods, hostile alerts, plaintext, and ignores records after close_notify" (seed: u64) {
+    let s = seed ^ 0x082efa98ec4e6c89
+    if s == 0 { s = 1 }
+
+    // Part A: hostile post-handshake attacks must fail and stay failed (2 per seed covers all 12 across 8 seeds).
+    for k in 0u64..2 {
+        let attack = (seed * 2 + k) % 12
+        let (c, srv, roots, now) = connected_tls12_with_server()?
+        let rx = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let prep: Result<(), tls.RuleBroken> = try {
+            if attack == 0 {
+                // Flood of 34 empty ApplicationData records.
+                for _ in 0u64..34 { half12_seal(mut srv, .ApplicationData, b"", mut rx)? }
+            } else if attack == 1 {
+                // Flood of 34 warning user_canceled alerts.
+                for _ in 0u64..34 { half12_seal(mut srv, .Alert, b"\x01\x5a", mut rx)? }
+            } else if attack == 2 {
+                // Flood of 34 1-byte encrypted Handshake fragments (never completing a 65535B message).
+                half12_seal(mut srv, .Handshake, b"\x04\x00\xff\xff", mut rx)?
+                for _ in 0u64..34 { half12_seal(mut srv, .Handshake, b"\x00", mut rx)? }
+            } else if attack == 3 {
+                // Renegotiation HelloRequest.
+                half12_seal(mut srv, .Handshake, b"\x00\x00\x00\x00", mut rx)?
+            } else if attack == 4 {
+                // Plaintext Handshake record after read_keyed.
+                tls.push_plain_record(.Handshake, TLS_1_2, b"\x00\x00\x00\x00", mut rx)
+            } else if attack == 5 {
+                // Plaintext Alert record after read_keyed.
+                tls.push_plain_record(.Alert, TLS_1_2, b"\x01\x00", mut rx)
+            } else if attack == 6 {
+                // ChangeCipherSpec after Connected.
+                rx.push_bytes(b"\x14\x03\x03\x00\x01\x01")
+            } else if attack == 7 {
+                // Warning alert other than close_notify or user_canceled.
+                let desc: u8 = [10u8, 20, 40, 42, 70][fuzz_prng(mut s) % 5]
+                half12_seal(mut srv, .Alert, [1u8, desc], mut rx)?
+            } else if attack == 8 {
+                // Invalid alert level on close_notify.
+                let lvl: u8 = if fuzz_prng(mut s) % 2 == 0 { 0 } else { 3 + (fuzz_prng(mut s) % 250).to_u8() }
+                half12_seal(mut srv, .Alert, [lvl, 0u8], mut rx)?
+            } else if attack == 9 {
+                // Malformed alert length (1 byte or 3 bytes).
+                if fuzz_prng(mut s) % 2 == 0 {
+                    half12_seal(mut srv, .Alert, b"\x02", mut rx)?
+                } else {
+                    half12_seal(mut srv, .Alert, b"\x02\x28\x00", mut rx)?
+                }
+            } else if attack == 10 {
+                // ApplicationData interleaved inside an incomplete Handshake message.
+                half12_seal(mut srv, .Handshake, b"\x00\x00", mut rx)?
+                half12_seal(mut srv, .ApplicationData, b"sneak", mut rx)?
+            } else {
+                // Close_notify alert interleaved inside an incomplete Handshake message.
+                half12_seal(mut srv, .Handshake, b"\x00\x00", mut rx)?
+                half12_seal(mut srv, .Alert, b"\x01\x00", mut rx)?
+            }
+        }
+        let res = try c.advance(roots, now, mut rx, mut plain, mut tx)
+        half12_retire(mut srv)
+        let stayed_ok = prep.is_ok() && res.is_err() && plain.is_empty()
+        if stayed_ok { assert_tls_stays_failed(mut c, roots, now) }
+        c.close(mut tx)
+        assert stayed_ok
+    }
+
+    // Part B: records arriving after close_notify (same buffer and subsequent advance) are never delivered.
+    {
+        let (c, srv, roots, now) = connected_tls12_with_server()?
+        let rx = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let prep1: Result<(), tls.RuleBroken> = try {
+            half12_seal(mut srv, .ApplicationData, b"before", mut rx)?
+            half12_seal(mut srv, .Alert, b"\x01\x00", mut rx)?
+            half12_seal(mut srv, .ApplicationData, b"after-close", mut rx)?
+            half12_seal(mut srv, .Alert, b"\x02\x28", mut rx)?
+        }
+        let st1 = try c.advance(roots, now, mut rx, mut plain, mut tx)
+        let prep2: Result<(), tls.RuleBroken> = try half12_seal(mut srv, .ApplicationData, b"later", mut rx)
+        let st2 = try c.advance(roots, now, mut rx, mut plain, mut tx)
+        half12_retire(mut srv)
+        c.close(mut tx)
+        assert prep1.is_ok() && prep2.is_ok()
+        assert (st1?) is .PeerClosed && (st2?) is .PeerClosed
+        assert std.bytes.eq(plain, "before")
+    }
+}

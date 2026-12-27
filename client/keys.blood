@@ -1,0 +1,117 @@
+/// The TLS 1.3 key schedule (RFC 8446 §7.1). `tls.KeySchedule` takes a 32-byte shared secret and a
+/// hybrid key exchange gives 64, so this package walks the schedule itself.
+/// Tests: client/tls_tests.blood, where two servers written by others agree with it.
+namespace bloody_impersonate
+
+/// The schedule's current secret and the traffic secrets of its stage. A hash shorter than 48
+/// bytes leaves the rest zero.
+priv struct Secrets { priv stage: [u8; 48], priv client: [u8; 48], priv server: [u8; 48] }
+
+priv fn no_secrets() -> Secrets { Secrets { stage: [0; 48], client: [0; 48], server: [0; 48] } }
+
+priv fn wipe_secrets(mut s: Secrets) {
+    std.mem.volatile_zero(mut s.stage)
+    std.mem.volatile_zero(mut s.client)
+    std.mem.volatile_zero(mut s.server)
+}
+
+/// The next stage's secret: HKDF-Extract(Derive-Secret(this one, "derived", ""), `input`).
+priv fn next_stage(mut s: Secrets, hash: tls.HashAlg, input: [u8]) requires hash.len() <= 48 {
+    let n = hash.len()
+    let nothing: [u8; 48] = [0; 48]
+    let salt: [u8; 48] = [0; 48]
+    tls.hash_into(hash, "", mut nothing[0..n])
+    tls.derive_secret(hash, s.stage[0..n], "derived", nothing[0..n], mut salt[0..n])
+    tls.hkdf_extract(hash, salt[0..n], input, mut s.stage[0..n])
+    std.mem.volatile_zero(mut salt)
+}
+
+priv fn derive_traffic(mut s: Secrets, hash: tls.HashAlg, client: str, server: str, messages: [u8]) requires hash.len() <= 48 {
+    let n = hash.len()
+    let digest: [u8; 48] = [0; 48]
+    tls.hash_into(hash, messages, mut digest[0..n])
+    tls.derive_secret(hash, s.stage[0..n], client, digest[0..n], mut s.client[0..n])
+    tls.derive_secret(hash, s.stage[0..n], server, digest[0..n], mut s.server[0..n])
+}
+
+/// The handshake traffic secrets, from the PSK (all zeros when not resuming), the key exchange and
+/// the messages through ServerHello (§7.1).
+priv fn enter_handshake(mut s: Secrets, hash: tls.HashAlg, psk: [u8], shared: [u8], messages: [u8])
+    requires hash.len() <= 48 && psk.len == hash.len() {
+    let n = hash.len()
+    tls.hkdf_extract(hash, "", psk, mut s.stage[0..n])
+    next_stage(mut s, hash, shared)
+    derive_traffic(mut s, hash, "c hs traffic", "s hs traffic", messages)
+}
+
+/// The application traffic secrets, from the messages through the server's Finished.
+priv fn enter_application(mut s: Secrets, hash: tls.HashAlg, messages: [u8]) requires hash.len() <= 48 {
+    let zeros: [u8; 48] = [0; 48]
+    next_stage(mut s, hash, zeros[0..hash.len()])
+    derive_traffic(mut s, hash, "c ap traffic", "s ap traffic", messages)
+}
+
+/// Replaces the master secret in `s.stage` with `resumption_master_secret` over `messages` through
+/// the client's Finished (§7.1).
+priv fn enter_resumption(mut s: Secrets, hash: tls.HashAlg, messages: [u8]) requires hash.len() <= 48 {
+    let n = hash.len()
+    let digest: [u8; 48] = [0; 48]
+    let next: [u8; 48] = [0; 48]
+    tls.hash_into(hash, messages, mut digest[0..n])
+    tls.derive_secret(hash, s.stage[0..n], "res master", digest[0..n], mut next[0..n])
+    for i in 0..n { s.stage[i] = next[i] }
+    std.mem.volatile_zero(mut next)
+}
+
+/// The PSK of a NewSessionTicket: HKDF-Expand-Label(resumption_master_secret, "resumption",
+/// `nonce`, Hash.length) (§4.6.1).
+priv fn ticket_psk_into(resumption_master: [u8; 48], hash: tls.HashAlg, nonce: [u8], mut out: [u8; 48])
+    requires hash.len() <= 48 && nonce.len <= 255 {
+    let n = hash.len()
+    tls.hkdf_expand_label(hash, resumption_master[0..n], "resumption", nonce, mut out[0..n])
+}
+
+/// The resumption PSK binder over `prefix || truncated` (§4.2.11.2, §7.1). `prefix` is empty for
+/// ClientHello1 and `message_hash(ClientHello1) || HelloRetryRequest` for ClientHello2.
+priv fn binder_into(psk: [u8], hash: tls.HashAlg, prefix: [u8], truncated: [u8], mut out: [u8])
+    requires hash.len() <= 48 && psk.len == hash.len() && out.len == hash.len() {
+    let n = hash.len()
+    let early: [u8; 48] = [0; 48]
+    let nothing: [u8; 48] = [0; 48]
+    let binder_key: [u8; 48] = [0; 48]
+    let finished_key: [u8; 48] = [0; 48]
+    let digest: [u8; 48] = [0; 48]
+    tls.hkdf_extract(hash, "", psk, mut early[0..n])
+    tls.hash_into(hash, "", mut nothing[0..n])
+    tls.derive_secret(hash, early[0..n], "res binder", nothing[0..n], mut binder_key[0..n])
+    tls.hkdf_expand_label(hash, binder_key[0..n], "finished", "", mut finished_key[0..n])
+    let hasher = tls.Sha2.new(hash)
+    if prefix.len > 0 { hasher.update(prefix) }
+    hasher.update(truncated)
+    hasher.finish_into(mut digest[0..n])
+    hasher.wipe()
+    tls.hmac_into(hash, finished_key[0..n], digest[0..n], mut out)
+    std.mem.volatile_zero(mut early)
+    std.mem.volatile_zero(mut binder_key)
+    std.mem.volatile_zero(mut finished_key)
+}
+
+/// Replaces a traffic secret with the one after it (§7.2).
+priv fn update_secret(mut secret: [u8; 48], hash: tls.HashAlg) requires hash.len() <= 48 {
+    let n = hash.len()
+    let next: [u8; 48] = [0; 48]
+    tls.hkdf_expand_label(hash, secret[0..n], "traffic upd", "", mut next[0..n])
+    for i in 0..n { secret[i] = next[i] }
+    std.mem.volatile_zero(mut next)
+}
+
+/// The verify_data of a Finished over `messages`, under the sender's handshake secret (§4.4.4).
+priv fn finished_into(secret: [u8; 48], hash: tls.HashAlg, messages: [u8], mut out: [u8]) requires hash.len() <= 48 && out.len == hash.len() {
+    let n = hash.len()
+    let key: [u8; 48] = [0; 48]
+    let digest: [u8; 48] = [0; 48]
+    tls.hkdf_expand_label(hash, secret[0..n], "finished", "", mut key[0..n])
+    tls.hash_into(hash, messages, mut digest[0..n])
+    tls.hmac_into(hash, key[0..n], digest[0..n], mut out)
+    std.mem.volatile_zero(mut key)
+}

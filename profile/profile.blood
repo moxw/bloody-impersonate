@@ -1,0 +1,196 @@
+/// The browsers this package can pass for, and what each one's ClientHello, HTTP/2 opening and
+/// default headers look like.
+/// Tests: profile/profile_tests.blood, h2/spec_tests.blood, session/headers_tests.blood.
+namespace bloody_impersonate
+
+/// A browser release. Each is tied to the signature or capture it was taken from: see its spec.
+@derive(Copy, Eq, Show)
+pub enum Profile {
+    /// Google Chrome 100 on Windows.
+    Chrome100
+    /// Google Chrome 110 on Windows.
+    Chrome110
+    /// Google Chrome 123 on macOS.
+    Chrome123
+    /// Google Chrome 124 on macOS (X25519Kyber768Draft00).
+    Chrome124
+    /// Google Chrome 131 on macOS (X25519MLKEM768).
+    Chrome131
+    /// Google Chrome 131 on Android.
+    Chrome131Android
+    /// Google Chrome 133 on macOS (new ALPS codepoint).
+    Chrome133a
+    /// Google Chrome 136 on macOS.
+    Chrome136
+    /// Google Chrome 142 on macOS.
+    Chrome142
+    /// Google Chrome 150 on macOS (ML-DSA signature schemes).
+    Chrome150
+    /// Google Chrome 154 on macOS (default `SessionOptions.profile`).
+    Chrome154
+    /// Microsoft Edge 101 on Windows.
+    Edge101
+    /// Mozilla Firefox 133 on macOS.
+    Firefox133
+    /// Mozilla Firefox 135 on macOS.
+    Firefox135
+    /// Mozilla Firefox 144 on macOS.
+    Firefox144
+    /// Mozilla Firefox 160 on Windows.
+    Firefox160
+    /// Tor Browser 14.5 (Firefox 128 ESR) on macOS.
+    Tor145
+    /// Safari 17.0 on macOS.
+    Safari170
+    /// Safari 17.2 on iOS.
+    Safari172Ios
+    /// Safari 18.0 on macOS.
+    Safari180
+    /// Safari 18.0 on iOS.
+    Safari180Ios
+    /// Safari 18.4 on macOS.
+    Safari184
+    /// Safari 18.4 on iOS.
+    Safari184Ios
+    /// Safari 26.0 on macOS (X25519MLKEM768).
+    Safari260
+    /// Safari 26.0 on iOS.
+    Safari260Ios
+    /// Safari 26.0.1 on macOS.
+    Safari2601
+    /// Safari 27.0 on macOS.
+    Safari270
+    /// Safari 27.0 on iOS.
+    Safari270Ios
+}
+
+/// All 28 supported browser profiles.
+pub const PROFILES: [Profile; 28] = [
+    Profile.Chrome100, Profile.Chrome110, Profile.Chrome123, Profile.Chrome124,
+    Profile.Chrome131, Profile.Chrome131Android, Profile.Chrome133a, Profile.Chrome136,
+    Profile.Chrome142, Profile.Chrome150, Profile.Chrome154, Profile.Edge101,
+    Profile.Firefox133, Profile.Firefox135, Profile.Firefox144, Profile.Firefox160,
+    Profile.Tor145, Profile.Safari170, Profile.Safari172Ios, Profile.Safari180,
+    Profile.Safari180Ios, Profile.Safari184, Profile.Safari184Ios, Profile.Safari260,
+    Profile.Safari260Ios, Profile.Safari2601, Profile.Safari270, Profile.Safari270Ios,
+]
+
+/// Which header order and priority rules a profile follows.
+@derive(Copy, Eq)
+priv enum HeaderFamily { Chromium, Firefox, Safari17, Safari18 }
+
+/// Per-profile header facts that vary between releases and platforms.
+priv struct ProfileHeaders {
+    priv family: HeaderFamily
+    priv user_agent: str
+    priv brands: str = ""
+    priv mobile: str = ""
+    priv platform: str = ""
+    priv accept: str
+    priv accept_encoding: str
+    priv accept_language: str
+    priv priority: bool = true
+    priv gpc: bool = false
+    priv upgrade_insecure: bool = false
+}
+
+/// The name callers select a profile by: `chrome136`, `safari184_ios`, `edge101`.
+pub fn Profile.name(p: Profile) -> str {
+    match p {
+        .Chrome100 => "chrome100"
+        .Chrome110 => "chrome110"
+        .Chrome123 => "chrome123"
+        .Chrome124 => "chrome124"
+        .Chrome131 => "chrome131"
+        .Chrome131Android => "chrome131_android"
+        .Chrome133a => "chrome133a"
+        .Chrome136 => "chrome136"
+        .Chrome142 => "chrome142"
+        .Chrome150 => "chrome150"
+        .Chrome154 => "chrome154"
+        .Edge101 => "edge101"
+        .Firefox133 => "firefox133"
+        .Firefox135 => "firefox135"
+        .Firefox144 => "firefox144"
+        .Firefox160 => "firefox160"
+        .Tor145 => "tor145"
+        .Safari170 => "safari170"
+        .Safari172Ios => "safari172_ios"
+        .Safari180 => "safari180"
+        .Safari180Ios => "safari180_ios"
+        .Safari184 => "safari184"
+        .Safari184Ios => "safari184_ios"
+        .Safari260 => "safari260"
+        .Safari260Ios => "safari260_ios"
+        .Safari2601 => "safari2601"
+        .Safari270 => "safari270"
+        .Safari270Ios => "safari270_ios"
+    }
+}
+
+/// The profile called `name`. `chrome`, `edge`, `firefox`, `safari` and `tor` are the newest of each.
+pub fn Profile.from_name(name: str) -> Option<Profile> {
+    if name == "chrome" { return .Some(.Chrome154) }
+    if name == "chrome133" { return .Some(.Chrome133a) }
+    if name == "edge" { return .Some(.Edge101) }
+    if name == "firefox" { return .Some(.Firefox160) }
+    if name == "safari" { return .Some(.Safari270) }
+    if name == "tor" { return .Some(.Tor145) }
+    for p in PROFILES { if p.name() == name { return .Some(p) } }
+    .None
+}
+
+/// The profile's ClientHello.
+pub fn Profile.hello(p: Profile) -> HelloSpec {
+    match p {
+        .Chrome100 | .Edge101 => chrome_hello(ChromeEra { alps: EXT_ALPS_OLD, permute: false, ech: false, padding: true })
+        .Chrome110 => chrome_hello(ChromeEra { alps: EXT_ALPS_OLD, ech: false, padding: true })
+        .Chrome123 | .Chrome131Android => chrome_hello(ChromeEra { alps: EXT_ALPS_OLD })
+        .Chrome124 => chrome_hello(ChromeEra { hybrid: GROUP_X25519_KYBER768, alps: EXT_ALPS_OLD })
+        .Chrome131 => chrome_hello(ChromeEra { hybrid: GROUP_X25519_MLKEM768, alps: EXT_ALPS_OLD })
+        .Chrome133a | .Chrome136 | .Chrome142 => chrome_hello(ChromeEra { hybrid: GROUP_X25519_MLKEM768 })
+        .Chrome150 => chrome_hello(ChromeEra { hybrid: GROUP_X25519_MLKEM768, ml_dsa: true })
+        .Chrome154 => chrome_hello(ChromeEra { hybrid: GROUP_X25519_MLKEM768, ml_dsa: true, grease_sigalgs: true, trust_anchors: true })
+        .Firefox133 => firefox_hello(FirefoxEra { sct: false })
+        .Firefox135 | .Firefox144 => firefox_hello(FirefoxEra {})
+        .Firefox160 => firefox_hello(FirefoxEra { cbc_ecdsa: false, ffdhe: false, ech_padded: true })
+        .Tor145 => firefox_hello(FirefoxEra { cbc_ecdsa: false, mlkem: false, sct: false, tickets: false, compress_cert: false })
+        .Safari170 | .Safari172Ios => safari_hello(SafariEra { ecdsa_sha1: true })
+        .Safari180 | .Safari180Ios | .Safari184 | .Safari184Ios => safari_hello(SafariEra {})
+        .Safari260 => safari_hello(SafariEra { aes256_first: true, mlkem: true, ticket: true, legacy_versions: false })
+        .Safari260Ios => safari_hello(SafariEra { ticket: true, legacy_versions: false })
+        .Safari2601 | .Safari270 | .Safari270Ios => safari_hello(SafariEra { aes256_first: true, mlkem: true, legacy_versions: false })
+    }
+}
+
+/// `h2` then `http/1.1`: what every profile offers.
+priv fn web_protocols() -> Vec<str> { ["h2", "http/1.1"] }
+
+/// How the profile opens an HTTP/2 connection.
+pub fn Profile.h2(p: Profile) -> H2Spec {
+    match p {
+        .Chrome100 | .Edge101 => chrome_h2(false, 1000)
+        .Chrome110 => chrome_h2(true, 1000)
+        .Chrome123 | .Chrome124 | .Chrome131 | .Chrome131Android | .Chrome133a | .Chrome136
+            | .Chrome142 | .Chrome150 | .Chrome154 => chrome_h2(true, 0)
+        // These releases kept the streams below 15 for priority groups they no longer send.
+        .Firefox133 | .Firefox135 | .Firefox144 | .Tor145 => firefox_h2(15)
+        .Firefox160 => firefox_h2(3)
+        .Safari170 => safari17_h2(4194304)
+        .Safari172Ios => safari17_h2(2097152)
+        .Safari180 | .Safari180Ios => safari_h2(true, .Some(StreamPriority { depends_on: 0, exclusive: false, weight: 256 }))
+        .Safari184 | .Safari184Ios => safari_h2(false, .Some(StreamPriority { depends_on: 0, exclusive: false, weight: 256 }))
+        .Safari260 | .Safari260Ios | .Safari2601 | .Safari270 | .Safari270Ios => safari_h2(false, .None)
+    }
+}
+
+/// Per-version header facts, kept alongside each browser's TLS and HTTP/2 specs.
+priv fn profile_headers(p: Profile) -> ProfileHeaders {
+    match p {
+        .Chrome100 | .Chrome110 | .Chrome123 | .Chrome124 | .Chrome131 | .Chrome131Android
+            | .Chrome133a | .Chrome136 | .Chrome142 | .Chrome150 | .Chrome154 | .Edge101 => chrome_headers(p)
+        .Firefox133 | .Firefox135 | .Firefox144 | .Firefox160 | .Tor145 => firefox_headers(p)
+        .Safari170 | .Safari172Ios | .Safari180 | .Safari180Ios | .Safari184 | .Safari184Ios
+            | .Safari260 | .Safari260Ios | .Safari2601 | .Safari270 | .Safari270Ios => safari_headers(p)
+    }
+}

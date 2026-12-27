@@ -1,0 +1,68 @@
+/// Every random byte of a handshake, drawn from one 32-byte seed by label. A handshake given the
+/// same seed sends the same bytes, so an exchange replays and a private key is derived again when
+/// its answer comes instead of being kept.
+/// Tests: hello/write_tests.blood.
+namespace bloody_impersonate
+
+/// Fills `out` with HKDF-Expand(SHA-256, `seed`, `label`) (RFC 5869 §2.3). `seed` must be 32 bytes
+/// of a cryptographic random source, fresh for each connection.
+priv fn seed_into(seed: [u8; 32], label: str, mut out: [u8]) requires out.len <= 8160 {
+    tls.hkdf_expand(tls.HashAlg.Sha256, seed, label, mut out)
+}
+
+priv fn seed_32(seed: [u8; 32], label: str) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    seed_into(seed, label, mut out)
+    out
+}
+
+/// A number below `bound`, from 64 bits, so its bias is under one part in 2^48.
+priv fn seed_below(seed: [u8; 32], label: str, bound: u64) -> u64 requires bound > 0 && bound <= 65536 {
+    let word: [u8; 8] = [0; 8]
+    seed_into(seed, label, mut word)
+    std.bytes.load_u64_be(word, 0) % bound
+}
+
+/// The GREASE values of one hello. BoringSSL draws one byte for each place and repeats it, so the
+/// group's value is the same in supported_groups and key_share, and the two extensions differ.
+@derive(Copy)
+priv struct GreaseSet {
+    priv cipher: u16
+    priv group: u16
+    priv first_ext: u16
+    priv last_ext: u16
+    priv version: u16
+    priv scheme: u16
+}
+
+priv fn grease_of(b: u8) -> u16 {
+    let one: u16 = ((b & 0xf0) | 0x0a).to_u16()
+    (one << 8) | one
+}
+
+priv fn draw_grease(seed: [u8; 32]) -> GreaseSet {
+    let b: [u8; 6] = [0; 6]
+    seed_into(seed, "grease", mut b)
+    let first_ext = grease_of(b[2])
+    let last_ext = grease_of(b[3])
+    if last_ext == first_ext { last_ext = last_ext ^ 0x1010 }
+    GreaseSet { cipher: grease_of(b[0]), group: grease_of(b[1]), first_ext, last_ext, version: grease_of(b[4]), scheme: grease_of(b[5]) }
+}
+
+/// The place of each of `n` extensions after a Fisher-Yates shuffle that moves only those that
+/// `fixed` does not mark.
+priv fn shuffled_order(seed: [u8; 32], fixed: Vec<bool>) -> Vec<u64> {
+    let loose: Vec<u64> = [i for i in 0u64..fixed.len() if !fixed[i]]
+    let drawn = loose.clone()
+    let i: u64 = drawn.len()
+    while i > 1 {
+        i -= 1
+        let j = seed_below(seed, "permute $i", i + 1)
+        let held = drawn[i]
+        drawn[i] = drawn[j]
+        drawn[j] = held
+    }
+    let order: Vec<u64> = [i for i in 0u64..fixed.len()]
+    for k in 0u64..loose.len() { order[loose[k]] = drawn[k] }
+    order
+}

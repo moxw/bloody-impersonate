@@ -1,0 +1,94 @@
+namespace bloody_impersonate
+
+/// The first request of a capture, sent again by a client with `p`'s profile: what it writes.
+priv fn resent_opening(p: Profile, capture: [u8]) -> std.bytes.Bytes fails { BadOpening } {
+    let seen = H2Opening.parse(capture)?
+    let out = std.bytes.Bytes.new()
+    let c = H2Client.start(p.h2(), 1000, mut out)
+    c.send(seen.headers, p.h2().priority, [], mut out)
+    out
+}
+
+test "a connection opens with the very bytes the browsers sent" {
+    for (p, hex) in [(Profile.Chrome154, CAPTURE_BRAVE_158_H2), (Profile.Firefox160, CAPTURE_FIREFOX_161_H2)] {
+        let capture = std.text.from_hex(hex)?
+        let ours = resent_opening(p, capture)?
+        assert ours.len() > 300
+        assert std.bytes.eq(ours, capture.view_of()[0..ours.len()])
+    }
+}
+
+test "every profile has its browser's Akamai fingerprint" {
+    // Expected Akamai texts and MD5s worked out independently from curl-impersonate's signatures/impersonate.c.
+    let chrome_100 = ("1:65536;3:1000;4:6291456;6:262144|15663105|0|m,a,s,p", "4f04edce68a7ecbe689edce7bf5f23f3")
+    let chrome_110 = ("1:65536;2:0;3:1000;4:6291456;6:262144|15663105|0|m,a,s,p", "a345a694846ad9f6c97bcc3c75adbe26")
+    let chrome = ("1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p", "52d84b11737d980aef856699f885ca86")
+    let firefox = ("1:65536;2:0;4:131072;5:16384|12517377|0|m,p,a,s", "6ea73faa8fc5aac76bded7bd238f6433")
+    let safari17 = ("2:0;4:4194304;3:100|10485760|0|m,s,p,a", "959a7e813b79b909a1a0b00a38e8bba3")
+    let safari17_ios = ("2:0;4:2097152;3:100|10485760|0|m,s,p,a", "ad8424af1cc590e09f7b0c499bf7fcdb")
+    let safari180 = ("2:0;3:100;4:2097152;8:1;9:1|10420225|0|m,s,a,p", "d4a2dcbfde511b5040ed5a5190a8d78b")
+    let safari184 = ("2:0;3:100;4:2097152;9:1|10420225|0|m,s,a,p", "c52879e43202aeb92740be6e8c86ea96")
+    for p in PROFILES {
+        let out = std.bytes.Bytes.new()
+        let c = H2Client.start(p.h2(), 1000, mut out)
+        c.send(request_fields(p.h2().pseudo_order, "GET", HOST, "/", []), p.h2().priority, [], mut out)
+        let o = H2Opening.parse(out)?
+        let want = match p {
+            .Chrome100 | .Edge101 => chrome_100
+            .Chrome110 => chrome_110
+            .Chrome123 | .Chrome124 | .Chrome131 | .Chrome131Android | .Chrome133a
+                | .Chrome136 | .Chrome142 | .Chrome150 | .Chrome154 => chrome
+            .Firefox133 | .Firefox135 | .Firefox144 | .Firefox160 | .Tor145 => firefox
+            .Safari170 => safari17
+            .Safari172Ios => safari17_ios
+            .Safari180 | .Safari180Ios => safari180
+            .Safari184 | .Safari184Ios | .Safari260 | .Safari260Ios
+                | .Safari2601 | .Safari270 | .Safari270Ios => safari184
+        }
+        std.test.assert_eq("akamai_text of ${p.name()}", o.akamai_text(), want.0)
+        std.test.assert_eq("akamai of ${p.name()}", o.akamai(), want.1)
+        assert o.first_stream == p.h2().first_stream && o.priority == p.h2().priority
+    }
+}
+
+test "an opening that is cut or not HTTP/2 is refused where it stops" {
+    let capture = std.text.from_hex(CAPTURE_BRAVE_158_H2)?
+    let end = resent_opening(.Chrome154, capture)?.len()
+    for n in 0u64..end { assert (try H2Opening.parse(capture.view_of()[0..n])).is_err() }
+    assert (try H2Opening.parse(b"GET / HTTP/1.1\r\n\r\n")) is .Err(BadOpening { at: 0 })
+}
+
+test "H2Opening.parse masks reserved bits and refuses malformed opening frames" {
+    // Valid opening with reserved high bit set on WINDOW_UPDATE stream/increment and HEADERS stream.
+    let valid = std.bytes.Bytes.new()
+    valid.push_str(H2_PREFACE)
+    push_frame_header(mut valid, 0, FRAME_SETTINGS, 0, 0x80000000)
+    push_frame_header(mut valid, 4, FRAME_WINDOW_UPDATE, 0, 0x80000000)
+    valid.push_u32_be(0x80000001)
+    push_frame_header(mut valid, 1, FRAME_HEADERS, FLAG_END_HEADERS, 0x80000001)
+    valid.push_byte(0x82)
+    let parsed = H2Opening.parse(valid)?
+    assert parsed.window_update == 1 && parsed.first_stream == 1
+
+    // Missing leading SETTINGS frame (RFC 9113 §3.4).
+    let no_settings = std.bytes.Bytes.new()
+    no_settings.push_str(H2_PREFACE)
+    push_frame_header(mut no_settings, 1, FRAME_HEADERS, FLAG_END_HEADERS, 1)
+    no_settings.push_byte(0x82)
+    assert (try H2Opening.parse(no_settings)).is_err()
+
+    // SETTINGS with non-zero stream, bad length, or HEADERS on stream 0 / even stream.
+    let bad_stream = std.bytes.Bytes.new()
+    bad_stream.push_str(H2_PREFACE)
+    push_frame_header(mut bad_stream, 0, FRAME_SETTINGS, 0, 1)
+    push_frame_header(mut bad_stream, 1, FRAME_HEADERS, FLAG_END_HEADERS, 1)
+    bad_stream.push_byte(0x82)
+    assert (try H2Opening.parse(bad_stream)).is_err()
+
+    let bad_hdr = std.bytes.Bytes.new()
+    bad_hdr.push_str(H2_PREFACE)
+    push_frame_header(mut bad_hdr, 0, FRAME_SETTINGS, 0, 0)
+    push_frame_header(mut bad_hdr, 1, FRAME_HEADERS, FLAG_END_HEADERS, 2)
+    bad_hdr.push_byte(0x82)
+    assert (try H2Opening.parse(bad_hdr)).is_err()
+}

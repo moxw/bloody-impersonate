@@ -1,0 +1,378 @@
+/// One connection of a `Session` and the protocol its server chose: a request in, a response out.
+/// Tests: session/session_tests.blood.
+namespace bloody_impersonate
+
+/// Why a request got no response.
+@derive(Eq, Show)
+pub enum RequestError {
+    /// The request or redirect URL could not be parsed.
+    BadUrl { url: str }
+    /// Only https is spoken. An `http://` address on port 80 is taken as its https one, as
+    /// browsers try first; one on any other port ends here.
+    NotHttps { url: str }
+    /// The method is empty, contains invalid token bytes, or is `CONNECT`.
+    BadMethod { method: str }
+    /// A malformed header, or one the client writes itself, such as Host.
+    BadHeader { name: str }
+    /// Dialing, proxy tunneling, TLS handshaking, or socket I/O failed.
+    Connection { error: ConnError }
+    /// The HTTP/1.1 response broke syntax, framing, or size limits.
+    H1 { error: H1Error }
+    /// The HTTP/2 stream or connection failed.
+    H2 { error: H2Error }
+    /// The body didn't come out of its Content-Encoding.
+    Body { error: DecodeError }
+    /// Redirects exceeded `SessionOptions.max_redirects`.
+    TooManyRedirects
+}
+
+/// Whether the request timed out before finishing.
+pub fn RequestError.is_timeout(e: RequestError) -> bool {
+    e is .Connection { error: .TimedOut } | .Connection { error: .Io { error: std.sys.IoError { kind: .TimedOut, .. } } }
+}
+
+/// Whether resolving the host name failed.
+pub fn RequestError.is_dns(e: RequestError) -> bool {
+    e is .Connection { error: .Dns { .. } }
+}
+
+/// Whether verifying the server's certificate chain failed.
+pub fn RequestError.is_cert(e: RequestError) -> bool {
+    e is .Connection { error: .Tls { error: .Tls { error: .Cert { .. } } } }
+}
+
+/// Whether negotiating the proxy tunnel failed.
+pub fn RequestError.is_proxy(e: RequestError) -> bool {
+    e is .Connection { error: .Proxy { .. } }
+}
+
+/// Whether a request that failed can be sent again without being acted on twice.
+@derive(Copy)
+priv enum Again {
+    Never
+    /// The server may have seen it: only if it asks for nothing but an answer (RFC 9110 §9.2.2).
+    IfIdempotent
+    /// The server said it never looked at it.
+    Always
+}
+
+priv struct Lost { priv error: RequestError, priv again: Again }
+
+priv struct Link {
+    /// The `host:port` it leads to.
+    priv to: str
+    priv conn: Conn
+    /// The HTTP/2 side, between requests. HTTP/1.1 has none.
+    priv h2: Option<H2Client>
+    priv is_h2: bool
+    /// Whether another request can go out.
+    priv usable: bool
+    /// Arrived and not yet read.
+    priv rx: std.bytes.Bytes
+    /// To be sent with whatever goes out next.
+    priv tx: std.bytes.Bytes
+}
+
+priv const H2_REFUSED_STREAM: u32 = 7
+
+/// Response status, headers and protocol state right after the head arrives on a `Link`.
+priv struct LinkHead {
+    priv status: u16
+    priv headers: Vec<Header>
+    priv h1: Option<H1Reply>
+    priv wire_done: bool
+}
+
+priv fn open_link(options: SessionOptions, url: http.Url, roots: tls.TrustStore, move ticket: Option<Ticket>, deadline: u64) -> Link
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RequestError } {
+    let profile = options.profile
+    let with = ConnOptions { proxy: options.proxy.clone(), user_agent: profile.user_agent(), ticket }
+    let conn = try { Conn.open(profile.hello(), url.host, url.port, roots, move with, deadline)? } catch { error => fail .Connection { error } }
+    let is_h2 = conn.alpn() == .Some("h2")
+    let tx = std.bytes.Bytes.new()
+    let h2: Option<H2Client> = .None
+    if is_h2 {
+        // Streaming responses have no total size limit; `Session.request` caps its own buffer.
+        let client = H2Client.start(profile.h2(), std.u64.MAX, mut tx)
+        try { client.apply_alps(conn.peer_settings() ?? [])? } catch {
+            error => {
+                conn.close()
+                fail .H2 { error }
+            }
+        }
+        // Browsers put this in a TLS record of its own, ahead of the first request.
+        try { conn.write(tx, deadline)? } catch {
+            error => {
+                conn.close()
+                fail .Connection { error }
+            }
+        }
+        tx.clear()
+        h2 = .Some(client)
+    }
+    Link { to: "${url.host}:${url.port}", conn, h2, is_h2, usable: true, rx: std.bytes.Bytes.new(), tx }
+}
+
+priv fn close_link(move l: Link) needs { std.sys.Net, std.sys.Poll } {
+    let Link { conn, h2, usable, .. } = l
+    // Never what is left in `l.tx`: after a failed write that is a request, part of it sent already.
+    let bye = std.bytes.Bytes.new()
+    if usable && h2 is .Some(c) { h2_close(mut c, mut bye) }
+    conn_close_with(move conn, bye)
+}
+
+/// Reads what came while the link sat idle, and answers whether it is still good.
+priv fn link_is_live(mut l: Link) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if !l.usable || !(l.conn.read_ready(mut l.rx) ?? false) { return false }
+    // Over HTTP/1.1 nobody speaks out of turn.
+    let .Some(h2) = std.mem.replace(mut l.h2, .None) else { return l.rx.is_empty() }
+    let _ = h2.advance(mut l.rx, mut l.tx) ?? return false
+    let ready = h2.ready()
+    l.h2 = .Some(h2)
+    ready
+}
+
+priv fn lost_conn(move error: ConnError) -> Lost {
+    let again: Again = if error is .Io { .. } | .CutShort { .IfIdempotent } else { .Never }
+    Lost { error: .Connection { error }, again }
+}
+
+/// Sends what `tx` holds. Each HTTP/2 DATA frame goes in a TLS record of its own, as browsers send them.
+priv fn flush_link(mut l: Link, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    if l.tx.is_empty() { return }
+    try {
+        let from: u64 = 0
+        let at: u64 = 0
+        // Over HTTP/2, `tx` holds whole frames.
+        while l.is_h2 && at < l.tx.len() {
+            let end = at + FRAME_HEADER_LEN + std.bytes.load_u24_be(l.tx, at).to_u64()
+            if l.tx.view_of()[at + 3] == FRAME_DATA {
+                if at > from { l.conn.write(l.tx.view_range(from, at), deadline)? }
+                l.conn.write(l.tx.view_range(at, end), deadline)?
+                from = end
+            }
+            at = end
+        }
+        if from < l.tx.len() { l.conn.write(l.tx.view_range(from, l.tx.len()), deadline)? }
+    } catch {
+        error => fail lost_conn(move error)
+    }
+    l.tx.clear()
+}
+
+/// Waits for more, and answers false when the server closed in good order.
+priv fn fill_link(mut l: Link, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    try { l.conn.read(mut l.rx, deadline)? } catch { error => fail lost_conn(move error) }
+}
+
+/// Sends the request `f` describes and waits until the final response status and headers arrive.
+priv fn link_open_head(mut l: Link, f: HeaderFacts, move headers: Vec<Header>, move body: Vec<u8>, deadline: u64) -> LinkHead
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    l.usable = false
+    let .Some(h2) = std.mem.replace(mut l.h2, .None) else { return link_open_head_h1(mut l, f, headers, body, deadline)? }
+    let priority = if f.mode is .Navigate { h2.spec.priority } else { h2.spec.fetch_priority }
+    let fields = request_fields(h2.spec.pseudo_order, f.method, authority_of(f.url), f.url.target, move headers)
+    h2.send(fields, priority, move body, mut l.tx)
+    loop {
+        flush_link(mut l, deadline)?
+        if !l.rx.is_empty() {
+            try { h2_step(mut h2, mut l.rx, mut l.tx, true)? } catch {
+                error => {
+                    // What it leaves tells the server why. It makes no difference if that is lost.
+                    flush_link(mut l, deadline) ?? ()
+                    let again: Again = match error {
+                        .GoAway { .. } => .Always
+                        .Reset { code } if code == H2_REFUSED_STREAM => .Always
+                        _ => .Never
+                    }
+                    if error is .Reset { .. } {
+                        l.usable = l.tx.is_empty() && h2.ready()
+                        l.h2 = .Some(h2)
+                    }
+                    fail Lost { error: .H2 { error }, again }
+                }
+            }
+            if h2_take_head(mut h2) is .Some((status, resp_headers)) {
+                let wire_done = h2_stream_done(h2)
+                if wire_done {
+                    h2_finish_stream(mut h2, mut l.tx)
+                    flush_link(mut l, deadline) ?? ()
+                    l.usable = l.tx.is_empty() && h2.ready()
+                }
+                l.h2 = .Some(h2)
+                return LinkHead { status, headers: resp_headers, h1: .None, wire_done }
+            }
+            flush_link(mut l, deadline)?
+        }
+        if !fill_link(mut l, deadline)? { fail lost_conn(.CutShort) }
+    }
+}
+
+priv fn link_open_head_h1(mut l: Link, f: HeaderFacts, headers: Vec<Header>, body: Vec<u8>, deadline: u64) -> LinkHead
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    push_h1_request(f.method, f.url.target, headers, body, mut l.tx)
+    flush_link(mut l, deadline)?
+    let reply = new_h1_reply(f.method == "HEAD", std.u64.MAX)
+    loop {
+        let open = fill_link(mut l, deadline)?
+        let got: Option<(u16, Vec<Header>)> = try { h1_advance_head(mut reply, mut l.rx, !open)? } catch {
+            error => fail Lost { error: .H1 { error }, again: if error is .Truncated { .IfIdempotent } else { .Never } }
+        }
+        if got is .Some((status, resp_headers)) {
+            let wire_done = h1_is_done(reply)
+            if wire_done { l.usable = open && h1_keeps_open(reply, l.rx) }
+            return LinkHead { status, headers: resp_headers, h1: .Some(reply), wire_done }
+        }
+    }
+}
+
+/// Reads the next chunk of raw (transfer-decoded, content-encoding-intact) body bytes into `out`.
+/// Returns true after appending at least one byte, or false once the wire body ends.
+priv fn link_read_wire(
+    mut l: Link,
+    mut h1: Option<H1Reply>,
+    mut wire_done: bool,
+    mut saw_wire: bool,
+    mut failed: bool,
+    mut out: std.bytes.Bytes,
+    max_take: u64,
+    deadline: u64,
+    max_total: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RequestError } {
+    if wire_done { return false }
+    if l.is_h2 {
+        let .Some(h2) = std.mem.replace(mut l.h2, .None) else {
+            failed = true
+            fail .Connection { error: .CutShort }
+        }
+        loop {
+            if h2_buffered_len(h2) > 0 {
+                if max_total < std.u64.MAX && (out.len() > max_total || h2_buffered_len(h2) > max_total - out.len()) {
+                    l.h2 = .Some(h2)
+                    fail .H2 { error: .TooLarge }
+                }
+                let n = h2_take_data(mut h2, max_take, mut out, mut l.tx)
+                if n > 0 {
+                    saw_wire = true
+                    if h2_stream_done(h2) {
+                        h2_finish_stream(mut h2, mut l.tx)
+                        wire_done = true
+                    }
+                    l.h2 = .Some(h2)
+                    return true
+                }
+            }
+            if h2_stream_done(h2) {
+                h2_finish_stream(mut h2, mut l.tx)
+                wire_done = true
+                l.h2 = .Some(h2)
+                return false
+            }
+            if !l.rx.is_empty() {
+                try { h2_step(mut h2, mut l.rx, mut l.tx, false)? } catch {
+                    error => {
+                        flush_link(mut l, deadline) ?? ()
+                        if error is .Reset { .. } {
+                            l.usable = l.tx.is_empty() && h2.ready()
+                            l.h2 = .Some(h2)
+                        }
+                        failed = true
+                        fail .H2 { error }
+                    }
+                }
+                if h2_buffered_len(h2) > 0 || h2_stream_done(h2) { continue }
+            }
+            // Send queued WINDOW_UPDATEs, ACKs and any remaining request body before blocking.
+            try { flush_link(mut l, deadline)? } catch {
+                lost => {
+                    failed = true
+                    l.usable = false
+                    fail lost.error
+                }
+            }
+            let open = try { fill_link(mut l, deadline)? } catch {
+                lost => {
+                    if lost.error is .Connection { error: .TimedOut } {
+                        l.h2 = .Some(h2)
+                    } else {
+                        failed = true
+                        l.usable = false
+                    }
+                    fail lost.error
+                }
+            }
+            if !open {
+                failed = true
+                l.usable = false
+                fail .Connection { error: .CutShort }
+            }
+        }
+    }
+    let .Some(reply) = std.mem.replace(mut h1, .None) else {
+        failed = true
+        fail .Connection { error: .CutShort }
+    }
+    h1_set_max_body(mut reply, max_total)
+    loop {
+        let before = out.len()
+        if !l.rx.is_empty() || h1_is_done(reply) || h1_peer_closed(reply) {
+            let rx_before = l.rx.len()
+            let done = try { h1_advance_body(mut reply, mut l.rx, h1_peer_closed(reply), max_take, mut out)? } catch {
+                error => {
+                    failed = true
+                    l.usable = false
+                    fail .H1 { error }
+                }
+            }
+            if out.len() > before {
+                saw_wire = true
+                if done {
+                    wire_done = true
+                    l.usable = h1_keeps_open(reply, l.rx)
+                }
+                h1 = .Some(reply)
+                return true
+            }
+            if done {
+                wire_done = true
+                l.usable = h1_keeps_open(reply, l.rx)
+                h1 = .Some(reply)
+                return false
+            }
+            // It took only chunk framing, and more is here already: don't wait for the network.
+            if l.rx.len() < rx_before && !l.rx.is_empty() { continue }
+        }
+        let open = try { fill_link(mut l, deadline)? } catch {
+            lost => {
+                if lost.error is .Connection { error: .TimedOut } {
+                    h1 = .Some(reply)
+                } else {
+                    failed = true
+                    l.usable = false
+                }
+                fail lost.error
+            }
+        }
+        if !open { h1_mark_closed(mut reply) }
+    }
+}
+
+/// Finishes or cancels an open stream on `l`, updating `l.usable` so the caller can pool or close it.
+priv fn link_end_stream(mut l: Link, wire_done: bool, failed: bool, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if l.is_h2 {
+        if !failed {
+            if std.mem.replace(mut l.h2, .None) is .Some(h2) {
+                if !wire_done { h2_cancel(mut h2, mut l.tx) }
+                flush_link(mut l, deadline) ?? ()
+                l.usable = l.tx.is_empty() && h2.ready()
+                l.h2 = .Some(h2)
+            }
+        } else if l.usable {
+            flush_link(mut l, deadline) ?? ()
+            if !l.tx.is_empty() { l.usable = false }
+        }
+    } else if !wire_done || failed {
+        l.usable = false
+    }
+}

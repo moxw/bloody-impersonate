@@ -1,0 +1,217 @@
+/// Differential fuzz and property tests for `h2/decode.blood` and `h2/huffman.blood` against
+/// `http.Hpack`.
+/// Tests: h2/decode.blood, h2/huffman.blood.
+namespace bloody_impersonate
+
+priv fn raw_fields_eq(a: Vec<RawField>, b: Vec<http.H2Field>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].name != b[i].name || a[i].value != b[i].value { return false }
+    }
+    true
+}
+
+/// Builds a structure-aware hostile HPACK block with valid-looking and mutated representations.
+priv fn fuzz_hpack_block(mut s: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let ops = 1 + fuzz_prng(mut s) % 10
+    for _ in 0..ops {
+        let op = fuzz_prng(mut s) % 10
+        if op == 0 {
+            // Dynamic table size update (various sizes, sometimes > 4096).
+            let sz: u64 = match fuzz_prng(mut s) % 6 {
+                0 => 0
+                1 => 32
+                2 => 256
+                3 => 4096
+                4 => 4097
+                _ => fuzz_prng(mut s) % 5000
+            }
+            push_hpack_int(mut out, 0x20, 5, sz)
+        } else if op < 4 {
+            // Indexed field (0, static 1..61, dynamic 62..90, huge).
+            let idx: u64 = match fuzz_prng(mut s) % 5 {
+                0 => 0
+                1 => 1 + fuzz_prng(mut s) % 61
+                2 => 62 + fuzz_prng(mut s) % 20
+                3 => 127 + fuzz_prng(mut s) % 200
+                _ => fuzz_prng(mut s) % 100000
+            }
+            push_hpack_int(mut out, 0x80, 7, idx)
+        } else if op < 9 {
+            // Literal (indexed / plain / never).
+            let (flags, width): (u8, u64) = match fuzz_prng(mut s) % 3 {
+                0 => (0x40, 6)
+                1 => (0x00, 4)
+                _ => (0x10, 4)
+            }
+            let nidx: u64 = match fuzz_prng(mut s) % 4 {
+                0 => 0
+                1 => 1 + fuzz_prng(mut s) % 61
+                2 => 62 + fuzz_prng(mut s) % 10
+                _ => fuzz_prng(mut s) % 300
+            }
+            push_hpack_int(mut out, flags, width, nidx)
+            if nidx == 0 {
+                let nlen = fuzz_prng(mut s) % 16
+                let huff = fuzz_prng(mut s) % 2 == 0
+                let raw: Vec<u8> = [(fuzz_prng(mut s) & 255).to_u8() for _ in 0..nlen]
+                if huff && fuzz_prng(mut s) % 3 != 0 {
+                    let coded = std.bytes.Bytes.new()
+                    push_huffman(mut coded, raw)
+                    push_hpack_int(mut out, 0x80, 7, coded.len())
+                    out.push_bytes(coded)
+                } else {
+                    push_hpack_int(mut out, if huff { 0x80 } else { 0 }, 7, raw.len())
+                    out.push_bytes(raw)
+                }
+            }
+            let vlen = fuzz_prng(mut s) % 24
+            let vhuff = fuzz_prng(mut s) % 2 == 0
+            let vraw: Vec<u8> = [(fuzz_prng(mut s) & 255).to_u8() for _ in 0..vlen]
+            if vhuff && fuzz_prng(mut s) % 3 != 0 {
+                let coded = std.bytes.Bytes.new()
+                push_huffman(mut coded, vraw)
+                push_hpack_int(mut out, 0x80, 7, coded.len())
+                out.push_bytes(coded)
+            } else {
+                push_hpack_int(mut out, if vhuff { 0x80 } else { 0 }, 7, vraw.len())
+                out.push_bytes(vraw)
+            }
+        } else {
+            // Raw random bytes.
+            let n = 1 + fuzz_prng(mut s) % 12
+            for _ in 0..n { out.push_byte((fuzz_prng(mut s) & 255).to_u8()) }
+        }
+    }
+    if fuzz_prng(mut s) % 3 == 0 {
+        fuzz_mutate_bytes(out.view_of(), mut s)
+    } else {
+        out.into_vec()
+    }
+}
+
+test "read_huffman agrees with http.Hpack on arbitrary and mutated byte strings" (seed: u64) {
+    let s = seed ^ 0x428a2f98d728ae22
+    if s == 0 { s = 1 }
+    let hr = huffman_reader()
+    let matched: u64 = 0
+    for _ in 0u64..80 {
+        let mode = fuzz_prng(mut s) % 4
+        let raw: Vec<u8> = if mode == 0 {
+            // Pure random bytes (0..32) — tests padding, EOS, invalid sequences.
+            let n = fuzz_prng(mut s) % 33
+            [(fuzz_prng(mut s) & 255).to_u8() for _ in 0..n]
+        } else if mode == 1 {
+            // Valid Huffman output with 1 mutated byte or truncation.
+            let n = 1 + fuzz_prng(mut s) % 24
+            let plain: Vec<u8> = [(fuzz_prng(mut s) & 255).to_u8() for _ in 0..n]
+            let coded = std.bytes.Bytes.new()
+            push_huffman(mut coded, plain)
+            fuzz_mutate_bytes(coded.view_of(), mut s)
+        } else if mode == 2 {
+            // High-bit / EOS / padding edge cases (bytes rich in 0xff, 0xfe, 0xfc).
+            let n = 1 + fuzz_prng(mut s) % 8
+            let pat: Vec<u8> = [0xff, 0xfe, 0xfc, 0xf8, 0xf0, 0x7f, 0x3f, 0x00]
+            [pat[fuzz_prng(mut s) % pat.len()] for _ in 0..n]
+        } else {
+            // Valid Huffman output (must both succeed and match).
+            let n = fuzz_prng(mut s) % 48
+            let plain: Vec<u8> = [(fuzz_prng(mut s) & 255).to_u8() for _ in 0..n]
+            let coded = std.bytes.Bytes.new()
+            push_huffman(mut coded, plain)
+            coded.into_vec()
+        }
+        let ours = try read_huffman(hr, raw)
+        let block = std.bytes.Bytes.new()
+        block.push_bytes(b"\x00\x01a")
+        push_hpack_int(mut block, 0x80, 7, raw.len())
+        block.push_bytes(raw)
+        let hp = http.Hpack.new()
+        let ref_dec = try hp.decode(block)
+        match (ours, ref_dec) {
+            (.Ok(a), .Ok(b)) => {
+                assert b.len() == 1 && a == b[0].value
+                matched += 1
+            }
+            (.Err(_), .Err(_)) => ()
+            (.Ok(_), .Err(_)) => assert false
+            (.Err(_), .Ok(_)) => assert false
+        }
+    }
+    assert matched > 0
+}
+
+test "hpack_read agrees with http.Hpack on valid and hostile HPACK blocks" (seed: u64) {
+    let s = seed ^ 0x7137449123ef65cd
+    if s == 0 { s = 1 }
+    // Part 1: stateful valid multi-block round-trip comparing hpack_read vs http.Hpack.
+    for style in [HpackStyle.Chromium, HpackStyle.Firefox] {
+        let e = hpack_encoder(style)
+        let d_ours = hpack_decoder(4096)
+        let d_ref = http.Hpack.new()
+        for _ in 0u64..15 {
+            if fuzz_prng(mut s) % 3 == 0 {
+                let cap: u64 = match fuzz_prng(mut s) % 5 {
+                    0 => 0
+                    1 => 64
+                    2 => 512
+                    3 => 4096
+                    _ => fuzz_prng(mut s) % 4097
+                }
+                hpack_resize(mut e, cap)
+            }
+            let fields = fuzz_header_list(mut s)
+            let out = std.bytes.Bytes.new()
+            hpack_block(mut e, fields, mut out)
+            let got_ours = hpack_read(mut d_ours, out)?
+            let got_ref = d_ref.decode_limits(out, 10000, HEADER_LIST_MAX)?
+            assert raw_fields_eq(got_ours, got_ref)
+            assert d_ours.used <= d_ours.capacity
+        }
+    }
+    // Part 2: stateless hostile / mutated blocks against both decoders.
+    for _ in 0u64..50 {
+        let block = fuzz_hpack_block(mut s)
+        let d_ours = hpack_decoder(4096)
+        let d_ref = http.Hpack.new()
+        let ours = try hpack_read(mut d_ours, block)
+        let ref_dec = try d_ref.decode_limits(block, 10000, HEADER_LIST_MAX)
+        assert d_ours.used <= d_ours.capacity
+        match (ours, ref_dec) {
+            (.Ok(a), .Ok(b)) => assert raw_fields_eq(a, b)
+            (.Err(_), .Err(_)) => ()
+            (.Ok(_), .Err(_)) => assert false
+            (.Err(_), .Ok(_)) => assert false
+        }
+    }
+}
+
+test "hpack_read handles 65536-byte dynamic tables, deep indices, and evictions" (seed: u64) {
+    let s = seed ^ 0xb5c0fbcfec4d3b2f
+    if s == 0 { s = 1 }
+    let d = hpack_decoder(65536)
+    let block = std.bytes.Bytes.new()
+    // Raise capacity to 65536, then insert 150 distinct small entries (indices 62..211).
+    push_hpack_int(mut block, 0x20, 5, 65536)
+    let count = 130 + fuzz_prng(mut s) % 40
+    for i in 0..count {
+        block.push_bytes(b"\x40\x01k")
+        let v = "v$i"
+        push_hpack_int(mut block, 0, 7, v.len())
+        block.push_str(v)
+    }
+    let first = hpack_read(mut d, block)?
+    assert first.len() == count && d.used <= 65536
+    // Reference random deep indices (including > 127) and shrink back to a random size.
+    let block2 = std.bytes.Bytes.new()
+    let new_cap = fuzz_prng(mut s) % 4096
+    push_hpack_int(mut block2, 0x20, 5, new_cap)
+    let live = new_cap / 38
+    if live > 0 {
+        let pick = 1 + fuzz_prng(mut s) % std.num.min<u64>(live, count)
+        push_hpack_int(mut block2, 0x80, 7, 61 + pick)
+    }
+    let _ = hpack_read(mut d, block2)?
+    assert d.used <= d.capacity
+}

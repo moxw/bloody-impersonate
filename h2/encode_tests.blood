@@ -1,0 +1,163 @@
+namespace bloody_impersonate
+
+/// The field blocks of a capture's HEADERS frames, with padding never used and the priority fields
+/// cut off.
+priv fn captured_blocks(hex: str) -> Vec<Vec<u8>> fails { std.Malformed } {
+    let src = std.text.from_hex(hex)?
+    let blocks: Vec<Vec<u8>> = []
+    loop (at: u64 = 24) {
+        if at + 9 > src.len() { break }
+        let len = std.bytes.load_u24_be(src, at).to_u64()
+        if src[at + 3] == 1 {
+            let skip: u64 = if (src[at + 4] & 0x20) != 0 { 5 } else { 0 }
+            blocks.push(src.slice(at + 9 + skip, at + 9 + len))
+        }
+        continue(at + 9 + len)
+    }
+    blocks
+}
+
+/// Decodes one block with `pkg/http`'s decoder, whose table is at most 4096 bytes.
+priv fn decoded(mut d: http.Hpack, block: [u8]) -> Vec<Header> fails { http.HpackError, std.Malformed } {
+    let out: Vec<Header> = []
+    for f in d.decode(block)? { out.push(Header { name: std.text.from_utf8_slice(f.name)?, value: std.text.from_utf8_slice(f.value)? }) }
+    joined(out)
+}
+
+/// Joins the cookies a browser split.
+priv fn joined(fields: Vec<Header>) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for f in fields {
+        let name = f.name.clone()
+        let value = f.value.clone()
+        if name == "cookie" && out.len() > 0 && out[out.len() - 1].name == "cookie" {
+            out[out.len() - 1].value.push("; $value")
+        } else {
+            out.push(Header { name, value })
+        }
+    }
+    out
+}
+
+/// Encodes every request of a capture again and answers how many came out byte for byte.
+priv fn same_blocks(hex: str, style: HpackStyle) -> u64 fails { http.HpackError, std.Malformed } {
+    let d = http.Hpack.new()
+    let e = hpack_encoder(style)
+    let same: u64 = 0
+    for block in captured_blocks(hex)? {
+        let out = std.bytes.Bytes.new()
+        hpack_block(mut e, decoded(mut d, block)?, mut out)
+        if std.bytes.eq(out, block) { same += 1 }
+    }
+    same
+}
+
+test "requests encode to the very bytes the browsers sent" {
+    // A page, a POST with two cookies, a favicon and a fetch.
+    assert same_blocks(CAPTURE_BRAVE_158_H2, .Chromium)? == 4
+    assert same_blocks(CAPTURE_FIREFOX_161_H2, .Firefox)? == 3
+    // The two differ, so the style matters.
+    assert same_blocks(CAPTURE_BRAVE_158_H2, .Firefox)? == 0
+}
+
+test "what is encoded decodes to the same fields, through evictions and resizes" {
+    for style in [HpackStyle.Chromium, HpackStyle.Firefox] {
+        let e = hpack_encoder(style)
+        // The server's side: it offers a megabyte.
+        let d = hpack_decoder(1_000_000)
+        for n in 0u64..200 {
+            if n == 50 {
+                hpack_resize(mut e, 100)
+                hpack_resize(mut e, 2000)
+            }
+            if n == 100 { hpack_resize(mut e, 0) }
+            if n == 150 { hpack_resize(mut e, 1_000_000) }
+            let fields: Vec<Header> = [
+                Header { name: ":method", value: "GET" }
+                Header { name: ":path", value: "/$n" }
+                Header { name: "x-${n % 7}", value: "value ${n % 11}" }
+                Header { name: "x-long", value: std.text.repeat("${n % 3}", 40 * (n % 60)) }
+                Header { name: "cookie", value: "a=$n; long=012345678901234567890123456789" }
+                Header { name: "authorization", value: "secret" }
+            ]
+            let out = std.bytes.Bytes.new()
+            hpack_block(mut e, fields, mut out)
+            assert joined(read_fields(mut d, out)?) == fields
+            assert e.used <= e.capacity
+        }
+        // Nothing was dropped once there was room, as in a browser.
+        assert e.used > 10_000
+    }
+}
+
+test "every printable character survives Huffman coding" {
+    let e = hpack_encoder(.Firefox)
+    let d = http.Hpack.new()
+    let value: str = std.text.from_utf8([(i + 32).to_u8() for i in 0u64..95])?
+    value.push("\u{e9}\u{2603}\u{1f600}")
+    let out = std.bytes.Bytes.new()
+    hpack_block(mut e, [Header { name: "x", value: value.clone() }], mut out)
+    assert decoded(mut d, out)?[0].value == value
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn encode_warm_zero_alloc(mut e: HpackEncoder, fields: Vec<Header>, mut out: std.bytes.Bytes) {
+    out.clear()
+    hpack_block(mut e, fields, mut out)
+}
+
+test "warm HPACK encode does not allocate or copy buffers" {
+    let fields: Vec<Header> = [
+        Header { name: ":method", value: "GET" }
+        Header { name: ":authority", value: "www.example.com" }
+        Header { name: ":scheme", value: "https" }
+        Header { name: ":path", value: "/api/v2/items?page=1&limit=50" }
+        Header { name: "user-agent", value: Profile.Chrome154.user_agent() }
+        Header { name: "accept", value: ACCEPT_CHROMIUM }
+        Header { name: "cookie", value: "session_id=abcdef0123456789abcdef0123456789" }
+    ]
+    let out = std.bytes.Bytes.with_capacity(1024)
+    for style in [HpackStyle.Chromium, HpackStyle.Firefox] {
+        let e = hpack_encoder(style)
+        hpack_block(mut e, fields, mut out)
+        encode_warm_zero_alloc(mut e, fields, mut out)
+        assert !out.is_empty()
+    }
+}
+
+test "a large table with thousands of entries round-trips and stays in step across evictions" {
+    for style in [HpackStyle.Chromium, HpackStyle.Firefox] {
+        let e = hpack_encoder(style)
+        let d = hpack_decoder(1_048_576)
+        hpack_resize(mut e, 1_048_576)
+        let out = std.bytes.Bytes.with_capacity(4096)
+        // Populate 2,000 entries mixing unique names and repeated names, then hit and shrink.
+        for i in 0u64..2000 {
+            let name = if i % 4 == 0 { "x-dup" } else { "x-key-$i" }
+            let fields: Vec<Header> = [
+                Header { name: name.clone(), value: "value-$i" }
+                Header { name: ":path", value: "/item/$i" }
+            ]
+            out.clear()
+            hpack_block(mut e, fields, mut out)
+            assert read_fields(mut d, out)? == fields
+        }
+        assert e.table.len() - e.first >= 2000 && e.used == d.used
+        // Lookup hits near the oldest and newest ends, plus a name-only match on repeated `x-dup`.
+        let check: Vec<Header> = [
+            Header { name: "x-dup", value: "value-0" }
+            Header { name: "x-dup", value: "value-1996" }
+            Header { name: "x-dup", value: "fresh-val" }
+            Header { name: "x-key-1", value: "value-1" }
+            Header { name: "x-key-1999", value: "value-1999" }
+        ]
+        out.clear()
+        hpack_block(mut e, check, mut out)
+        assert read_fields(mut d, out)? == check
+        // Shrink down to 4 KiB so thousands of entries evict cleanly, then encode again.
+        hpack_resize(mut e, 4096)
+        out.clear()
+        hpack_block(mut e, check, mut out)
+        assert read_fields(mut d, out)? == check && e.used <= 4096 && e.used == d.used
+    }
+}

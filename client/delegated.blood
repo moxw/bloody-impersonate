@@ -1,0 +1,328 @@
+/// TLS 1.3 delegated credentials (RFC 9345), client side: strict wire parsing, leaf certificate
+/// DelegationUsage / KeyUsage checks, validity bounds, leaf signature verification, and delegated
+/// SubjectPublicKeyInfo parsing.
+/// Tests: client/delegated_tests.blood.
+namespace bloody_impersonate
+
+/// Maximum remaining validity of a delegated credential: 7 days in seconds (RFC 9345 §3, §4.1.3).
+priv const DC_MAX_TTL_SECS: i64 = 604_800
+
+/// OID 1.3.6.1.4.1.44363.44 (`id-pe-delegationUsage`, RFC 9345 §4.2).
+priv const OID_DELEGATION_USAGE: [u8; 9] = [0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0xda, 0x4b, 0x2c]
+
+/// DER identifier octets used in the strict X.509 / SPKI walks.
+priv const DC_DER_BOOLEAN: u8 = 0x01
+priv const DC_DER_INTEGER: u8 = 0x02
+priv const DC_DER_BIT_STRING: u8 = 0x03
+priv const DC_DER_OCTET_STRING: u8 = 0x04
+priv const DC_DER_NULL: u8 = 0x05
+priv const DC_DER_OID: u8 = 0x06
+priv const DC_DER_SEQUENCE: u8 = 0x30
+
+/// Why a server's delegated credential (RFC 9345) was refused.
+@derive(Copy, Eq, Show)
+pub enum DelegatedError {
+    /// The ClientHello did not offer `delegated_credentials` (RFC 9345 §4.1.1).
+    NotOffered
+    /// A `delegated_credentials` extension appeared on a non-leaf certificate (§4.1.1).
+    NotOnLeaf
+    /// More than one `delegated_credentials` extension appeared on the leaf (§4.1.1).
+    Duplicate
+    /// The `DelegatedCredential` wire encoding was truncated, empty, or had trailing bytes (§4).
+    Malformed
+    /// The leaf certificate lacks the non-critical DelegationUsage extension 1.3.6.1.4.1.44363.44 (§4.2).
+    MissingDelegationUsage
+    /// The leaf certificate lacks the digitalSignature KeyUsage bit (§4.2).
+    MissingDigitalSignature
+    /// The delegated credential has expired (`now > notBefore + valid_time`, §4.1.3).
+    Expired
+    /// Remaining validity exceeds 7 days or extends past the leaf's `notAfter` (§4.1.3).
+    ValidityTooLong
+    /// `algorithm` was not offered in `signature_algorithms`, or `dc_cert_verify_algorithm` was not in `delegated_credentials` (§4.1.1).
+    SchemeNotOffered
+    /// A scheme is forbidden in TLS 1.3 or in delegated credentials (e.g. `rsa_pss_rsae_*`, SHA-1, PKCS#1, §4).
+    SchemeDisallowed
+    /// `ASN1_subjectPublicKeyInfo` is invalid DER, uses `rsaEncryption`, or does not match `dc_cert_verify_algorithm` (§4).
+    BadPublicKey
+    /// The leaf certificate's key did not verify `DelegatedCredential.signature` (§4.1.3).
+    BadSignature
+    /// CertificateVerify used a different scheme than `dc_cert_verify_algorithm` (§4.1.3).
+    VerifySchemeMismatch
+}
+
+/// Failure raised when a delegated credential breaks an RFC 9345 rule.
+@derive(Copy, Eq, Show)
+pub struct DelegatedRejected { pub error: DelegatedError }
+
+priv fn bad_dc(error: DelegatedError) -> DelegatedRejected { DelegatedRejected { error } }
+
+/// The TLS alert RFC 9345 §4.1.1 / §4.1.3 mandates for each failure.
+pub fn DelegatedError.alert(e: DelegatedError) -> tls.Alert {
+    match e {
+        .NotOffered => .UnexpectedMessage
+        .Malformed => .DecodeError
+        _ => .IllegalParameter
+    }
+}
+
+/// A verified delegated credential's signing key and required CertificateVerify scheme.
+priv struct DelegatedKey {
+    priv scheme: u16
+    priv key: tls.PublicKey
+    priv spki: Vec<u8>
+}
+
+/// Whole Unix seconds rounded down, matching `pkg/tls`'s X.509 validity comparison.
+priv fn dc_seconds(now: std.time.Timestamp) -> i64 {
+    let whole: i64 = now.ns / 1_000_000_000
+    if now.ns % 1_000_000_000 < 0 { whole - 1 } else { whole }
+}
+
+priv fn dc_next_is(r: tls.DerReader, src: [u8], tag: u8) -> bool {
+    if r.peek(src) is .Some(next) { next == tag } else { false }
+}
+
+priv fn dc_span_bytes(src: [u8], sp: std.bytes.Span) -> [u8] from { src } {
+    let off = sp.off.to_u64()
+    src[off..off + sp.len.to_u64()]
+}
+
+/// Strict DER walk over `cert.tbs` checking that the leaf carries a non-critical DelegationUsage
+/// extension (OID 1.3.6.1.4.1.44363.44) whose `extnValue` is DER `NULL` (RFC 9345 §4.2).
+priv fn cert_has_delegation_usage(leaf: [u8], cert: tls.Cert) -> bool {
+    let src = dc_span_bytes(leaf, cert.tbs)
+    if src.len > 0xffffffff { return false }
+    let ok: Option<bool> = try {
+        let top = tls.DerReader.new(src)
+        let whole = top.expect(src, DC_DER_SEQUENCE)?
+        top.finish()?
+        let fields = top.enter(whole)?
+        if dc_next_is(fields, src, tls.der_context(0, true)) { let _ = fields.next(src)? }
+        for _ in 0u64..6 { let _ = fields.next(src)? }
+        if dc_next_is(fields, src, tls.der_context(1, false)) { let _ = fields.next(src)? }
+        if dc_next_is(fields, src, tls.der_context(2, false)) { let _ = fields.next(src)? }
+        if fields.done() { return false }
+        let wrap = fields.expect(src, tls.der_context(3, true))?
+        fields.finish()?
+        let outer = fields.enter(wrap)?
+        let list = outer.expect(src, DC_DER_SEQUENCE)?
+        outer.finish()?
+        let each = outer.enter(list)?
+        while !each.done() {
+            let ext = each.expect(src, DC_DER_SEQUENCE)?
+            let ef = each.enter(ext)?
+            let oid = tls.der_oid(src, ef.expect(src, DC_DER_OID)?)?
+            let critical = false
+            if dc_next_is(ef, src, DC_DER_BOOLEAN) { critical = tls.der_bool(src, ef.next(src)?)? }
+            let value = ef.expect(src, DC_DER_OCTET_STRING)?
+            ef.finish()?
+            if std.bytes.eq(dc_span_bytes(src, oid), OID_DELEGATION_USAGE) {
+                if critical { return false }
+                let inner = ef.over(value.body)?
+                tls.der_null(src, inner.expect(src, DC_DER_NULL)?)?
+                inner.finish()?
+                return true
+            }
+        }
+        false
+    }
+    ok ?? false
+}
+
+/// Parses a HashAlgorithm inside RSASSA-PSS-params (RFC 4055 §2.1).
+priv fn dc_read_hash_alg(mut r: tls.DerReader, src: [u8]) -> Option<tls.HashAlg> fails { tls.BadDer } {
+    let item = r.expect(src, DC_DER_SEQUENCE)?
+    let f = r.enter(item)?
+    let oid = dc_span_bytes(src, tls.der_oid(src, f.expect(src, DC_DER_OID)?)?)
+    if !f.done() {
+        tls.der_null(src, f.expect(src, DC_DER_NULL)?)?
+        f.finish()?
+    }
+    if std.bytes.eq(oid, [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]) {
+        .Some(.Sha256)
+    } else if std.bytes.eq(oid, [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]) {
+        .Some(.Sha384)
+    } else if std.bytes.eq(oid, [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03]) {
+        .Some(.Sha512)
+    } else {
+        .None
+    }
+}
+
+/// Parses RSASSA-PSS-params (RFC 4055 §3.1) for a parameterized `id-RSASSA-PSS` key.
+priv fn dc_read_pss_params(r: tls.DerReader, src: [u8], seq: tls.DerItem) -> Option<tls.HashAlg> fails { tls.BadDer } {
+    if seq.tag != DC_DER_SEQUENCE { return .None }
+    let f = r.enter(seq)?
+    let digest: Option<tls.HashAlg> = .None
+    if dc_next_is(f, src, tls.der_context(0, true)) {
+        let wrap = f.next(src)?
+        let inner = f.enter(wrap)?
+        digest = dc_read_hash_alg(mut inner, src)?
+        inner.finish()?
+    }
+    let mgf_hash: Option<tls.HashAlg> = .None
+    if dc_next_is(f, src, tls.der_context(1, true)) {
+        let wrap = f.next(src)?
+        let inner = f.enter(wrap)?
+        let mgf = inner.expect(src, DC_DER_SEQUENCE)?
+        inner.finish()?
+        let mf = inner.enter(mgf)?
+        let moid = dc_span_bytes(src, tls.der_oid(src, mf.expect(src, DC_DER_OID)?)?)
+        if std.bytes.eq(moid, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08]) {
+            mgf_hash = dc_read_hash_alg(mut mf, src)?
+            mf.finish()?
+        } else {
+            return .None
+        }
+    }
+    let salt: u64 = 20
+    if dc_next_is(f, src, tls.der_context(2, true)) {
+        let wrap = f.next(src)?
+        let inner = f.enter(wrap)?
+        salt = tls.der_u64(src, inner.expect(src, DC_DER_INTEGER)?)?
+        inner.finish()?
+    }
+    if dc_next_is(f, src, tls.der_context(3, true)) {
+        let wrap = f.next(src)?
+        let inner = f.enter(wrap)?
+        let _ = tls.der_u64(src, inner.expect(src, DC_DER_INTEGER)?)?
+        inner.finish()?
+        // Trailer field 1 is DEFAULT and omitted in DER; any other value is unsupported.
+        return .None
+    }
+    f.finish()?
+    if digest is .Some(h) && mgf_hash is .Some(m) && h == m && salt == h.len() { .Some(h) } else { .None }
+}
+
+/// Strictly parses a delegated credential's `ASN1_subjectPublicKeyInfo` into `tls.PublicKey`.
+/// Supports P-256, P-384, Ed25519, and `id-RSASSA-PSS`; rejects `rsaEncryption` (RFC 9345 §4).
+priv fn dc_parse_spki(spki: [u8]) -> tls.PublicKey fails { DelegatedRejected } {
+    if spki.len == 0 || spki.len > 0xffffffff { fail bad_dc(.BadPublicKey) }
+    let parsed: Option<tls.PublicKey> = try { dc_parse_spki_inner(spki)? } catch { tls.BadDer { .. } => .None }
+    parsed ?? fail bad_dc(.BadPublicKey)
+}
+
+priv fn dc_parse_spki_inner(spki: [u8]) -> Option<tls.PublicKey> fails { tls.BadDer } requires spki.len <= 0xffffffff {
+    let top = tls.DerReader.new(spki)
+    let whole = top.expect(spki, DC_DER_SEQUENCE)?
+    top.finish()?
+    let fields = top.enter(whole)?
+    let alg_item = fields.expect(spki, DC_DER_SEQUENCE)?
+    let bits = tls.der_bits(spki, fields.expect(spki, DC_DER_BIT_STRING)?)?
+    fields.finish()?
+    if bits.unused != 0 { return .None }
+    let alg = fields.enter(alg_item)?
+    let oid = dc_span_bytes(spki, tls.der_oid(spki, alg.expect(spki, DC_DER_OID)?)?)
+    let params: Option<tls.DerItem> = if alg.done() {
+        .None
+    } else {
+        let p = alg.next(spki)?
+        alg.finish()?
+        .Some(p)
+    }
+    // id-ecPublicKey (1.2.840.10045.2.1)
+    if std.bytes.eq(oid, [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]) {
+        let .Some(named) = params else { return .None }
+        if named.tag != DC_DER_OID { return .None }
+        let curve_oid = dc_span_bytes(spki, tls.der_oid(spki, named)?)
+        let pt = dc_span_bytes(spki, bits.bytes)
+        if std.bytes.eq(curve_oid, [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]) {
+            if !tls.ec_point_valid(.P256, pt) { return .None }
+            .Some(tls.PublicKey.P256 { point: bits.bytes })
+        } else if std.bytes.eq(curve_oid, [0x2b, 0x81, 0x04, 0x00, 0x22]) {
+            if !tls.ec_point_valid(.P384, pt) { return .None }
+            .Some(tls.PublicKey.P384 { point: bits.bytes })
+        } else {
+            .None
+        }
+    // id-Ed25519 (1.3.101.112)
+    } else if std.bytes.eq(oid, [0x2b, 0x65, 0x70]) {
+        if params is .None && bits.bytes.len == 32 {
+            .Some(tls.PublicKey.Ed25519 { key: bits.bytes })
+        } else {
+            .None
+        }
+    // id-RSASSA-PSS (1.2.840.113549.1.1.10); rsaEncryption is forbidden by RFC 9345 §4.
+    } else if std.bytes.eq(oid, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]) {
+        let form: tls.RsaForm = match params {
+            .None => .Pss
+            .Some(seq) => match dc_read_pss_params(alg, spki, seq)? {
+                .Some(hash) => .PssFixed { hash }
+                .None => return .None
+            }
+        }
+        let outer = fields.over(bits.bytes)?
+        let seq = outer.expect(spki, DC_DER_SEQUENCE)?
+        outer.finish()?
+        let rf = outer.enter(seq)?
+        let n = tls.der_uint(spki, rf.expect(spki, DC_DER_INTEGER)?)?
+        let e = tls.der_uint(spki, rf.expect(spki, DC_DER_INTEGER)?)?
+        rf.finish()?
+        if !tls.rsa_key_ok(dc_span_bytes(spki, n), dc_span_bytes(spki, e)) { return .None }
+        .Some(tls.PublicKey.Rsa { n, e, form })
+    } else {
+        .None
+    }
+}
+
+/// Whether `code` is one of `rsa_pss_rsae_*`, which RFC 9345 §4 forbids as `dc_cert_verify_algorithm`.
+priv fn dc_is_rsa_rsae(code: u16) -> bool { code == 0x0804 || code == 0x0805 || code == 0x0806 }
+
+/// Parses and verifies an RFC 9345 `DelegatedCredential` extension body against the verified
+/// `leaf` certificate, ClientHello `spec`, and current time `now`.
+priv fn verify_delegated_credential(dc: [u8], leaf: [u8], spec: HelloSpec, now: std.time.Timestamp) -> DelegatedKey
+    fails { DelegatedRejected, tls.CertRejected, Unsupported } {
+    // 1. Strictly parse DelegatedCredential (RFC 9345 §4).
+    let r = WireReader { at: 0, end: dc.len }
+    let valid_time: u32 = try {
+        let at = wire_take(mut r, 4)?
+        std.bytes.load_u32_be(dc, at)
+    } catch { BadHello { .. } => fail bad_dc(.Malformed) }
+    let dc_alg_code: u16 = try { wire_u16(mut r, dc)? } catch { BadHello { .. } => fail bad_dc(.Malformed) }
+    let spki_r: WireReader = try { wire_vec(mut r, dc, 3)? } catch { BadHello { .. } => fail bad_dc(.Malformed) }
+    if wire_len(spki_r) == 0 { fail bad_dc(.Malformed) }
+    let alg_code: u16 = try { wire_u16(mut r, dc)? } catch { BadHello { .. } => fail bad_dc(.Malformed) }
+    let signed_prefix_end: u64 = r.at
+    let sig_r: WireReader = try { wire_vec(mut r, dc, 2)? } catch { BadHello { .. } => fail bad_dc(.Malformed) }
+    if wire_len(sig_r) == 0 { fail bad_dc(.Malformed) }
+    try { wire_done(r)? } catch { BadHello { .. } => fail bad_dc(.Malformed) }
+
+    // 2. Verify the leaf certificate authorizes delegated credentials (RFC 9345 §4.2).
+    let cert = tls.Cert.parse(leaf)?
+    let has_ds = if cert.key_usage is .Some(ku) { ku.digital_signature } else { false }
+    if !has_ds { fail bad_dc(.MissingDigitalSignature) }
+    if !cert_has_delegation_usage(leaf, cert) { fail bad_dc(.MissingDelegationUsage) }
+
+    // 3. Verify valid_time against leaf notBefore, now, 7-day remaining max, and leaf notAfter (§4.1.3).
+    let now_sec = dc_seconds(now)
+    let expiry = cert.not_before + valid_time.to_i64()
+    if now_sec > expiry { fail bad_dc(.Expired) }
+    if expiry - now_sec > DC_MAX_TTL_SECS || expiry > cert.not_after { fail bad_dc(.ValidityTooLong) }
+
+    // 4. Verify dc_cert_verify_algorithm and delegated SubjectPublicKeyInfo (§4, §4.1.1, §4.1.3).
+    if !spec_offers_dc_scheme(spec, dc_alg_code) { fail bad_dc(.SchemeNotOffered) }
+    if dc_alg_code == SIG_ECDSA_P521_SHA512 { fail Unsupported.SignatureScheme { scheme: dc_alg_code } }
+    if dc_is_rsa_rsae(dc_alg_code) { fail bad_dc(.SchemeDisallowed) }
+    let dc_scheme = tls.SigScheme.from_code(dc_alg_code) ?? fail bad_dc(.SchemeDisallowed)
+    let spki_bytes = dc[spki_r.at..spki_r.end]
+    let dc_key = dc_parse_spki(spki_bytes)?
+    if !dc_scheme.takes(dc_key) { fail bad_dc(.BadPublicKey) }
+
+    // 5. Verify DelegatedCredential.algorithm and signature by the leaf's key (§4, §4.1.1, §4.1.3).
+    if !spec_offers_scheme(spec, alg_code) { fail bad_dc(.SchemeNotOffered) }
+    if alg_code == SIG_ECDSA_P521_SHA512 { fail Unsupported.SignatureScheme { scheme: alg_code } }
+    let alg_scheme = tls.SigScheme.from_code(alg_code) ?? fail bad_dc(.SchemeDisallowed)
+    if !alg_scheme.takes(cert.key) { fail bad_dc(.SchemeDisallowed) }
+    let signed = std.bytes.Bytes.with_capacity(64 + 34 + leaf.len + signed_prefix_end)
+    for _ in 0u64..64 { signed.push_byte(0x20) }
+    signed.push_str("TLS, server delegated credentials")
+    signed.push_byte(0)
+    signed.push_bytes(leaf)
+    // `dc[0..signed_prefix_end]` is `DelegatedCredential.cred || DelegatedCredential.algorithm`.
+    signed.push_bytes(dc[0..signed_prefix_end])
+    try {
+        tls.verify_signature(alg_scheme.alg(), cert.key, leaf, signed, dc[sig_r.at..sig_r.end])?
+    } catch { tls.BadSignature { .. } => fail bad_dc(.BadSignature) }
+
+    DelegatedKey { scheme: dc_alg_code, key: dc_key, spki: std.slice.to_vec(spki_bytes) }
+}

@@ -1,0 +1,742 @@
+/// Streaming response tests over loopback TLS (HTTP/2 and HTTP/1.1) and H2 flow-control backpressure.
+namespace bloody_impersonate
+
+/// Seals `out` into TLS records, sends them on `fd`, and clears `out` and `tx`.
+priv fn send_tls(fd: std.os.Fd, mut session: tls.Session, mut out: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    if out.is_empty() { return true }
+    tx.reserve(tls.sealed_len(out.len()))
+    let _ = session.seal(out, mut tx)
+    out.clear()
+    let ok = (try std.sys.Net.send(fd, tx)).is_ok()
+    tx.clear()
+    ok
+}
+
+/// Reads more TLS bytes from `fd` into `plain`, returning false when the client closes.
+priv fn recv_tls(fd: std.os.Fd, mut session: tls.Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let n = std.sys.Net.recv_upto(fd, mut rx, 65536) ?? 0
+    if n == 0 { return false }
+    while !((session.open(mut rx, mut plain, mut tx) ?? .PeerClosed) is .NeedMore | .PeerClosed) {}
+    true
+}
+
+/// Waits until `h2` delivers a complete request message, returning `(stream_id, path)`.
+priv fn next_h2_request(
+    fd: std.os.Fd,
+    mut session: tls.Session,
+    mut h2: http.H2Conn,
+    mut rx: std.bytes.Bytes,
+    mut plain: std.bytes.Bytes,
+    mut out: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+    mut resets: Vec<(u32, u32)>,
+) -> Option<(u32, str)> needs { std.sys.Net } {
+    loop {
+        let at: u64 = 0
+        let found: Option<(u32, str)> = .None
+        while found is .None {
+            let .Some(event) = (h2.receive(plain, mut at, mut out) ?? .None) else { break }
+            match move event {
+                http.H2Event.Message { stream, message } => {
+                    let path = ""
+                    for h in message.headers {
+                        if std.bytes.eq(h.name, ":path") { path = h.value.view_of().to_str() ?? "" }
+                    }
+                    found = .Some((stream, path))
+                }
+                http.H2Event.Reset { stream, code } => resets.push((stream, code))
+                _ => ()
+            }
+        }
+        plain.consume(at)
+        let _ = send_tls(fd, mut session, mut out, mut tx)
+        if found is .Some(_) { return found }
+        if !recv_tls(fd, mut session, mut rx, mut plain, mut tx) { return .None }
+    }
+}
+
+priv fn h2_head(status: u16, extra: Vec<(str, str)>) -> Vec<http.H2Field> {
+    let fields: Vec<http.H2Field> = [http.H2Field { name: std.bytes.of_str(":status"), value: std.bytes.of_str("$status") }]
+    for (k, v) in extra {
+        fields.push(http.H2Field { name: std.bytes.of_str(k), value: std.bytes.of_str(v) })
+    }
+    fields
+}
+
+test "H2Client streaming holds WINDOW_UPDATEs until the caller takes data, and cancel releases credit" {
+    // 65535-byte connection and stream windows.
+    let spec = H2Spec {
+        settings: [Setting { id: SETTINGS_INITIAL_WINDOW_SIZE, value: 65535 }]
+        window_update: 0
+        pseudo_order: "masp"
+        priority: .None
+        fetch_priority: .None
+        hpack: Profile.Chrome154.h2().hpack
+    }
+    let out = std.bytes.Bytes.new()
+    let c = H2Client.start(spec, std.u64.MAX, mut out)
+    c.greeted = true
+    c.send(request_fields("masp", "GET", HOST, "/stream", []), .None, [], mut out)
+    out.clear()
+
+    let rx = frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\x88")
+    // Fill the entire 65535-byte window with four DATA frames.
+    rx.push_bytes(frame(FRAME_DATA, 0, 1, Vec.filled<u8>(16384, 'a')))
+    rx.push_bytes(frame(FRAME_DATA, 0, 1, Vec.filled<u8>(16384, 'b')))
+    rx.push_bytes(frame(FRAME_DATA, 0, 1, Vec.filled<u8>(16384, 'c')))
+    rx.push_bytes(frame(FRAME_DATA, 0, 1, Vec.filled<u8>(16383, 'd')))
+
+    // Stop at head first: DATA stays in `rx` untouched.
+    h2_step(mut c, mut rx, mut out, true)?
+    let (status, _) = h2_take_head(mut c) ?? fail H2Error.TooLarge
+    assert status == 200 && h2_buffered_len(c) == 0 && out.is_empty()
+
+    // Step DATA frames into `c`: full window received, yet ZERO WINDOW_UPDATEs emitted!
+    h2_step(mut c, mut rx, mut out, false)?
+    assert h2_buffered_len(c) == 65535 && out.is_empty()
+
+    // Take < half window (16384 < 32767): still no WINDOW_UPDATE.
+    let body = std.bytes.Bytes.new()
+    assert h2_take_data(mut c, 16384, mut body, mut out) == 16384
+    assert out.is_empty()
+
+    // Take another 20000 (total 36384 >= 32767): both connection (0) and stream (1) WINDOW_UPDATEs go out.
+    assert h2_take_data(mut c, 20000, mut body, mut out) == 20000
+    assert out.len() == 26
+    assert out.byte(3) == FRAME_WINDOW_UPDATE && std.bytes.load_u32_be(out.view_of(), 5) == 0
+    assert std.bytes.load_u32_be(out.view_of(), 9) == 36384
+    assert out.byte(16) == FRAME_WINDOW_UPDATE && std.bytes.load_u32_be(out.view_of(), 18) == 1
+    assert std.bytes.load_u32_be(out.view_of(), 22) == 36384
+
+    // Cancel with 29151 bytes still buffered: sends RST_STREAM CANCEL and keeps the connection ready.
+    out.clear()
+    h2_cancel(mut c, mut out)
+    assert c.ready() && out.len() == 13
+    assert out.byte(3) == FRAME_RST_STREAM && std.bytes.load_u32_be(out.view_of(), 5) == 1
+    assert std.bytes.load_u32_be(out.view_of(), 9) == H2_CANCEL
+}
+
+/// Serves one HTTP/2 streaming scenario:
+/// - `/pieces`: sends headers, waits on `gate`, then sends `"one"`, waits, `"two"`, waits, `"three"` + END_STREAM.
+/// - `/half`: sends headers + `"first"`, then waits for client RST_STREAM CANCEL; stays open for `/after`.
+/// - `/reset`: sends headers + `"part"`, waits on `gate`, then sends RST_STREAM CANCEL; stays open for `/after`.
+/// - `/after`: responds `"ok"` on the same connection.
+/// Returns `(connections_accepted, reset_count)`.
+priv fn serve_h2_stream(listener: std.os.Fd, pki: TestPki, gate: std.sync.Channel<u64>) -> (u64, u64) needs { std.sys.Net } {
+    let conns: u64 = 0
+    let resets: Vec<(u32, u32)> = []
+    let fd = std.sys.Net.accept(listener) ?? return (0, 0)
+    defer { std.sys.Net.close(move fd) ?? () }
+    conns += 1
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let .Some(session) = test_accept(fd, pki, "h2", mut rx, mut tx) else { return (conns, 0) }
+    let plain = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Server, http.H2Config { max_body: 1_000_000 }, mut out)
+    let _ = send_tls(fd, mut session, mut out, mut tx)
+    loop {
+        let .Some((stream, path)) = next_h2_request(fd, mut session, mut h2, mut rx, mut plain, mut out, mut tx, mut resets) else { break }
+        if path == "/redir" {
+            h2.respond(stream, http.H2Message {
+                headers: h2_head(302, [("location", "/pieces"), ("set-cookie", "s=1; Path=/; Secure")])
+                body: std.bytes.of_str("moved")
+            }, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+        } else if path == "/pieces" {
+            h2.respond_head(stream, h2_head(200, [("x-stream", "yes")]), false, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+            let _ = gate.recv() ?? break
+            h2.respond_data(stream, b"one|", false, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+            let _ = gate.recv() ?? break
+            h2.respond_data(stream, b"two|", false, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+            let _ = gate.recv() ?? break
+            h2.respond_data(stream, b"three", true, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+        } else if path == "/half" {
+            h2.respond_head(stream, h2_head(200, []), false, mut out) ?? ()
+            h2.respond_data(stream, b"first", false, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+        } else if path == "/reset" {
+            h2.respond_head(stream, h2_head(200, []), false, mut out) ?? ()
+            h2.respond_data(stream, b"part", false, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+            let _ = gate.recv() ?? break
+            h2.reset(stream, .Cancel, mut out)
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+        } else if path == "/after" {
+            h2.respond(stream, http.H2Message.response(200, "ok"), mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+        } else if path == "/end" {
+            h2.respond(stream, http.H2Message.response(200, "bye"), mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+            break
+        }
+    }
+    session.close_notify(mut tx)
+    std.sys.Net.send(fd, tx) ?? ()
+    (conns, resets.len())
+}
+
+priv fn run_h2_stream_client(port: u16, pki: TestPki, sink: std.sync.Sink<u64>) -> bool
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let at = "https://$HOST:$port"
+    let s = Session.with_roots(SessionOptions { timeout_ms: 8000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return false
+    defer { s.close() }
+
+    // 1. Open follows a redirect (storing its cookie and updating `r.url`), delivers headers
+    // before the server sends any body bytes, then reads the body in 3 pieces.
+    let r = s.open(Request { url: "$at/redir" }) ?? return false
+    if r.status != 200 || r.header("x-stream") != .Some("yes") || r.url != "$at/pieces" {
+        r.close(mut s)
+        return false
+    }
+    if s.cookies.cookie_header(HOST, "/pieces", true, test_now().ns / 1_000_000_000) != .Some("s=1") {
+        r.close(mut s)
+        return false
+    }
+    // Signal server to send piece 1 only AFTER we already inspected headers.
+    let _ = sink.send(1)
+    let buf = std.bytes.Bytes.new()
+    let got1 = r.read(mut buf) ?? false
+    if !got1 || !std.bytes.eq(buf.view_of(), "one|") { r.close(mut s); return false }
+    let _ = sink.send(2)
+    let got2 = r.read(mut buf) ?? false
+    if !got2 || !std.bytes.eq(buf.view_of(), "one|two|") { r.close(mut s); return false }
+    let _ = sink.send(3)
+    let got3 = r.read(mut buf) ?? false
+    if !got3 || !std.bytes.eq(buf.view_of(), "one|two|three") { r.close(mut s); return false }
+    let eof = r.read(mut buf) ?? true
+    r.close(mut s)
+    if eof { return false }
+
+    // 2. Close halfway on HTTP/2: sends RST_STREAM CANCEL and reuses the same connection.
+    let half = s.open(Request { url: "$at/half" }) ?? return false
+    let part = std.bytes.Bytes.new()
+    let got_half = half.read(mut part) ?? false
+    half.close(mut s)
+    if !got_half || !std.bytes.eq(part.view_of(), "first") { return false }
+    let after1 = s.request(Request { url: "$at/after" }) ?? return false
+    if after1.status != 200 || !std.bytes.eq(after1.body, "ok") { return false }
+
+    // 3. Server resets mid-stream: read fails with H2 Reset, connection still reusable after close.
+    let rst = s.open(Request { url: "$at/reset" }) ?? return false
+    let rbuf = std.bytes.Bytes.new()
+    let got_part = rst.read(mut rbuf) ?? false
+    if !got_part || !std.bytes.eq(rbuf.view_of(), "part") { rst.close(mut s); return false }
+    let _ = sink.send(4)
+    let mid: Result<bool, RequestError> = try rst.read(mut rbuf)
+    rst.close(mut s)
+    if !(mid is .Err(.H2 { error: .Reset { code: 8 } })) { return false }
+
+    // Same connection still works for the final request.
+    let end = s.request(Request { url: "$at/end" }) ?? return false
+    end.status == 200 && std.bytes.eq(end.body, "bye")
+}
+
+test "HTTP/2 streaming delivers headers early, pieces, mid-stream close reuse, and server reset" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let port = std.sys.Net.local_port(listener) ?? 0
+            let gate = std.sync.Channel.new<u64>(8)
+            let sink = gate.sink()
+            let ((conns, resets), ok) = all { serve_h2_stream(listener, pki, gate), run_h2_stream_client(port, pki, sink) }
+            sink.release()
+            gate.release()
+            std.sys.Net.close(move listener) ?? ()
+            assert ok && conns == 1 && resets >= 1
+        }
+    }
+}
+
+/// Serves a 3 MiB HTTP/2 body to a Safari260 client (2 MiB stream window), verifying that the
+/// server blocks on flow control until the slow reader drains data and sends WINDOW_UPDATEs.
+priv fn serve_h2_window(listener: std.os.Fd, pki: TestPki, body_len: u64) -> (bool, bool) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return (false, false)
+    defer { std.sys.Net.close(move fd) ?? () }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let .Some(session) = test_accept(fd, pki, "h2", mut rx, mut tx) else { return (false, false) }
+    let plain = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Server, http.H2Config { max_body: 4_000_000, max_send_body: 4_000_000, max_send_buffered: 4_000_000 }, mut out)
+    let _ = send_tls(fd, mut session, mut out, mut tx)
+    let resets: Vec<(u32, u32)> = []
+    let .Some((stream, _)) = next_h2_request(fd, mut session, mut h2, mut rx, mut plain, mut out, mut tx, mut resets) else {
+        session.close_notify(mut tx)
+        return (false, false)
+    }
+
+    let payload = std.bytes.Bytes.with_capacity(body_len)
+    for i in 0u64..body_len { payload.push_byte((i % 251).to_u8()) }
+    h2.respond_head(stream, h2_head(200, []), false, mut out) ?? ()
+    h2.respond_data(stream, payload.view_of(), true, mut out) ?? ()
+    // Safari260's initial stream window is 2 MiB, so at least 1 MiB MUST remain queued until WINDOW_UPDATE arrives.
+    let stalled_on_window = h2.queued_out(stream) >= 1_048_576
+    let _ = send_tls(fd, mut session, mut out, mut tx)
+
+    while h2.queued_out(stream) > 0 {
+        if !recv_tls(fd, mut session, mut rx, mut plain, mut tx) { break }
+        let at: u64 = 0
+        while (h2.receive(plain, mut at, mut out) ?? .None).is_some() {}
+        plain.consume(at)
+        let _ = send_tls(fd, mut session, mut out, mut tx)
+    }
+    let drained_all = h2.queued_out(stream) == 0
+    // Drain until the client closes so Linux TCP never turns unread WINDOW_UPDATEs into RST.
+    while recv_tls(fd, mut session, mut rx, mut plain, mut tx) {}
+    session.close_notify(mut tx)
+    std.sys.Net.send(fd, tx) ?? ()
+    (stalled_on_window, drained_all)
+}
+
+priv fn run_h2_slow_reader(port: u16, pki: TestPki, body_len: u64) -> bool
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    // Safari260 announces a 2 MiB stream window (2_097_152 B), smaller than the 3 MiB body.
+    let s = Session.with_roots(SessionOptions { profile: .Safari260, timeout_ms: 15_000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return false
+    defer { s.close() }
+    let r = s.open(Request { url: "https://$HOST:$port/big" }) ?? return false
+    let total: u64 = 0
+    let reads: u64 = 0
+    let ok = true
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let more = r.read(mut chunk) ?? { ok = false; break }
+        if !more { break }
+        reads += 1
+        for i in 0u64..chunk.len() {
+            if chunk.byte(i) != ((total + i) % 251).to_u8() { ok = false; break }
+        }
+        total += chunk.len()
+        if !ok { break }
+    }
+    r.close(mut s)
+    ok && total == body_len && reads > 1
+}
+
+test "slow HTTP/2 reader streams a body larger than the stream window under backpressure" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let port = std.sys.Net.local_port(listener) ?? 0
+            let body_len: u64 = 3_145_728
+            let ((stalled, drained), ok) = all { serve_h2_window(listener, pki, body_len), run_h2_slow_reader(port, pki, body_len) }
+            std.sys.Net.close(move listener) ?? ()
+            assert stalled
+            assert drained
+            assert ok
+        }
+    }
+}
+
+/// Reads one HTTP/1.1 request head on `fd`, returning the request line.
+priv fn read_h1_head(fd: std.os.Fd, mut session: tls.Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } {
+    let mark = plain.len()
+    while !plain.view_range(mark, plain.len()).ends_with("\r\n\r\n") {
+        while !((session.open(mut rx, mut plain, mut tx) ?? .PeerClosed) is .NeedMore | .PeerClosed) {}
+        if plain.view_range(mark, plain.len()).ends_with("\r\n\r\n") { break }
+        if (std.sys.Net.recv_upto(fd, mut rx, 65536) ?? 0) == 0 { return .None }
+    }
+    let req = plain.view_range(mark, plain.len()).to_str() ?? ""
+    plain.clear()
+    .Some(req)
+}
+
+/// Serves HTTP/1.1 chunked streaming, keep-alive reuse, and mid-stream close drop.
+/// Returns total connections accepted.
+priv fn serve_h1_stream(listener: std.os.Fd, pki: TestPki, gate: std.sync.Channel<u64>) -> u64 needs { std.sys.Net } {
+    let conns: u64 = 0
+    let done = false
+    while !done {
+        let fd = std.sys.Net.accept(listener) ?? break
+        defer { std.sys.Net.close(move fd) ?? () }
+        conns += 1
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let .Some(session) = test_accept(fd, pki, "http/1.1", mut rx, mut tx) else { break }
+        let plain = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        loop {
+            let .Some(req) = read_h1_head(fd, mut session, mut rx, mut plain, mut tx) else { break }
+            if req.starts_with("GET /chunked ") {
+                out.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Kind: sse\r\n\r\n")
+                let _ = send_tls(fd, mut session, mut out, mut tx)
+                let _ = gate.recv() ?? break
+                out.push_str("5\r\nhello\r\n")
+                let _ = send_tls(fd, mut session, mut out, mut tx)
+                let _ = gate.recv() ?? break
+                out.push_str("6\r\n world\r\n0\r\n\r\n")
+                let _ = send_tls(fd, mut session, mut out, mut tx)
+            } else if req.starts_with("GET /half ") {
+                out.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nhalf\r\n")
+                let _ = send_tls(fd, mut session, mut out, mut tx)
+                // Wait for client to close the connection halfway.
+                let _ = recv_tls(fd, mut session, mut rx, mut plain, mut tx)
+                break
+            } else if req.starts_with("GET /after ") {
+                out.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                let _ = send_tls(fd, mut session, mut out, mut tx)
+                done = true
+                break
+            } else {
+                break
+            }
+        }
+        session.close_notify(mut tx)
+        std.sys.Net.send(fd, tx) ?? ()
+    }
+    conns
+}
+
+priv fn run_h1_stream_client(port: u16, pki: TestPki, sink: std.sync.Sink<u64>) -> bool
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let at = "https://$HOST:$port"
+    let s = Session.with_roots(SessionOptions { timeout_ms: 8000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return false
+    defer { s.close() }
+
+    // 1. Headers arrive before any chunk is sent; pieces arrive incrementally; reading to end keeps conn alive.
+    let r = s.open(Request { url: "$at/chunked" }) ?? return false
+    if r.status != 200 || r.header("x-kind") != .Some("sse") { r.close(mut s); return false }
+    let _ = sink.send(1)
+    let buf = std.bytes.Bytes.new()
+    let g1 = r.read(mut buf) ?? false
+    if !g1 || !std.bytes.eq(buf.view_of(), "hello") { r.close(mut s); return false }
+    let _ = sink.send(2)
+    let g2 = r.read(mut buf) ?? false
+    if !g2 || !std.bytes.eq(buf.view_of(), "hello world") { r.close(mut s); return false }
+    let g3 = r.read(mut buf) ?? true
+    r.close(mut s)
+    if g3 { return false }
+
+    // 2. Reuses connection 1 for `/half`, then closes halfway -> drops connection 1.
+    let half = s.open(Request { url: "$at/half" }) ?? return false
+    let p = std.bytes.Bytes.new()
+    let gh = half.read(mut p) ?? false
+    half.close(mut s)
+    if !gh || !std.bytes.eq(p.view_of(), "half") { return false }
+
+    // 3. `/after` MUST open connection 2 because `/half` dropped connection 1.
+    let after = s.request(Request { url: "$at/after" }) ?? return false
+    after.status == 200 && std.bytes.eq(after.body, "ok")
+}
+
+test "HTTP/1.1 chunked streaming delivers headers early, reuses on EOF, and drops on mid-stream close" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let port = std.sys.Net.local_port(listener) ?? 0
+            let gate = std.sync.Channel.new<u64>(8)
+            let sink = gate.sink()
+            let (conns, ok) = all { serve_h1_stream(listener, pki, gate), run_h1_stream_client(port, pki, sink) }
+            sink.release()
+            gate.release()
+            std.sys.Net.close(move listener) ?? ()
+            // Conn 1: /chunked + /half; Conn 2: /after.
+            assert ok && conns == 2
+        }
+    }
+}
+
+/// Sends headers + one chunk, then stalls until `gate` is signalled so the client's second `read` times out.
+priv fn serve_stalled(listener: std.os.Fd, pki: TestPki, alpn: str, gate: std.sync.Channel<u64>) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return
+    defer { std.sys.Net.close(move fd) ?? () }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let .Some(session) = test_accept(fd, pki, alpn, mut rx, mut tx) else { return }
+    let plain = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    if alpn == "h2" {
+        let h2 = http.H2Conn.open(.Server, http.H2Config { max_body: 1_000_000 }, mut out)
+        let _ = send_tls(fd, mut session, mut out, mut tx)
+        let resets: Vec<(u32, u32)> = []
+        let .Some((stream, _)) = next_h2_request(fd, mut session, mut h2, mut rx, mut plain, mut out, mut tx, mut resets) else {
+            session.close_notify(mut tx)
+            return
+        }
+        h2.respond_head(stream, h2_head(200, []), false, mut out) ?? ()
+        h2.respond_data(stream, b"hi", false, mut out) ?? ()
+        let _ = send_tls(fd, mut session, mut out, mut tx)
+    } else {
+        let _ = read_h1_head(fd, mut session, mut rx, mut plain, mut tx)
+        out.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n")
+        let _ = send_tls(fd, mut session, mut out, mut tx)
+    }
+    // Stall until client finishes its timeout check.
+    let _ = gate.recv() ?? 0
+    session.close_notify(mut tx)
+    std.sys.Net.send(fd, tx) ?? ()
+}
+
+priv fn run_stalled_client(port: u16, pki: TestPki, sink: std.sync.Sink<u64>) -> bool
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    // The server waits for this, so it must be sent however the client ends.
+    defer { let _ = sink.send(1) }
+    let s = Session.with_roots(SessionOptions { timeout_ms: 1000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return false
+    defer { s.close() }
+    let r = s.open(Request { url: "https://$HOST:$port/stall" }) ?? return false
+    let buf = std.bytes.Bytes.new()
+    let first = r.read(mut buf) ?? false
+    let second: Result<bool, RequestError> = try r.read(mut buf)
+    r.close(mut s)
+    first && std.bytes.eq(buf.view_of(), "hi") && second == .Err(RequestError.Connection { error: .TimedOut })
+}
+
+test "a stalled stream read fails with TimedOut over both HTTP/2 and HTTP/1.1" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            for alpn in ["h2", "http/1.1"] {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+                let port = std.sys.Net.local_port(listener) ?? 0
+                let gate = std.sync.Channel.new<u64>(2)
+                let sink = gate.sink()
+                let (_, ok) = all { serve_stalled(listener, pki, alpn, gate), run_stalled_client(port, pki, sink) }
+                sink.release()
+                gate.release()
+                std.sys.Net.close(move listener) ?? ()
+                assert ok
+            }
+        }
+    }
+}
+
+/// Serves compressed responses over HTTP/2: `/gz`, `/zstd`, `/br`, `/deflate`, `/deflate-raw`, `/big`.
+priv fn serve_h2_encodings(
+    listener: std.os.Fd,
+    pki: TestPki,
+    gz: Vec<u8>,
+    zst: Vec<u8>,
+    br: Vec<u8>,
+    zlib_b: Vec<u8>,
+    raw_b: Vec<u8>,
+) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return
+    defer { std.sys.Net.close(move fd) ?? () }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let .Some(session) = test_accept(fd, pki, "h2", mut rx, mut tx) else { return }
+    let plain = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Server, http.H2Config { max_body: 1_000_000 }, mut out)
+    let _ = send_tls(fd, mut session, mut out, mut tx)
+    let resets: Vec<(u32, u32)> = []
+    loop {
+        let .Some((stream, path)) = next_h2_request(fd, mut session, mut h2, mut rx, mut plain, mut out, mut tx, mut resets) else { break }
+        if path == "/gz" {
+            h2.respond_head(stream, h2_head(200, [("content-encoding", "gzip")]), false, mut out) ?? ()
+            let mid = gz.len() / 2
+            h2.respond_data(stream, gz.view_of()[0..mid], false, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+            h2.respond_data(stream, gz.view_of()[mid..gz.len()], true, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+        } else if path == "/zstd" {
+            h2.respond_head(stream, h2_head(200, [("content-encoding", "zstd")]), false, mut out) ?? ()
+            let mid = zst.len() / 2
+            h2.respond_data(stream, zst.view_of()[0..mid], false, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+            h2.respond_data(stream, zst.view_of()[mid..zst.len()], true, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+        } else if path == "/br" {
+            h2.respond_head(stream, h2_head(200, [("content-encoding", "br")]), false, mut out) ?? ()
+            let mid = br.len() / 2
+            h2.respond_data(stream, br.view_of()[0..mid], false, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+            h2.respond_data(stream, br.view_of()[mid..br.len()], true, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+        } else if path == "/deflate" {
+            h2.respond_head(stream, h2_head(200, [("content-encoding", "deflate")]), false, mut out) ?? ()
+            let mid = zlib_b.len() / 2
+            h2.respond_data(stream, zlib_b.view_of()[0..mid], false, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+            h2.respond_data(stream, zlib_b.view_of()[mid..zlib_b.len()], true, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+        } else if path == "/deflate-raw" {
+            h2.respond_head(stream, h2_head(200, [("content-encoding", "deflate")]), false, mut out) ?? ()
+            let mid = raw_b.len() / 2
+            h2.respond_data(stream, raw_b.view_of()[0..mid], false, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+            h2.respond_data(stream, raw_b.view_of()[mid..raw_b.len()], true, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+        } else if path == "/big" {
+            h2.respond_head(stream, h2_head(200, []), false, mut out) ?? ()
+            h2.respond_data(stream, Vec.filled<u8>(100, 'x').view_of(), true, mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+        } else {
+            h2.respond(stream, http.H2Message.response(200, "done"), mut out) ?? ()
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+            break
+        }
+    }
+    session.close_notify(mut tx)
+    std.sys.Net.send(fd, tx) ?? ()
+}
+
+priv fn run_encoding_client(port: u16, pki: TestPki) -> bool
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let at = "https://$HOST:$port"
+    let s = Session.with_roots(SessionOptions { timeout_ms: 8000, max_body: 64 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return false
+    defer { s.close() }
+
+    // Stream gzip, zstd, br, zlib deflate, and raw deflate incrementally across chunks.
+    for path in ["/gz", "/zstd", "/br", "/deflate", "/deflate-raw"] {
+        let r = s.open(Request { url: "$at$path" }) ?? return false
+        let out = std.bytes.Bytes.new()
+        let ok = true
+        loop {
+            let more = r.read(mut out) ?? { ok = false; break }
+            if !more { break }
+        }
+        r.close(mut s)
+        if !ok || !std.bytes.eq(out.view_of(), "hello bloody world") { return false }
+    }
+
+    let br_req = s.request(Request { url: "$at/br" }) ?? return false
+    if br_req.status != 200 || !std.bytes.eq(br_req.body, "hello bloody world") { return false }
+
+    // `max_body` (64) does NOT cap a stream (100 B passes), but DOES cap `request` (H2 TooLarge).
+    let big_stream = s.open(Request { url: "$at/big" }) ?? return false
+    let big_out = std.bytes.Bytes.new()
+    let big_ok = true
+    loop {
+        let more = big_stream.read(mut big_out) ?? { big_ok = false; break }
+        if !more { break }
+    }
+    big_stream.close(mut s)
+    if !big_ok || big_out.len() != 100 { return false }
+
+    let big_req: Result<Response, RequestError> = try s.request(Request { url: "$at/big" })
+    if big_req != .Err(RequestError.H2 { error: .TooLarge }) { return false }
+
+    let end = s.request(Request { url: "$at/end" }) ?? return false
+    end.status == 200 && std.bytes.eq(end.body, "done")
+}
+
+test "streaming decodes gzip, zstd, br, and deflate incrementally over HTTP/2" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let gz = std.text.from_hex(VEC_GZ_MSG)?
+            let zst = std.text.from_hex(VEC_ZSTD_MSG)?
+            let br = std.text.from_hex(VEC_BR_MSG)?
+            let zlib_b = std.text.from_hex(VEC_ZLIB_MSG)?
+            let raw_b = std.text.from_hex(VEC_RAW_MSG)?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            let port = std.sys.Net.local_port(listener) ?? 0
+            let (_, ok) = all { serve_h2_encodings(listener, pki, gz, zst, br, zlib_b, raw_b), run_encoding_client(port, pki) }
+            std.sys.Net.close(move listener) ?? ()
+            assert ok
+        }
+    }
+}
+
+priv fn serve_h1_chunked_keepalive_reg(listener: std.os.Fd, pki: TestPki) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return
+    defer { std.sys.Net.close(move fd) ?? () }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let .Some(session) = test_accept(fd, pki, "http/1.1", mut rx, mut tx) else { return }
+    let plain = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    loop {
+        let .Some(req) = read_h1_head(fd, mut session, mut rx, mut plain, mut tx) else { break }
+        if req.starts_with("GET /ext ") {
+            out.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=abcdefghij\r\nhello\r\n0\r\n\r\n")
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+        } else {
+            out.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+            break
+        }
+    }
+    session.close_notify(mut tx)
+    std.sys.Net.send(fd, tx) ?? ()
+}
+
+priv fn run_h1_small_take_reg(port: u16, pki: TestPki) -> bool
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let at = "https://$HOST:$port"
+    let s = Session.with_roots(SessionOptions { timeout_ms: 8000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return false
+    defer { s.close() }
+    let stream = s.open(Request { url: "$at/ext" }) ?? return false
+    let deadline = deadline_in(8000)
+    let out = std.bytes.Bytes.new()
+    let ok = true
+    loop {
+        let more = link_read_wire(
+            mut stream.link, mut stream.h1, mut stream.wire_done, mut stream.saw_wire, mut stream.failed,
+            mut out, 4, deadline, std.u64.MAX,
+        ) ?? { ok = false; break }
+        if !more { break }
+    }
+    stream.close(mut s)
+    if !ok || !std.bytes.eq(out, "hello") { return false }
+    let after = s.request(Request { url: "$at/done" }) ?? return false
+    after.status == 200 && std.bytes.eq(after.body, "ok")
+}
+
+test "link_read_wire drains buffered HTTP/1.1 chunk framing with small max_take without stalling" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let port = std.sys.Net.local_port(ln) ?? 0
+            let (_, ok) = all { serve_h1_chunked_keepalive_reg(ln, pki), run_h1_small_take_reg(port, pki) }
+            std.sys.Net.close(move ln) ?? ()
+            assert ok
+        }
+    }
+}
+
+priv fn serve_repeated_headers(listener: std.os.Fd, pki: TestPki) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return
+    defer { std.sys.Net.close(move fd) ?? () }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let .Some(session) = test_accept(fd, pki, "http/1.1", mut rx, mut tx) else { return }
+    let plain = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let _ = read_h1_head(fd, mut session, mut rx, mut plain, mut tx)
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 2\r\n\r\nhi")
+    let _ = send_tls(fd, mut session, mut out, mut tx)
+    session.close_notify(mut tx)
+    std.sys.Net.send(fd, tx) ?? ()
+}
+
+priv fn check_stream_headers(port: u16, pki: TestPki) -> bool
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let s = Session.with_roots(SessionOptions { timeout_ms: 8000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return false
+    defer { s.close() }
+    let page = s.open(Request { url: "https://$HOST:$port/hdrs" }) ?? return false
+    let ok = page.header("Content-Type") == .Some("text/plain")
+        && page.header("CONTENT-TYPE") == .Some("text/plain")
+        && page.header("Set-Cookie") == .Some("a=1")
+        && page.header("X-Missing") is .None
+        && page.headers_for("Set-Cookie") == ["a=1", "b=2"]
+        && page.headers_for("SET-COOKIE") == ["a=1", "b=2"]
+        && page.headers_for("X-Missing").is_empty()
+    let buf = std.bytes.Bytes.new()
+    while (page.read(mut buf) ?? false) {}
+    page.close(mut s)
+    ok && std.bytes.eq(buf, "hi")
+}
+
+test "ResponseStream.header and headers_for match ASCII case-insensitively" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            let port = std.sys.Net.local_port(ln) ?? 0
+            let (_, ok) = all { serve_repeated_headers(ln, pki), check_stream_headers(port, pki) }
+            std.sys.Net.close(move ln) ?? ()
+            assert ok
+        }
+    }
+}

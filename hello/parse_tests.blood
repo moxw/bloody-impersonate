@@ -1,0 +1,94 @@
+namespace bloody_impersonate
+
+test "refuses a hello cut anywhere" {
+    let whole = capture(CAPTURE_BRAVE_158_A)?
+    for n in 0u64..whole.len() {
+        assert (try ClientHello.parse(whole.view_of()[0..n])).is_err()
+    }
+    assert (try ClientHello.parse(whole)).is_ok()
+}
+
+test "refuses bytes after a hello" {
+    let long = capture(CAPTURE_FIREFOX_161)?
+    long.push(0)
+    assert (try ClientHello.parse(long)).is_err()
+}
+
+test "reads one hello split over two records" {
+    let whole = capture(CAPTURE_FIREFOX_161)?
+    let message = whole.view_of()[5..whole.len()]
+    let split = std.bytes.Bytes.new()
+    for (from, to) in [(0u64, 700u64), (700u64, message.len)] {
+        split.push_bytes(b"\x16\x03\x01")
+        split.push_u16_be((to - from).to_u16())
+        split.push_bytes(message[from..to])
+    }
+    assert ClientHello.parse(split)?.ja4()? == ClientHello.parse(whole)?.ja4()?
+}
+
+test "Firefox shares one X25519 key and Chromium makes two" {
+    let firefox = ClientHello.parse(capture(CAPTURE_FIREFOX_161)?)?.key_shares()?
+    assert firefox[0].group == GROUP_X25519_MLKEM768 && firefox[1].group == GROUP_X25519
+    assert std.bytes.eq(firefox[0].key.view_of()[KYBER_PUBLIC_LEN..1216], firefox[1].key)
+    let brave = ClientHello.parse(capture(CAPTURE_BRAVE_158_A)?)?.key_shares()?
+    assert brave[1].group == GROUP_X25519_MLKEM768 && brave[2].group == GROUP_X25519
+    assert !std.bytes.eq(brave[1].key.view_of()[KYBER_PUBLIC_LEN..1216], brave[2].key)
+}
+
+test "pre_shared_key parses identities and binders and refuses malformed ones" {
+    let ch = ClientHello.parse(std.text.from_hex(RFC8448_RESUMED_CLIENT_HELLO)?)?
+    let .Some(psk) = ch.pre_shared_key()? else { assert false; return }
+    assert psk.identities.len() == 1 && psk.binders.len() == 1
+    assert psk.identities[0].identity.len() == 178
+    assert psk.identities[0].obfuscated_age == 0xfad6aacb
+    assert std.bytes.eq(psk.binders[0], std.text.from_hex(RFC8448_RESUMED_BINDER)?)
+    // Empty identity, short binder, and mismatched identity/binder counts must fail.
+    for hex in [
+        "00060000000000000021200000000000000000000000000000000000000000000000000000000000000000",
+        "00070001aa0000000100050401020304",
+        "00070001aa000000010000",
+    ] {
+        let bare = ClientHello {
+            record_version: .None, version: TLS_1_2, random: [], session_id: [], cipher_suites: [], compression: [],
+            extensions: [RawExtension { code: EXT_PRE_SHARED_KEY, body: std.text.from_hex(hex)? }],
+        }
+        assert (try bare.pre_shared_key()).is_err()
+    }
+}
+
+test "ClientHello.parse refuses empty/oversized records, duplicate extensions, and malformed SNI/ALPN" {
+    let whole = capture(CAPTURE_FIREFOX_161)?
+    // Empty TLS handshake record prepended to a valid hello (RFC 8446 §5.1).
+    let with_empty = std.bytes.Bytes.new()
+    with_empty.push_bytes(b"\x16\x03\x01\x00\x00")
+    with_empty.push_bytes(whole)
+    assert (try ClientHello.parse(with_empty)).is_err()
+
+    // Duplicate extension code (two empty session_ticket extensions, RFC 8446 §4.2).
+    let dup = std.bytes.Bytes.new()
+    dup.push_bytes(b"\x01\x00\x00\x33\x03\x03")
+    for _ in 0u64..32 { dup.push_byte(0) }
+    dup.push_bytes(b"\x00\x00\x02\x13\x01\x01\x00\x00\x08\x00\x23\x00\x00\x00\x23\x00\x00")
+    assert (try ClientHello.parse(dup)).is_err()
+
+    // Oversized session_id (> 32 bytes, RFC 8446 §4.1.2).
+    let long_sid = std.bytes.Bytes.new()
+    long_sid.push_bytes(b"\x01\x00\x00\x4a\x03\x03")
+    for _ in 0u64..32 { long_sid.push_byte(0) }
+    long_sid.push_byte(33)
+    for _ in 0u64..33 { long_sid.push_byte(1) }
+    long_sid.push_bytes(b"\x00\x02\x13\x01\x01\x00")
+    assert (try ClientHello.parse(long_sid)).is_err()
+
+    // Trailing garbage in server_name_list and empty ALPN protocol name.
+    let bad_sni = ClientHello {
+        record_version: .None, version: TLS_1_2, random: [], session_id: [], cipher_suites: [0x1301], compression: [0]
+        extensions: [RawExtension { code: EXT_SERVER_NAME, body: std.slice.to_vec(b"\x00\x06\x00\x00\x01a\xff\xff") }]
+    }
+    assert (try bad_sni.server_name()).is_err()
+    let bad_alpn = ClientHello {
+        record_version: .None, version: TLS_1_2, random: [], session_id: [], cipher_suites: [0x1301], compression: [0]
+        extensions: [RawExtension { code: EXT_ALPN, body: std.slice.to_vec(b"\x00\x01\x00") }]
+    }
+    assert (try bad_alpn.alpn()).is_err()
+}

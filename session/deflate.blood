@@ -1,0 +1,923 @@
+/// Incremental RFC 1951 (raw DEFLATE) and RFC 1950 (zlib) streaming decoder.
+/// Bounds live memory to one 32 KiB sliding window plus fixed Huffman tables, accepts arbitrary
+/// chunk splits (including 1-byte chunks), bounds output per step, and refuses malformed streams,
+/// truncated inputs, and trailing garbage with `DecodeError.Broken`.
+/// Tests: session/deflate_tests.blood.
+namespace bloody_impersonate
+
+priv const DEFLATE_WINDOW: u64 = 32_768
+priv const DEFLATE_WINDOW_MASK: u64 = 32_767
+priv const DEFLATE_ROOT_BITS: u64 = 9
+priv const DEFLATE_ROOT_SIZE: u64 = 512
+priv const DEFLATE_ROOT_MASK: u64 = 511
+/// Sentinel for an unassigned slot in `DeflateHuff.tbl` (`>= 4096`, bit 31 = 0).
+priv const DEFLATE_INVALID: u32 = 0x4000_0000u32
+
+/// How the decoder frames the stream.
+@derive(Copy, Eq)
+priv enum DeflateMode {
+    /// HTTP `Content-Encoding: deflate`: RFC 1950 zlib when the first two bytes form a valid
+    /// no-dict zlib header, else raw RFC 1951 deflate.
+    Auto
+    /// RFC 1950 zlib (2-byte header + deflate + 4-byte Adler-32 trailer).
+    Zlib
+    /// Raw RFC 1951 deflate.
+    Raw
+}
+
+@derive(Copy, Eq)
+priv enum DeflateAlphabet { LitLen, Distances }
+
+@derive(Copy, Eq)
+priv enum DeflatePhase {
+    Header
+    BlockHeader
+    StoredLen
+    StoredData
+    DynCounts
+    DynClLens
+    DynLens
+    DynLensExtra { sym: u16 }
+    LitLen
+    LenExtra { base: u16, extra: u8 }
+    Dist { length: u16 }
+    DistExtra { length: u16, base: u16, extra: u8 }
+    CopyMatch { dist: u16, rem: u16 }
+    Trailer
+    Done
+}
+
+/// LSB-first bit accumulator shared by streaming bit readers (`count` in `0..=64`).
+@derive(Copy)
+priv struct BitBuf {
+    priv buf: u64
+    priv count: u64
+}
+
+priv fn bitbuf_empty() -> BitBuf { BitBuf { buf: 0, count: 0 } }
+
+@inline
+@overflow(wrap)
+priv fn bitbuf_fill(mut b: BitBuf, src: [u8], mut pos: u64) {
+    while b.count <= 56 && pos < src.len() {
+        b.buf |= src[pos].to_u64() << b.count
+        b.count += 8
+        pos += 1
+    }
+}
+
+/// Reads `n <= 32` bits if available, returning `.None` when `src` ended before `n` bits arrived.
+@inline
+@overflow(wrap)
+priv fn bitbuf_take(mut b: BitBuf, src: [u8], mut pos: u64, n: u64) -> Option<u64> {
+    if b.count < n {
+        bitbuf_fill(mut b, src, mut pos)
+        if b.count < n { return .None }
+    }
+    let val = b.buf & ((1u64 << n) - 1)
+    b.buf >>= n
+    b.count -= n
+    .Some(val)
+}
+
+/// Discards the remaining 0..7 bits of the current partial byte.
+@inline
+@overflow(wrap)
+priv fn bitbuf_align_drop(mut b: BitBuf) {
+    let drop = b.count & 7
+    b.buf >>= drop
+    b.count -= drop
+}
+
+/// Two-level canonical Huffman table (`9`-bit root + subtables up to 15 bits).
+/// Direct entry: `(sym << 4) | len` (`len` in `1..=9`, bit 31 = 0; literals have `e < 4096`).
+/// Unassigned slot: `DEFLATE_INVALID` (`0x4000_0000`).
+/// Subtable link: `0x8000_0000 | (sub_off << 4) | sub_bits` (`sub_bits` in `1..=6`).
+priv struct DeflateHuff {
+    priv tbl: Vec<u32>
+    priv max_bits: u64
+}
+
+priv fn deflate_huff_empty() -> DeflateHuff { DeflateHuff { tbl: [], max_bits: 0 } }
+
+@overflow(wrap)
+priv fn build_deflate_huff_into(lengths: [u8], alphabet: DeflateAlphabet, mut h: DeflateHuff) fails { DecodeError } {
+    if lengths.len() > 288 { fail .Broken }
+    let counts: [u16; 16] = [0u16; 16]
+    for l in lengths {
+        if l > 15 { fail .Broken }
+        counts[l.to_u64()] += 1
+    }
+    counts[0] = 0
+    let acc: u32 = 0
+    let max_bits: u64 = 0
+    for i in 1u64..16 {
+        let c = counts[i].to_u32()
+        if c != 0 {
+            max_bits = i
+            acc += c << (15 - i).to_u32()
+            if acc > 32_768 { fail .Broken }
+        }
+    }
+    let valid = acc == 32_768
+        || (acc == 16_384 && counts[1] == 1)
+        || (alphabet is .Distances && acc == 0)
+    if !valid { fail .Broken }
+    if max_bits == 0 {
+        h.tbl.clear()
+        h.max_bits = 0
+        return
+    }
+
+    let next_code: [u32; 16] = [0u32; 16]
+    let code: u32 = 0
+    for bits in 1u64..16 {
+        code = (code + counts[bits - 1].to_u32()) << 1
+        next_code[bits] = code
+    }
+
+    if h.tbl.len() >= DEFLATE_ROOT_SIZE {
+        h.tbl.truncate(DEFLATE_ROOT_SIZE)
+        for i in 0u64..DEFLATE_ROOT_SIZE { h.tbl[i] = DEFLATE_INVALID }
+    } else {
+        h.tbl.clear()
+        h.tbl.reserve(DEFLATE_ROOT_SIZE)
+        for _ in 0u64..DEFLATE_ROOT_SIZE { h.tbl.push(DEFLATE_INVALID) }
+    }
+    // Track per-root-prefix maximum code length > ROOT_BITS to size each subtable accurately.
+    let sub_max: [u8; 512] = [0u8; 512]
+    let sym_codes: [u32; 288] = [0u32; 288]
+    for sym in 0u64..lengths.len() {
+        let len = lengths[sym].to_u64()
+        if len == 0 { continue }
+        let c = next_code[len]
+        next_code[len] = c + 1
+        let rev = std.compress.deflate.reverse_bits(c, len)
+        sym_codes[sym] = rev
+        if len <= DEFLATE_ROOT_BITS {
+            let entry = (sym.to_u32() << 4) | len.to_u32()
+            let step = 1u64 << len
+            let slot = rev.to_u64()
+            while slot < DEFLATE_ROOT_SIZE {
+                h.tbl[slot] = entry
+                slot += step
+            }
+        } else {
+            let root = (rev & DEFLATE_ROOT_MASK.to_u32()).to_u64()
+            let extra = (len - DEFLATE_ROOT_BITS).to_u8()
+            if extra > sub_max[root] { sub_max[root] = extra }
+        }
+    }
+
+    if max_bits > DEFLATE_ROOT_BITS {
+        for root in 0u64..DEFLATE_ROOT_SIZE {
+            let sb = sub_max[root].to_u64()
+            if sb == 0 { continue }
+            let off = h.tbl.len()
+            let size = 1u64 << sb
+            h.tbl.reserve(size)
+            for _ in 0u64..size { h.tbl.push(DEFLATE_INVALID) }
+            h.tbl[root] = 0x8000_0000u32 | (off.to_u32() << 4) | sb.to_u32()
+        }
+
+        for sym in 0u64..lengths.len() {
+            let len = lengths[sym].to_u64()
+            if len <= DEFLATE_ROOT_BITS { continue }
+            let rev = sym_codes[sym].to_u64()
+            let root = rev & DEFLATE_ROOT_MASK
+            let link = h.tbl[root]
+            let sb = (link & 15).to_u64()
+            let off = ((link >> 4) & 0x07ff_ffff).to_u64()
+            let sub_len = len - DEFLATE_ROOT_BITS
+            let entry = (sym.to_u32() << 4) | sub_len.to_u32()
+            let step = 1u64 << sub_len
+            let size = 1u64 << sb
+            let slot = rev >> DEFLATE_ROOT_BITS
+            while slot < size {
+                h.tbl[off + slot] = entry
+                slot += step
+            }
+        }
+    }
+
+    h.max_bits = max_bits
+}
+
+/// Builds the 19-symbol RFC 1951 code-length Huffman table (max 7 bits) into a stack `[u32; 128]`.
+@overflow(wrap)
+priv fn build_deflate_cl_huff(lengths: [u8; 19], mut tbl: [u32; 128]) fails { DecodeError } {
+    let counts: [u16; 8] = [0u16; 8]
+    for l in lengths {
+        if l > 7 { fail .Broken }
+        counts[l.to_u64()] += 1
+    }
+    counts[0] = 0
+    let acc: u32 = 0
+    for i in 1u64..8 {
+        let c = counts[i].to_u32()
+        if c != 0 {
+            acc += c << (7 - i).to_u32()
+            if acc > 128 { fail .Broken }
+        }
+    }
+    if acc != 128 { fail .Broken }
+
+    let next_code: [u32; 8] = [0u32; 8]
+    let code: u32 = 0
+    for bits in 1u64..8 {
+        code = (code + counts[bits - 1].to_u32()) << 1
+        next_code[bits] = code
+    }
+    for i in 0u64..128 { tbl[i] = DEFLATE_INVALID }
+    for sym in 0u64..19 {
+        let len = lengths[sym].to_u64()
+        if len == 0 { continue }
+        let c = next_code[len]
+        next_code[len] = c + 1
+        let rev = std.compress.deflate.reverse_bits(c, len).to_u64()
+        let entry = (sym.to_u32() << 4) | len.to_u32()
+        let step = 1u64 << len
+        let slot = rev
+        while slot < 128 {
+            tbl[slot] = entry
+            slot += step
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn deflate_cl_decode(tbl: [u32; 128], mut b: BitBuf, src: [u8], mut pos: u64) -> Option<u16> fails { DecodeError } {
+    bitbuf_fill(mut b, src, mut pos)
+    let e = tbl[b.buf & 127]
+    if e == DEFLATE_INVALID {
+        if b.count >= 1 { fail .Broken }
+        return .None
+    }
+    let len = (e & 15).to_u64()
+    if b.count < len { return .None }
+    b.buf >>= len
+    b.count -= len
+    .Some((e >> 4).to_u16())
+}
+
+/// Decodes one Huffman symbol from `b` + `src[pos..]`, returning `.None` if more input is needed.
+@inline
+@overflow(wrap)
+priv fn deflate_huff_decode(h: DeflateHuff, mut b: BitBuf, src: [u8], mut pos: u64) -> Option<u16> fails { DecodeError } {
+    bitbuf_fill(mut b, src, mut pos)
+    if h.max_bits == 0 { fail .Broken }
+    let e = h.tbl[b.buf & DEFLATE_ROOT_MASK]
+    if e == DEFLATE_INVALID {
+        if b.count >= 1 { fail .Broken }
+        return .None
+    }
+    if (e & 0x8000_0000u32) == 0 {
+        let len = (e & 15).to_u64()
+        if b.count < len { return .None }
+        b.buf >>= len
+        b.count -= len
+        return .Some((e >> 4).to_u16())
+    }
+    if b.count <= DEFLATE_ROOT_BITS { return .None }
+    let sb = (e & 15).to_u64()
+    let off = ((e >> 4) & 0x07ff_ffff).to_u64()
+    let se = h.tbl[off + ((b.buf >> DEFLATE_ROOT_BITS) & ((1u64 << sb) - 1))]
+    if se == DEFLATE_INVALID { fail .Broken }
+    let sub_len = (se & 15).to_u64()
+    let total_len = DEFLATE_ROOT_BITS + sub_len
+    if b.count < total_len { return .None }
+    b.buf >>= total_len
+    b.count -= total_len
+    .Some((se >> 4).to_u16())
+}
+
+/// Builds the RFC 1951 §3.2.6 fixed Huffman tables into `lit` and `dist`.
+priv fn fill_fixed_huffs(mut lit: DeflateHuff, mut dist: DeflateHuff) {
+    let llens: [u8; 288] = [0u8; 288]
+    for i in 0u64..144 { llens[i] = 8 }
+    for i in 144u64..256 { llens[i] = 9 }
+    for i in 256u64..280 { llens[i] = 7 }
+    for i in 280u64..288 { llens[i] = 8 }
+    build_deflate_huff_into(llens, .LitLen, mut lit) ?? ()
+    let dlens: [u8; 32] = [5u8; 32]
+    build_deflate_huff_into(dlens, .Distances, mut dist) ?? ()
+}
+
+/// Incremental RFC 1951 / RFC 1950 decoder state.
+priv struct DeflateDecoder {
+    priv mode: DeflateMode
+    priv is_zlib: bool
+    priv max_window: u64
+    priv phase: DeflatePhase
+    priv bits: BitBuf
+    priv hdr: [u8; 2]
+    priv hdr_len: u8
+    priv last_block: bool
+    priv stored_rem: u64
+    priv hlit: u64
+    priv hdist: u64
+    priv hclen: u64
+    priv cl_idx: u64
+    priv cl_lens: [u8; 19]
+    priv cl_tbl: [u32; 128]
+    priv dyn_lens: [u8; 320]
+    priv dyn_len: u64
+    priv lit_huff: DeflateHuff
+    priv dist_huff: DeflateHuff
+    /// Whether `lit_huff` and `dist_huff` are the fixed ones.
+    priv fixed_huffs: bool
+    priv win: Vec<u8>
+    priv win_pos: u64
+    priv total: u64
+    priv adler: u32
+    priv trailer_buf: [u8; 4]
+    priv trailer_len: u8
+}
+
+priv fn new_deflate_decoder(mode: DeflateMode) -> DeflateDecoder {
+    let phase: DeflatePhase = if mode is .Raw { .BlockHeader } else { .Header }
+    DeflateDecoder {
+        mode, is_zlib: mode is .Zlib, max_window: DEFLATE_WINDOW, phase,
+        bits: bitbuf_empty(), hdr: [0u8; 2], hdr_len: 0, last_block: false, stored_rem: 0,
+        hlit: 0, hdist: 0, hclen: 0, cl_idx: 0, cl_lens: [0u8; 19],
+        cl_tbl: [DEFLATE_INVALID; 128], dyn_lens: [0u8; 320], dyn_len: 0,
+        lit_huff: deflate_huff_empty(), dist_huff: deflate_huff_empty(), fixed_huffs: false,
+        win: [], win_pos: 0, total: 0, adler: 1,
+        trailer_buf: [0u8; 4], trailer_len: 0,
+    }
+}
+
+priv fn deflate_is_zlib_header(b0: u8, b1: u8) -> bool {
+    (b0 & 0x0f) == 8 && (b0 >> 4) <= 7 && ((b0.to_u64() * 256 + b1.to_u64()) % 31) == 0 && (b1 & 0x20) == 0
+}
+
+@inline
+priv fn deflate_emit_byte(mut d: DeflateDecoder, b: u8, single_buf: bool, mut out: Vec<u8>) {
+    if !single_buf {
+        if d.win.is_empty() { d.win = Vec.filled<u8>(DEFLATE_WINDOW, 0u8) }
+        d.win[d.win_pos] = b
+        d.win_pos = (d.win_pos + 1) & DEFLATE_WINDOW_MASK
+    }
+    d.total += 1
+    out.push(b)
+}
+
+@inline
+priv fn vec_push_bytes(mut out: Vec<u8>, src: [u8]) {
+    let _ = out.write_spare_u8(src.len()) { w => w.push_bytes(src) }
+}
+
+/// Appends the tail `<= 32 KiB` of `src` into the circular 32 KiB sliding window using bulk copies.
+@overflow(wrap)
+priv fn deflate_win_append(mut d: DeflateDecoder, src: [u8]) {
+    let n = src.len()
+    if n == 0 { return }
+    if d.win.is_empty() { d.win = Vec.filled<u8>(DEFLATE_WINDOW, 0u8) }
+    if n >= DEFLATE_WINDOW {
+        d.win.copy_from_slice(0, src, n - DEFLATE_WINDOW, DEFLATE_WINDOW)
+        d.win_pos = 0
+        return
+    }
+    let first = std.num.min(n, DEFLATE_WINDOW - d.win_pos)
+    d.win.copy_from_slice(d.win_pos, src, 0, first)
+    if first < n {
+        d.win.copy_from_slice(0, src, first, n - first)
+    }
+    d.win_pos = (d.win_pos + n) & DEFLATE_WINDOW_MASK
+}
+
+/// Cold helper for matches crossing back into `d.win` before the current fast batch.
+@cold
+@overflow(wrap)
+priv fn deflate_copy_from_win(
+    mut w: std.bytes.SpareWriter,
+    win_view: [u8],
+    win_pos: u64,
+    dist: u64,
+    match_len: u64,
+) -> bool {
+    if win_view.len() < DEFLATE_WINDOW { return false }
+    let from_win = dist - w.written_len()
+    let win_take = std.num.min(match_len, from_win)
+    let win_start = (win_pos + DEFLATE_WINDOW - from_win) & DEFLATE_WINDOW_MASK
+    let first = std.num.min(win_take, DEFLATE_WINDOW - win_start)
+    w.push_bytes(win_view[win_start..win_start + first])
+    if first < win_take {
+        w.push_bytes(win_view[0..win_take - first])
+    }
+    if match_len > win_take {
+        w.copy_within(dist, match_len - win_take)
+    }
+    true
+}
+
+/// `@overflow(wrap)` inner loop over a `SpareWriter`: keeps all bit-buffer and symbol arithmetic
+/// in registers and trap-free while the outer wrapper manages `write_spare_u8`.
+/// Returns `(hit_eob, broken)`.
+@inline(never)
+@overflow(wrap)
+priv fn deflate_fast_loop(
+    mut w: std.bytes.SpareWriter,
+    chunk: [u8],
+    mut pos_out: u64,
+    lit_tbl: [u32],
+    dist_tbl: [u32],
+    win_view: [u8],
+    win_pos: u64,
+    max_window: u64,
+    mut bits_out: u64,
+    mut count_out: u64,
+    mut total_out: u64,
+) -> (bool, bool) {
+    let chunk_len = chunk.len()
+    if lit_tbl.len() < DEFLATE_ROOT_SIZE { return (false, true) }
+    let has_dist = dist_tbl.len() >= DEFLATE_ROOT_SIZE
+    let pos = pos_out
+    let bits = bits_out
+    let count = count_out
+    let total = total_out
+    let hit_eob = false
+    let broken = false
+    while pos + 8 <= chunk_len && w.remaining() >= 266 {
+        if count <= 32 {
+            bits |= std.bytes.load_u32_le(chunk, pos).to_u64() << count
+            pos += 4
+            count += 32
+        }
+        let e = lit_tbl[bits & DEFLATE_ROOT_MASK]
+        if e < 4096 {
+            let len = (e & 15).to_u64()
+            bits >>= len
+            count -= len
+            w.push((e >> 4).to_u8())
+            total += 1
+            continue
+        }
+        let sym: u64 = if (e & 0x8000_0000u32) == 0 {
+            if e == DEFLATE_INVALID { broken = true; break }
+            let len = (e & 15).to_u64()
+            bits >>= len
+            count -= len
+            (e >> 4).to_u64()
+        } else {
+            let sb = (e & 15).to_u64()
+            let off = ((e >> 4) & 0x07ff_ffff).to_u64()
+            let se = lit_tbl[off + ((bits >> DEFLATE_ROOT_BITS) & ((1u64 << sb) - 1))]
+            if se == DEFLATE_INVALID { broken = true; break }
+            let total_len = DEFLATE_ROOT_BITS + (se & 15).to_u64()
+            bits >>= total_len
+            count -= total_len
+            (se >> 4).to_u64()
+        }
+        if sym < 256 {
+            w.push(sym.to_u8())
+            total += 1
+            continue
+        }
+        if sym == 256 {
+            hit_eob = true
+            break
+        }
+        if sym > 285 { broken = true; break }
+        let lidx = sym - 257
+        let lextra = std.compress.deflate.LENGTH_EXTRA[lidx].to_u64()
+        let match_len = std.compress.deflate.LENGTH_BASE[lidx].to_u64()
+        if lextra > 0 {
+            match_len += bits & ((1u64 << lextra) - 1)
+            bits >>= lextra
+            count -= lextra
+        }
+        if count <= 32 {
+            bits |= std.bytes.load_u32_le(chunk, pos).to_u64() << count
+            pos += 4
+            count += 32
+        }
+        if !has_dist { broken = true; break }
+        let de = dist_tbl[bits & DEFLATE_ROOT_MASK]
+        let dsym: u64 = if (de & 0x8000_0000u32) == 0 {
+            if de == DEFLATE_INVALID { broken = true; break }
+            let dlen = (de & 15).to_u64()
+            bits >>= dlen
+            count -= dlen
+            (de >> 4).to_u64()
+        } else {
+            let sb = (de & 15).to_u64()
+            let off = ((de >> 4) & 0x07ff_ffff).to_u64()
+            let dse = dist_tbl[off + ((bits >> DEFLATE_ROOT_BITS) & ((1u64 << sb) - 1))]
+            if dse == DEFLATE_INVALID { broken = true; break }
+            let total_len = DEFLATE_ROOT_BITS + (dse & 15).to_u64()
+            bits >>= total_len
+            count -= total_len
+            (dse >> 4).to_u64()
+        }
+        if dsym >= 30 { broken = true; break }
+        let dextra = std.compress.deflate.DIST_EXTRA[dsym].to_u64()
+        let dist = std.compress.deflate.DIST_BASE[dsym].to_u64()
+        if dextra > 0 {
+            dist += bits & ((1u64 << dextra) - 1)
+            bits >>= dextra
+            count -= dextra
+        }
+        if dist == 0 || dist > total || dist > max_window { broken = true; break }
+        if dist <= w.written_len() {
+            w.copy_within(dist, match_len)
+        } else {
+            if !deflate_copy_from_win(mut w, win_view, win_pos, dist, match_len) {
+                broken = true
+                break
+            }
+        }
+        total += match_len
+    }
+    pos_out = pos
+    bits_out = bits
+    count_out = count
+    total_out = total
+    (hit_eob, broken)
+}
+
+/// Fast path wrapper for `.LitLen`: runs while `>= 8` input bytes and `>= 266` output bytes remain
+/// (enough for any literal or max-length 258-byte match without partial splits).
+/// Writes directly into `out`'s spare capacity and syncs `d.win` once on exit (deferred under `single_buf`).
+priv fn deflate_fast_litlen(
+    mut d: DeflateDecoder,
+    chunk: [u8],
+    mut pos: u64,
+    room: u64,
+    single_buf: bool,
+    mut out: Vec<u8>,
+) fails { DecodeError } {
+    let lit_tbl = d.lit_huff.tbl.view_of()
+    let dist_tbl = d.dist_huff.tbl.view_of()
+    if lit_tbl.len() < DEFLATE_ROOT_SIZE { fail .Broken }
+    let win_view = d.win.view_of()
+    let win_pos = d.win_pos
+    let max_window = d.max_window
+    let bits = d.bits.buf
+    let count = d.bits.count
+    let total = d.total
+    let hit_eob = false
+    let broken = false
+
+    let est = std.num.max(4096u64, (chunk.len() - pos) * 4)
+    let batch = std.num.min(room, std.num.min(est, 65_536))
+    let fast_start = out.len()
+
+    let _ = out.write_spare_u8(batch) { w =>
+        let (eob, err) = deflate_fast_loop(
+            mut w, chunk, mut pos, lit_tbl, dist_tbl, win_view, win_pos, max_window,
+            mut bits, mut count, mut total,
+        )
+        hit_eob = eob
+        broken = err
+    }
+    if broken {
+        out.truncate(fast_start)
+        fail .Broken
+    }
+
+    d.bits = BitBuf { buf: bits, count }
+    d.total = total
+    if hit_eob {
+        if d.last_block {
+            bitbuf_align_drop(mut d.bits)
+            d.phase = if d.is_zlib { .Trailer } else { .Done }
+        } else {
+            d.phase = .BlockHeader
+        }
+    }
+    if !single_buf && !(d.phase is .Done | .Trailer) && out.len() > fast_start {
+        deflate_win_append(mut d, out.view_of()[fast_start..out.len()])
+    }
+}
+
+/// Feeds `chunk` while appending at most `max_step_out` decoded bytes to `out` (`0` = uncapped).
+/// Returns `(input_bytes_consumed, output_bytes_appended)`.
+@overflow(wrap)
+priv fn deflate_push_bounded(mut d: DeflateDecoder, chunk: [u8], max_step_out: u64, mut out: Vec<u8>) -> (u64, u64) fails { DecodeError } {
+    let budget = if max_step_out == 0 { std.u64.MAX } else { max_step_out }
+    let orig_out = out.len()
+    let adler_from = orig_out
+    let pos: u64 = 0
+    // When no output existed before this call, `out[orig_out..]` holds the entire stream history
+    // contiguously, so we defer allocating/filling `d.win` unless we return before `.Done`.
+    let single_buf = d.total == 0
+
+    let res: Result<(), DecodeError> = try {
+        loop {
+            let made = out.len() - orig_out
+            match d.phase {
+                .Header => {
+                    while d.hdr_len < 2 && pos < chunk.len() {
+                        d.hdr[d.hdr_len.to_u64()] = chunk[pos]
+                        d.hdr_len += 1
+                        pos += 1
+                    }
+                    if d.hdr_len < 2 { break }
+                    let b0 = d.hdr[0]
+                    let b1 = d.hdr[1]
+                    if deflate_is_zlib_header(b0, b1) {
+                        d.is_zlib = true
+                        d.max_window = 1u64 << ((b0 >> 4).to_u64() + 8)
+                        d.phase = .BlockHeader
+                    } else if d.mode is .Zlib {
+                        fail .Broken
+                    } else {
+                        d.is_zlib = false
+                        d.max_window = DEFLATE_WINDOW
+                        d.bits = BitBuf { buf: b0.to_u64() | (b1.to_u64() << 8), count: 16 }
+                        d.phase = .BlockHeader
+                    }
+                }
+                .BlockHeader => {
+                    let .Some(hdr) = bitbuf_take(mut d.bits, chunk, mut pos, 3) else { break }
+                    d.last_block = (hdr & 1) != 0
+                    let btype = hdr >> 1
+                    if btype == 0 {
+                        bitbuf_align_drop(mut d.bits)
+                        d.phase = .StoredLen
+                    } else if btype == 1 {
+                        // An empty fixed block is 10 bits, so building these for each would let a
+                        // small body cost a lot.
+                        if !d.fixed_huffs {
+                            fill_fixed_huffs(mut d.lit_huff, mut d.dist_huff)
+                            d.fixed_huffs = true
+                        }
+                        d.phase = .LitLen
+                    } else if btype == 2 {
+                        d.phase = .DynCounts
+                    } else {
+                        fail .Broken
+                    }
+                }
+                .StoredLen => {
+                    let .Some(word) = bitbuf_take(mut d.bits, chunk, mut pos, 32) else { break }
+                    let len = word & 0xffff
+                    let nlen = (word >> 16) & 0xffff
+                    if (len ^ 0xffff) != nlen { fail .Broken }
+                    d.stored_rem = len
+                    if len == 0 {
+                        d.phase = if d.last_block {
+                            if d.is_zlib { .Trailer } else { .Done }
+                        } else {
+                            .BlockHeader
+                        }
+                    } else {
+                        d.phase = .StoredData
+                    }
+                }
+                .StoredData => {
+                    if made >= budget { break }
+                    let room = budget - made
+                    let mut_room = room
+                    while d.stored_rem > 0 && mut_room > 0 && d.bits.count >= 8 {
+                        let b = (d.bits.buf & 0xff).to_u8()
+                        d.bits.buf >>= 8
+                        d.bits.count -= 8
+                        deflate_emit_byte(mut d, b, single_buf, mut out)
+                        d.stored_rem -= 1
+                        mut_room -= 1
+                    }
+                    if d.stored_rem > 0 && mut_room > 0 && pos < chunk.len() {
+                        let take = std.num.min(std.num.min(d.stored_rem, mut_room), chunk.len() - pos)
+                        let slice = chunk[pos..pos + take]
+                        vec_push_bytes(mut out, slice)
+                        d.total += take
+                        d.stored_rem -= take
+                        pos += take
+                        if !single_buf && !(d.stored_rem == 0 && d.last_block) {
+                            deflate_win_append(mut d, slice)
+                        }
+                    }
+                    if d.stored_rem == 0 {
+                        d.phase = if d.last_block {
+                            if d.is_zlib { .Trailer } else { .Done }
+                        } else {
+                            .BlockHeader
+                        }
+                    } else if out.len() - orig_out >= budget || pos >= chunk.len() {
+                        break
+                    }
+                }
+                .DynCounts => {
+                    let .Some(v) = bitbuf_take(mut d.bits, chunk, mut pos, 14) else { break }
+                    d.hlit = (v & 31) + 257
+                    d.hdist = ((v >> 5) & 31) + 1
+                    d.hclen = ((v >> 10) & 15) + 4
+                    if d.hlit > 286 || d.hdist > 30 { fail .Broken }
+                    d.cl_lens = [0u8; 19]
+                    d.cl_idx = 0
+                    d.phase = .DynClLens
+                }
+                .DynClLens => {
+                    while d.cl_idx < d.hclen {
+                        let .Some(v) = bitbuf_take(mut d.bits, chunk, mut pos, 3) else { break }
+                        d.cl_lens[std.compress.deflate.CL_ORDER[d.cl_idx].to_u64()] = v.to_u8()
+                        d.cl_idx += 1
+                    }
+                    if d.cl_idx < d.hclen { break }
+                    build_deflate_cl_huff(d.cl_lens, mut d.cl_tbl)?
+                    d.dyn_len = 0
+                    d.phase = .DynLens
+                }
+                .DynLens => {
+                    let total_syms = d.hlit + d.hdist
+                    let need_more = false
+                    while d.dyn_len < total_syms {
+                        let .Some(sym) = deflate_cl_decode(d.cl_tbl, mut d.bits, chunk, mut pos)? else {
+                            need_more = true
+                            break
+                        }
+                        if sym < 16 {
+                            d.dyn_lens[d.dyn_len] = sym.to_u8()
+                            d.dyn_len += 1
+                        } else if sym <= 18 {
+                            if sym == 16 && d.dyn_len == 0 { fail .Broken }
+                            let (nbits, base, val): (u64, u64, u8) = if sym == 16 {
+                                (2, 3, d.dyn_lens[d.dyn_len - 1])
+                            } else if sym == 17 {
+                                (3, 3, 0)
+                            } else {
+                                (7, 11, 0)
+                            }
+                            let .Some(extra) = bitbuf_take(mut d.bits, chunk, mut pos, nbits) else {
+                                d.phase = .DynLensExtra { sym }
+                                need_more = true
+                                break
+                            }
+                            let rep = base + extra
+                            if d.dyn_len + rep > total_syms { fail .Broken }
+                            for _ in 0u64..rep {
+                                d.dyn_lens[d.dyn_len] = val
+                                d.dyn_len += 1
+                            }
+                        } else {
+                            fail .Broken
+                        }
+                    }
+                    if need_more { break }
+                    if d.dyn_lens[256] == 0 { fail .Broken }
+                    d.fixed_huffs = false
+                    build_deflate_huff_into(d.dyn_lens[0..d.hlit], .LitLen, mut d.lit_huff)?
+                    build_deflate_huff_into(d.dyn_lens[d.hlit..total_syms], .Distances, mut d.dist_huff)?
+                    d.phase = .LitLen
+                }
+                .DynLensExtra { sym } => {
+                    let (nbits, base, val): (u64, u64, u8) = if sym == 16 {
+                        (2, 3, d.dyn_lens[d.dyn_len - 1])
+                    } else if sym == 17 {
+                        (3, 3, 0)
+                    } else {
+                        (7, 11, 0)
+                    }
+                    let .Some(extra) = bitbuf_take(mut d.bits, chunk, mut pos, nbits) else { break }
+                    let rep = base + extra
+                    if d.dyn_len + rep > d.hlit + d.hdist { fail .Broken }
+                    for _ in 0u64..rep {
+                        d.dyn_lens[d.dyn_len] = val
+                        d.dyn_len += 1
+                    }
+                    d.phase = .DynLens
+                }
+                .LitLen => {
+                    if made >= budget { break }
+                    let room = budget - made
+                    if pos + 8 <= chunk.len() && room >= 266 {
+                        // Fast EOB check avoids fast-loop setup on streams of empty blocks.
+                        if d.bits.count >= DEFLATE_ROOT_BITS && d.lit_huff.tbl.len() >= DEFLATE_ROOT_SIZE {
+                            let e0 = d.lit_huff.tbl[d.bits.buf & DEFLATE_ROOT_MASK]
+                            if (e0 >> 4) == 256 && (e0 & 0x8000_0000u32) == 0 {
+                                let len = (e0 & 15).to_u64()
+                                d.bits.buf >>= len
+                                d.bits.count -= len
+                                if d.last_block {
+                                    bitbuf_align_drop(mut d.bits)
+                                    d.phase = if d.is_zlib { .Trailer } else { .Done }
+                                } else {
+                                    d.phase = .BlockHeader
+                                }
+                                continue
+                            }
+                        }
+                        if single_buf && out.len() > orig_out {
+                            deflate_win_append(mut d, out.view_of()[orig_out..out.len()])
+                            single_buf = false
+                        }
+                        deflate_fast_litlen(mut d, chunk, mut pos, room, single_buf, mut out)?
+                        continue
+                    }
+                    let .Some(sym) = deflate_huff_decode(d.lit_huff, mut d.bits, chunk, mut pos)? else { break }
+                    if sym < 256 {
+                        deflate_emit_byte(mut d, sym.to_u8(), single_buf, mut out)
+                    } else if sym == 256 {
+                        if d.last_block {
+                            bitbuf_align_drop(mut d.bits)
+                            d.phase = if d.is_zlib { .Trailer } else { .Done }
+                        } else {
+                            d.phase = .BlockHeader
+                        }
+                    } else if sym <= 285 {
+                        let idx = (sym - 257).to_u64()
+                        let base = std.compress.deflate.LENGTH_BASE[idx]
+                        let extra = std.compress.deflate.LENGTH_EXTRA[idx]
+                        if extra == 0 {
+                            d.phase = .Dist { length: base }
+                        } else {
+                            d.phase = .LenExtra { base, extra }
+                        }
+                    } else {
+                        fail .Broken
+                    }
+                }
+                .LenExtra { base, extra } => {
+                    let .Some(v) = bitbuf_take(mut d.bits, chunk, mut pos, extra.to_u64()) else { break }
+                    d.phase = .Dist { length: base + v.to_u16() }
+                }
+                .Dist { length } => {
+                    let .Some(dsym) = deflate_huff_decode(d.dist_huff, mut d.bits, chunk, mut pos)? else { break }
+                    if dsym >= 30 { fail .Broken }
+                    let idx = dsym.to_u64()
+                    let base = std.compress.deflate.DIST_BASE[idx]
+                    let extra = std.compress.deflate.DIST_EXTRA[idx]
+                    if extra == 0 {
+                        let dist = base.to_u64()
+                        if dist == 0 || dist > d.total || dist > d.max_window { fail .Broken }
+                        d.phase = .CopyMatch { dist: base, rem: length }
+                    } else {
+                        d.phase = .DistExtra { length, base, extra }
+                    }
+                }
+                .DistExtra { length, base, extra } => {
+                    let .Some(v) = bitbuf_take(mut d.bits, chunk, mut pos, extra.to_u64()) else { break }
+                    let dist = base.to_u64() + v
+                    if dist == 0 || dist > d.total || dist > d.max_window { fail .Broken }
+                    d.phase = .CopyMatch { dist: dist.to_u16(), rem: length }
+                }
+                .CopyMatch { dist, rem } => {
+                    if made >= budget { break }
+                    let take = std.num.min(rem.to_u64(), budget - made)
+                    let dist_u = dist.to_u64()
+                    if single_buf {
+                        for _ in 0u64..take {
+                            let b = out[out.len() - dist_u]
+                            out.push(b)
+                        }
+                    } else {
+                        for _ in 0u64..take {
+                            let src_idx = (d.win_pos + DEFLATE_WINDOW - dist_u) & DEFLATE_WINDOW_MASK
+                            let b = d.win[src_idx]
+                            d.win[d.win_pos] = b
+                            d.win_pos = (d.win_pos + 1) & DEFLATE_WINDOW_MASK
+                            out.push(b)
+                        }
+                    }
+                    d.total += take
+                    let left = rem - take.to_u16()
+                    if left == 0 { d.phase = .LitLen } else { d.phase = .CopyMatch { dist, rem: left } }
+                }
+                .Trailer => {
+                    while d.trailer_len < 4 {
+                        let .Some(b) = bitbuf_take(mut d.bits, chunk, mut pos, 8) else { break }
+                        d.trailer_buf[d.trailer_len.to_u64()] = b.to_u8()
+                        d.trailer_len += 1
+                    }
+                    if d.trailer_len < 4 { break }
+                    // Update Adler-32 with anything produced earlier in this call before verifying.
+                    if out.len() > adler_from {
+                        d.adler = std.compress.deflate.adler32_from(d.adler, out.view_of()[adler_from..out.len()])
+                        adler_from = out.len()
+                    }
+                    let want = (d.trailer_buf[0].to_u32() << 24)
+                        | (d.trailer_buf[1].to_u32() << 16)
+                        | (d.trailer_buf[2].to_u32() << 8)
+                        | d.trailer_buf[3].to_u32()
+                    if d.adler != want { fail .Broken }
+                    d.phase = .Done
+                }
+                .Done => {
+                    if d.bits.count > 0 || pos < chunk.len() { fail .Broken }
+                    break
+                }
+            }
+        }
+    }
+
+    if single_buf && !(d.phase is .Done | .Trailer) && out.len() > orig_out {
+        deflate_win_append(mut d, out.view_of()[orig_out..out.len()])
+    }
+    if d.is_zlib && out.len() > adler_from {
+        d.adler = std.compress.deflate.adler32_from(d.adler, out.view_of()[adler_from..out.len()])
+    }
+    res?
+    (pos, out.len() - orig_out)
+}
+
+/// Finishes the DEFLATE/zlib stream after wire EOF, refusing truncated streams.
+priv fn deflate_finish(mut d: DeflateDecoder, max_step_out: u64, mut out: Vec<u8>) -> (u64, bool) fails { DecodeError } {
+    if d.phase is .Done { return (0, true) }
+    let (_, made) = deflate_push_bounded(mut d, b"", max_step_out, mut out)?
+    if d.phase is .Done { return (made, true) }
+    if made > 0 { return (made, false) }
+    fail .Broken
+}

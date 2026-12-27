@@ -1,0 +1,567 @@
+/// NIST P-521 (secp521r1, FIPS 186-5 / SEC 2 §2.6.1) ECDH: scalar derivation, uncompressed public
+/// key generation, point validation, and 66-byte x-coordinate shared secret.
+///
+/// UNAUDITED. Constant-time with respect to the private scalar `d`:
+/// - Field arithmetic modulo the Mersenne prime `p = 2^521 - 1` uses 9 unsigned limbs (8x58 + 57
+///   bits) with fixed straight-line carry propagation and no data-dependent branches.
+/// - Point arithmetic uses Renes-Costello-Batina complete projective formulas for `a = -3`
+///   (ePrint 2015/1060, Algorithms 4 and 6), which handle infinity, doubling, and negation without
+///   exceptional branches.
+/// - Scalar multiplication uses a 4-bit fixed window whose 16-entry table is scanned in full on
+///   every nibble via `std.crypto.ct_is_zero_u64`, `ct_mask_u64`, and `ct_pick_u64` (no
+///   secret-dependent branches or array indexing). Secret buffers are wiped with `volatile_zero`.
+/// Tests: kem/p521_tests.blood (NIST CAVP, Wycheproof, OpenSSL 3.5).
+namespace bloody_impersonate
+
+pub const P521_SCALAR_LEN: u64 = 66
+pub const P521_PUBLIC_LEN: u64 = 133
+pub const P521_SHARED_LEN: u64 = 66
+
+/// A peer's P-521 public key is malformed, the point at infinity, or not on the curve.
+@derive(Copy, Eq, Show)
+pub struct BadP521Point {}
+
+priv const P521_M58: u64 = 0x03ffffffffffffffu64
+priv const P521_M57: u64 = 0x01ffffffffffffffu64
+
+/// Curve parameter `b` (SEC 2 §2.6.1) in 9 limbs (radix 2^58).
+priv const P521_B: [u64; 9] = [
+    0x3451fd46b503f00u64, 0x0f7e20f4b0d3c7bu64, 0x00bd3bb1bf07357u64,
+    0x147b1fa4dec594bu64, 0x18ef109e1561939u64, 0x26cc57cee2d2264u64,
+    0x0540eea2da725b9u64, 0x2687e4a688682dau64, 0x051953eb9618e1cu64,
+]
+
+/// Base point `G = (Gx, Gy)` in 9 limbs (radix 2^58).
+priv const P521_GX: [u64; 9] = [
+    0x17e7e31c2e5bd66u64, 0x22cf0615a90a6feu64, 0x0127a2ffa8de334u64,
+    0x1dfbf9d64a3f877u64, 0x06b4d3dbaa14b5eu64, 0x14fed487e0a2bd8u64,
+    0x15b4429c6481390u64, 0x3a73678fb2d988eu64, 0x0c6858e06b70404u64,
+]
+priv const P521_GY: [u64; 9] = [
+    0x0be94769fd16650u64, 0x31c21a89cb09022u64, 0x39013fad0761353u64,
+    0x2657bd099031542u64, 0x3273e662c97ee72u64, 0x1e6d11a05ebef45u64,
+    0x3d1bd998f544495u64, 0x3001172297ed0b1u64, 0x11839296a789a3bu64,
+]
+
+/// Group order `n` in little-endian 64-bit limbs (top limb holds bits 512..520).
+priv const P521_N: [u64; 9] = [
+    0xbb6fb71e91386409u64, 0x3bb5c9b8899c47aeu64, 0x7fcc0148f709a5d0u64,
+    0x51868783bf2f966bu64, 0xfffffffffffffffau64, 0xffffffffffffffffu64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x00000000000001ffu64,
+]
+
+priv const P521_ZERO: [u64; 9] = [0; 9]
+priv const P521_ONE: [u64; 9] = [1, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Homogeneous projective point `(X : Y : Z)` representing `(X/Z, Y/Z)`; infinity is `(0 : 1 : 0)`.
+/// Kept non-`Copy` (216 B) so secret accumulators are not copied implicitly.
+priv struct P521Pt { priv x: [u64; 9], priv y: [u64; 9], priv z: [u64; 9] }
+
+priv fn p521_pt_inf() -> P521Pt { P521Pt { x: P521_ZERO, y: P521_ONE, z: P521_ZERO } }
+
+/// `acc += a * b` without overflow (all P-521 column sums stay below `2^120`).
+@inline(always)
+priv fn p521_mac(acc: std.u64.Wide, a: u64, b: u64) -> std.u64.Wide {
+    let p = a.mul_wide(b)
+    let (lo, c) = std.u64.carrying_add(acc.lo, p.lo, false)
+    let (hi, _) = std.u64.carrying_add(acc.hi, p.hi, c)
+    std.u64.Wide { hi, lo }
+}
+
+/// `a + b mod p` keeping limbs in `[0, p]` (`l0..l7 <= M58`, `l8 <= M57`).
+@inline(always) @overflow(wrap)
+priv fn p521_fe_add(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let t0 = a[0] + b[0]; let l0 = t0 & P521_M58; let c = t0 >> 58
+    let t1 = a[1] + b[1] + c; let l1 = t1 & P521_M58; c = t1 >> 58
+    let t2 = a[2] + b[2] + c; let l2 = t2 & P521_M58; c = t2 >> 58
+    let t3 = a[3] + b[3] + c; let l3 = t3 & P521_M58; c = t3 >> 58
+    let t4 = a[4] + b[4] + c; let l4 = t4 & P521_M58; c = t4 >> 58
+    let t5 = a[5] + b[5] + c; let l5 = t5 & P521_M58; c = t5 >> 58
+    let t6 = a[6] + b[6] + c; let l6 = t6 & P521_M58; c = t6 >> 58
+    let t7 = a[7] + b[7] + c; let l7 = t7 & P521_M58; c = t7 >> 58
+    let t8 = a[8] + b[8] + c; let l8 = t8 & P521_M57; c = t8 >> 57
+    // Second pass folds the single bit `c` into `[0, p]` with no further carry out of `l8`.
+    let u0 = l0 + c; l0 = u0 & P521_M58; c = u0 >> 58
+    let u1 = l1 + c; l1 = u1 & P521_M58; c = u1 >> 58
+    let u2 = l2 + c; l2 = u2 & P521_M58; c = u2 >> 58
+    let u3 = l3 + c; l3 = u3 & P521_M58; c = u3 >> 58
+    let u4 = l4 + c; l4 = u4 & P521_M58; c = u4 >> 58
+    let u5 = l5 + c; l5 = u5 & P521_M58; c = u5 >> 58
+    let u6 = l6 + c; l6 = u6 & P521_M58; c = u6 >> 58
+    let u7 = l7 + c; l7 = u7 & P521_M58; c = u7 >> 58
+    l8 = l8 + c
+    [l0, l1, l2, l3, l4, l5, l6, l7, l8]
+}
+
+/// `p - a` in `[0, p]`, which equals `-a mod p` with no borrows.
+@inline(always) @overflow(wrap)
+priv fn p521_fe_neg(a: [u64; 9]) -> [u64; 9] {
+    [
+        P521_M58 - a[0], P521_M58 - a[1], P521_M58 - a[2],
+        P521_M58 - a[3], P521_M58 - a[4], P521_M58 - a[5],
+        P521_M58 - a[6], P521_M58 - a[7], P521_M57 - a[8],
+    ]
+}
+
+/// `a - b mod p` in `[0, p]`.
+@inline(always) @overflow(wrap)
+priv fn p521_fe_sub(a: [u64; 9], b: [u64; 9]) -> [u64; 9] { p521_fe_add(a, p521_fe_neg(b)) }
+
+/// Finishes reduction after column 8's wrap carry `carry < 2^63` into `[0, p]`.
+@inline(always) @overflow(wrap)
+priv fn p521_fe_fold(r0: u64, r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, r6: u64, r7: u64, r8: u64, carry: u64) -> [u64; 9] {
+    let t0 = r0 + carry; let l0 = t0 & P521_M58; let c = t0 >> 58
+    let t1 = r1 + c; let l1 = t1 & P521_M58; c = t1 >> 58
+    let t2 = r2 + c; let l2 = t2 & P521_M58; c = t2 >> 58
+    let t3 = r3 + c; let l3 = t3 & P521_M58; c = t3 >> 58
+    let t4 = r4 + c; let l4 = t4 & P521_M58; c = t4 >> 58
+    let t5 = r5 + c; let l5 = t5 & P521_M58; c = t5 >> 58
+    let t6 = r6 + c; let l6 = t6 & P521_M58; c = t6 >> 58
+    let t7 = r7 + c; let l7 = t7 & P521_M58; c = t7 >> 58
+    let t8 = r8 + c; let l8 = t8 & P521_M57; c = t8 >> 57
+    // If `c == 1`, `r + carry - 2^521 < 2^63`, so `l1 < 32` and this cannot carry past `l1`.
+    let u0 = l0 + c
+    [u0 & P521_M58, l1 + (u0 >> 58), l2, l3, l4, l5, l6, l7, l8]
+}
+
+/// `a * b mod p` in `[0, p]`. Uses `2^(58*9) = 2 * 2^521 == 2 (mod p)`.
+priv fn p521_fe_mul(a: [u64; 9], b: [u64; 9]) -> [u64; 9] {
+    let a0 = a[0]; let a1 = a[1]; let a2 = a[2]; let a3 = a[3]; let a4 = a[4]
+    let a5 = a[5]; let a6 = a[6]; let a7 = a[7]; let a8 = a[8]
+    let b0 = b[0]; let b1 = b[1]; let b2 = b[2]; let b3 = b[3]; let b4 = b[4]
+    let b5 = b[5]; let b6 = b[6]; let b7 = b[7]; let b8 = b[8]
+    let d1 = b1 << 1; let d2 = b2 << 1; let d3 = b3 << 1; let d4 = b4 << 1
+    let d5 = b5 << 1; let d6 = b6 << 1; let d7 = b7 << 1; let d8 = b8 << 1
+
+    let acc = p521_mac(std.u64.Wide { hi: 0, lo: 0 }, a0, b0)
+    acc = p521_mac(acc, a1, d8); acc = p521_mac(acc, a2, d7)
+    acc = p521_mac(acc, a3, d6); acc = p521_mac(acc, a4, d5)
+    acc = p521_mac(acc, a5, d4); acc = p521_mac(acc, a6, d3)
+    acc = p521_mac(acc, a7, d2); acc = p521_mac(acc, a8, d1)
+    let r0 = acc.lo & P521_M58; let carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, a0, b1); acc = p521_mac(acc, a1, b0)
+    acc = p521_mac(acc, a2, d8); acc = p521_mac(acc, a3, d7)
+    acc = p521_mac(acc, a4, d6); acc = p521_mac(acc, a5, d5)
+    acc = p521_mac(acc, a6, d4); acc = p521_mac(acc, a7, d3)
+    acc = p521_mac(acc, a8, d2)
+    let r1 = acc.lo & P521_M58; carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, a0, b2); acc = p521_mac(acc, a1, b1)
+    acc = p521_mac(acc, a2, b0); acc = p521_mac(acc, a3, d8)
+    acc = p521_mac(acc, a4, d7); acc = p521_mac(acc, a5, d6)
+    acc = p521_mac(acc, a6, d5); acc = p521_mac(acc, a7, d4)
+    acc = p521_mac(acc, a8, d3)
+    let r2 = acc.lo & P521_M58; carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, a0, b3); acc = p521_mac(acc, a1, b2)
+    acc = p521_mac(acc, a2, b1); acc = p521_mac(acc, a3, b0)
+    acc = p521_mac(acc, a4, d8); acc = p521_mac(acc, a5, d7)
+    acc = p521_mac(acc, a6, d6); acc = p521_mac(acc, a7, d5)
+    acc = p521_mac(acc, a8, d4)
+    let r3 = acc.lo & P521_M58; carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, a0, b4); acc = p521_mac(acc, a1, b3)
+    acc = p521_mac(acc, a2, b2); acc = p521_mac(acc, a3, b1)
+    acc = p521_mac(acc, a4, b0); acc = p521_mac(acc, a5, d8)
+    acc = p521_mac(acc, a6, d7); acc = p521_mac(acc, a7, d6)
+    acc = p521_mac(acc, a8, d5)
+    let r4 = acc.lo & P521_M58; carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, a0, b5); acc = p521_mac(acc, a1, b4)
+    acc = p521_mac(acc, a2, b3); acc = p521_mac(acc, a3, b2)
+    acc = p521_mac(acc, a4, b1); acc = p521_mac(acc, a5, b0)
+    acc = p521_mac(acc, a6, d8); acc = p521_mac(acc, a7, d7)
+    acc = p521_mac(acc, a8, d6)
+    let r5 = acc.lo & P521_M58; carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, a0, b6); acc = p521_mac(acc, a1, b5)
+    acc = p521_mac(acc, a2, b4); acc = p521_mac(acc, a3, b3)
+    acc = p521_mac(acc, a4, b2); acc = p521_mac(acc, a5, b1)
+    acc = p521_mac(acc, a6, b0); acc = p521_mac(acc, a7, d8)
+    acc = p521_mac(acc, a8, d7)
+    let r6 = acc.lo & P521_M58; carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, a0, b7); acc = p521_mac(acc, a1, b6)
+    acc = p521_mac(acc, a2, b5); acc = p521_mac(acc, a3, b4)
+    acc = p521_mac(acc, a4, b3); acc = p521_mac(acc, a5, b2)
+    acc = p521_mac(acc, a6, b1); acc = p521_mac(acc, a7, b0)
+    acc = p521_mac(acc, a8, d8)
+    let r7 = acc.lo & P521_M58; carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, a0, b8); acc = p521_mac(acc, a1, b7)
+    acc = p521_mac(acc, a2, b6); acc = p521_mac(acc, a3, b5)
+    acc = p521_mac(acc, a4, b4); acc = p521_mac(acc, a5, b3)
+    acc = p521_mac(acc, a6, b2); acc = p521_mac(acc, a7, b1)
+    acc = p521_mac(acc, a8, b0)
+    let r8 = acc.lo & P521_M57; carry = (acc.lo >> 57) | (acc.hi << 7)
+
+    p521_fe_fold(r0, r1, r2, r3, r4, r5, r6, r7, r8, carry)
+}
+
+/// `a^2 mod p` in `[0, p]` (45 `mul_wide`s).
+priv fn p521_fe_sq(a: [u64; 9]) -> [u64; 9] {
+    let a0 = a[0]; let a1 = a[1]; let a2 = a[2]; let a3 = a[3]; let a4 = a[4]
+    let a5 = a[5]; let a6 = a[6]; let a7 = a[7]; let a8 = a[8]
+    let d0 = a0 << 1; let d1 = a1 << 1; let d2 = a2 << 1; let d3 = a3 << 1
+    let d5 = a5 << 1; let d6 = a6 << 1; let d7 = a7 << 1; let d8 = a8 << 1
+    let q1 = a1 << 2; let q2 = a2 << 2; let q3 = a3 << 2; let q4 = a4 << 2
+    let q5 = a5 << 2; let q6 = a6 << 2; let q7 = a7 << 2
+
+    let acc = p521_mac(std.u64.Wide { hi: 0, lo: 0 }, a0, a0)
+    acc = p521_mac(acc, q1, a8); acc = p521_mac(acc, q2, a7)
+    acc = p521_mac(acc, q3, a6); acc = p521_mac(acc, q4, a5)
+    let r0 = acc.lo & P521_M58; let carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, d0, a1); acc = p521_mac(acc, q2, a8)
+    acc = p521_mac(acc, q3, a7); acc = p521_mac(acc, q4, a6)
+    acc = p521_mac(acc, d5, a5)
+    let r1 = acc.lo & P521_M58; carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, d0, a2); acc = p521_mac(acc, a1, a1)
+    acc = p521_mac(acc, q3, a8); acc = p521_mac(acc, q4, a7)
+    acc = p521_mac(acc, q5, a6)
+    let r2 = acc.lo & P521_M58; carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, d0, a3); acc = p521_mac(acc, d1, a2)
+    acc = p521_mac(acc, q4, a8); acc = p521_mac(acc, q5, a7)
+    acc = p521_mac(acc, d6, a6)
+    let r3 = acc.lo & P521_M58; carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, d0, a4); acc = p521_mac(acc, d1, a3)
+    acc = p521_mac(acc, a2, a2); acc = p521_mac(acc, q5, a8)
+    acc = p521_mac(acc, q6, a7)
+    let r4 = acc.lo & P521_M58; carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, d0, a5); acc = p521_mac(acc, d1, a4)
+    acc = p521_mac(acc, d2, a3); acc = p521_mac(acc, q6, a8)
+    acc = p521_mac(acc, d7, a7)
+    let r5 = acc.lo & P521_M58; carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, d0, a6); acc = p521_mac(acc, d1, a5)
+    acc = p521_mac(acc, d2, a4); acc = p521_mac(acc, a3, a3)
+    acc = p521_mac(acc, q7, a8)
+    let r6 = acc.lo & P521_M58; carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, d0, a7); acc = p521_mac(acc, d1, a6)
+    acc = p521_mac(acc, d2, a5); acc = p521_mac(acc, d3, a4)
+    acc = p521_mac(acc, d8, a8)
+    let r7 = acc.lo & P521_M58; carry = (acc.lo >> 58) | (acc.hi << 6)
+
+    acc = p521_mac(std.u64.Wide { hi: 0, lo: carry }, d0, a8); acc = p521_mac(acc, d1, a7)
+    acc = p521_mac(acc, d2, a6); acc = p521_mac(acc, d3, a5)
+    acc = p521_mac(acc, a4, a4)
+    let r8 = acc.lo & P521_M57; carry = (acc.lo >> 57) | (acc.hi << 7)
+
+    p521_fe_fold(r0, r1, r2, r3, r4, r5, r6, r7, r8, carry)
+}
+
+priv fn p521_fe_sqn(x: [u64; 9], n: u64) -> [u64; 9] {
+    let r = x
+    for _ in 0u64..n { r = p521_fe_sq(r) }
+    r
+}
+
+/// `1 / x mod p` via `x^(p - 2) = x^(2^521 - 3)` (520 squarings, 13 multiplies).
+priv fn p521_fe_inv(x: [u64; 9]) -> [u64; 9] {
+    let f2 = p521_fe_mul(p521_fe_sq(x), x)
+    let f3 = p521_fe_mul(p521_fe_sq(f2), x)
+    let f6 = p521_fe_mul(p521_fe_sqn(f3, 3), f3)
+    let f7 = p521_fe_mul(p521_fe_sq(f6), x)
+    let f8 = p521_fe_mul(p521_fe_sq(f7), x)
+    let f16 = p521_fe_mul(p521_fe_sqn(f8, 8), f8)
+    let f32 = p521_fe_mul(p521_fe_sqn(f16, 16), f16)
+    let f64 = p521_fe_mul(p521_fe_sqn(f32, 32), f32)
+    let f128 = p521_fe_mul(p521_fe_sqn(f64, 64), f64)
+    let f256 = p521_fe_mul(p521_fe_sqn(f128, 128), f128)
+    let f512 = p521_fe_mul(p521_fe_sqn(f256, 256), f256)
+    let f519 = p521_fe_mul(p521_fe_sqn(f512, 7), f7)
+    let out = p521_fe_mul(p521_fe_sqn(f519, 2), x)
+    std.mem.volatile_zero_slice<u64>(mut f2); std.mem.volatile_zero_slice<u64>(mut f3)
+    std.mem.volatile_zero_slice<u64>(mut f6); std.mem.volatile_zero_slice<u64>(mut f7)
+    std.mem.volatile_zero_slice<u64>(mut f8); std.mem.volatile_zero_slice<u64>(mut f16)
+    std.mem.volatile_zero_slice<u64>(mut f32); std.mem.volatile_zero_slice<u64>(mut f64)
+    std.mem.volatile_zero_slice<u64>(mut f128); std.mem.volatile_zero_slice<u64>(mut f256)
+    std.mem.volatile_zero_slice<u64>(mut f512); std.mem.volatile_zero_slice<u64>(mut f519)
+    out
+}
+
+/// Maps `[0, p]` to `[0, p - 1]` (reduces `p` to `0`) in constant time.
+priv fn p521_fe_canon(a: [u64; 9]) -> [u64; 9] {
+    let diff = (a[0] ^ P521_M58) | (a[1] ^ P521_M58) | (a[2] ^ P521_M58) | (a[3] ^ P521_M58)
+        | (a[4] ^ P521_M58) | (a[5] ^ P521_M58) | (a[6] ^ P521_M58) | (a[7] ^ P521_M58) | (a[8] ^ P521_M57)
+    let keep = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(diff) ^ 1u64)
+    [
+        a[0] & keep, a[1] & keep, a[2] & keep, a[3] & keep, a[4] & keep,
+        a[5] & keep, a[6] & keep, a[7] & keep, a[8] & keep,
+    ]
+}
+
+/// Returns `1` iff `a == 0 (mod p)`, `0` otherwise, in constant time.
+priv fn p521_fe_is_zero(a: [u64; 9]) -> u64 {
+    let c = p521_fe_canon(a)
+    std.crypto.ct_is_zero_u64(c[0] | c[1] | c[2] | c[3] | c[4] | c[5] | c[6] | c[7] | c[8])
+}
+
+/// Decodes a 66-byte big-endian field element strictly in `[0, p - 1]`.
+priv fn p521_fe_from_bytes(src: [u8]) -> Option<[u64; 9]> requires src.len == 66 {
+    if (src[0] & 0xfe) != 0 { return .None }
+    let w0 = std.bytes.load_u64_be(src, 58)
+    let w1 = std.bytes.load_u64_be(src, 50)
+    let w2 = std.bytes.load_u64_be(src, 42)
+    let w3 = std.bytes.load_u64_be(src, 34)
+    let w4 = std.bytes.load_u64_be(src, 26)
+    let w5 = std.bytes.load_u64_be(src, 18)
+    let w6 = std.bytes.load_u64_be(src, 10)
+    let w7 = std.bytes.load_u64_be(src, 2)
+    let w8 = (src[0].to_u64() << 8) | src[1].to_u64()
+    let l: [u64; 9] = [
+        w0 & P521_M58,
+        ((w0 >> 58) | (w1 << 6)) & P521_M58,
+        ((w1 >> 52) | (w2 << 12)) & P521_M58,
+        ((w2 >> 46) | (w3 << 18)) & P521_M58,
+        ((w3 >> 40) | (w4 << 24)) & P521_M58,
+        ((w4 >> 34) | (w5 << 30)) & P521_M58,
+        ((w5 >> 28) | (w6 << 36)) & P521_M58,
+        ((w6 >> 22) | (w7 << 42)) & P521_M58,
+        (w7 >> 16) | (w8 << 48),
+    ]
+    // Reject `x == p` (the only 521-bit value >= p).
+    let diff = (l[0] ^ P521_M58) | (l[1] ^ P521_M58) | (l[2] ^ P521_M58) | (l[3] ^ P521_M58)
+        | (l[4] ^ P521_M58) | (l[5] ^ P521_M58) | (l[6] ^ P521_M58) | (l[7] ^ P521_M58) | (l[8] ^ P521_M57)
+    if diff == 0 { return .None }
+    .Some(l)
+}
+
+/// Encodes a field element as 66 canonical big-endian bytes.
+priv fn p521_fe_to_bytes(a: [u64; 9], mut out: [u8]) requires out.len == 66 {
+    let l = p521_fe_canon(a)
+    let w0 = l[0] | (l[1] << 58)
+    let w1 = (l[1] >> 6) | (l[2] << 52)
+    let w2 = (l[2] >> 12) | (l[3] << 46)
+    let w3 = (l[3] >> 18) | (l[4] << 40)
+    let w4 = (l[4] >> 24) | (l[5] << 34)
+    let w5 = (l[5] >> 30) | (l[6] << 28)
+    let w6 = (l[6] >> 36) | (l[7] << 22)
+    let w7 = (l[7] >> 42) | (l[8] << 16)
+    let w8 = l[8] >> 48
+    out[0] = (w8 >> 8).to_u8()
+    out[1] = (w8 & 0xff).to_u8()
+    std.bytes.store_u64_be_slice(mut out, 2, w7)
+    std.bytes.store_u64_be_slice(mut out, 10, w6)
+    std.bytes.store_u64_be_slice(mut out, 18, w5)
+    std.bytes.store_u64_be_slice(mut out, 26, w4)
+    std.bytes.store_u64_be_slice(mut out, 34, w3)
+    std.bytes.store_u64_be_slice(mut out, 42, w2)
+    std.bytes.store_u64_be_slice(mut out, 50, w1)
+    std.bytes.store_u64_be_slice(mut out, 58, w0)
+    std.mem.volatile_zero_slice<u64>(mut l)
+}
+
+/// Complete projective addition `p + q` for `a = -3` (Renes-Costello-Batina 2015, Algorithm 4).
+priv fn p521_pt_add(p: P521Pt, q: P521Pt) -> P521Pt {
+    let t0 = p521_fe_mul(p.x, q.x)
+    let t1 = p521_fe_mul(p.y, q.y)
+    let t2 = p521_fe_mul(p.z, q.z)
+    let t3 = p521_fe_mul(p521_fe_add(p.x, p.y), p521_fe_add(q.x, q.y))
+    let t4 = p521_fe_add(t0, t1)
+    t3 = p521_fe_sub(t3, t4)
+    t4 = p521_fe_add(p.y, p.z)
+    let x3 = p521_fe_add(q.y, q.z)
+    t4 = p521_fe_mul(t4, x3)
+    x3 = p521_fe_add(t1, t2)
+    t4 = p521_fe_sub(t4, x3)
+    x3 = p521_fe_add(p.x, p.z)
+    let y3 = p521_fe_add(q.x, q.z)
+    x3 = p521_fe_mul(x3, y3)
+    y3 = p521_fe_add(t0, t2)
+    y3 = p521_fe_sub(x3, y3)
+    let z3 = p521_fe_mul(P521_B, t2)
+    x3 = p521_fe_sub(y3, z3)
+    z3 = p521_fe_add(x3, x3)
+    x3 = p521_fe_add(x3, z3)
+    z3 = p521_fe_sub(t1, x3)
+    x3 = p521_fe_add(t1, x3)
+    y3 = p521_fe_mul(P521_B, y3)
+    t1 = p521_fe_add(t2, t2)
+    t2 = p521_fe_add(t1, t2)
+    y3 = p521_fe_sub(y3, t2)
+    y3 = p521_fe_sub(y3, t0)
+    t1 = p521_fe_add(y3, y3)
+    y3 = p521_fe_add(t1, y3)
+    t1 = p521_fe_add(t0, t0)
+    t0 = p521_fe_add(t1, t0)
+    t0 = p521_fe_sub(t0, t2)
+    t1 = p521_fe_mul(t4, y3)
+    t2 = p521_fe_mul(t0, y3)
+    y3 = p521_fe_add(p521_fe_mul(x3, z3), t2)
+    x3 = p521_fe_sub(p521_fe_mul(t3, x3), t1)
+    z3 = p521_fe_add(p521_fe_mul(t4, z3), p521_fe_mul(t3, t0))
+    P521Pt { x: x3, y: y3, z: z3 }
+}
+
+/// Complete projective doubling `2 * p` for `a = -3` (Renes-Costello-Batina 2015, Algorithm 6).
+priv fn p521_pt_dbl(p: P521Pt) -> P521Pt {
+    let t0 = p521_fe_sq(p.x)
+    let t1 = p521_fe_sq(p.y)
+    let t2 = p521_fe_sq(p.z)
+    let t3 = p521_fe_mul(p.x, p.y)
+    t3 = p521_fe_add(t3, t3)
+    let z3 = p521_fe_mul(p.x, p.z)
+    z3 = p521_fe_add(z3, z3)
+    let y3 = p521_fe_sub(p521_fe_mul(P521_B, t2), z3)
+    let x3 = p521_fe_add(y3, y3)
+    y3 = p521_fe_add(x3, y3)
+    x3 = p521_fe_sub(t1, y3)
+    y3 = p521_fe_add(t1, y3)
+    y3 = p521_fe_mul(x3, y3)
+    x3 = p521_fe_mul(x3, t3)
+    t3 = p521_fe_add(t2, t2)
+    t2 = p521_fe_add(t2, t3)
+    z3 = p521_fe_sub(p521_fe_sub(p521_fe_mul(P521_B, z3), t2), t0)
+    t3 = p521_fe_add(z3, z3)
+    z3 = p521_fe_add(z3, t3)
+    t3 = p521_fe_add(t0, t0)
+    t0 = p521_fe_sub(p521_fe_add(t3, t0), t2)
+    y3 = p521_fe_add(y3, p521_fe_mul(t0, z3))
+    t0 = p521_fe_mul(p.y, p.z)
+    t0 = p521_fe_add(t0, t0)
+    x3 = p521_fe_sub(x3, p521_fe_mul(t0, z3))
+    z3 = p521_fe_mul(t0, t1)
+    z3 = p521_fe_add(z3, z3)
+    z3 = p521_fe_add(z3, z3)
+    P521Pt { x: x3, y: y3, z: z3 }
+}
+
+/// Constant-time linear scan selecting `table[idx]` without secret-dependent indexing.
+priv fn p521_table_select(table: [P521Pt; 16], idx: u64) -> P521Pt {
+    let rx: [u64; 9] = [0; 9]
+    let ry: [u64; 9] = [0; 9]
+    let rz: [u64; 9] = [0; 9]
+    for j in 0u64..16 {
+        let m = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(j ^ idx))
+        for k in 0u64..9 {
+            rx[k] = std.crypto.ct_pick_u64(m, table[j].x[k], rx[k])
+            ry[k] = std.crypto.ct_pick_u64(m, table[j].y[k], ry[k])
+            rz[k] = std.crypto.ct_pick_u64(m, table[j].z[k], rz[k])
+        }
+    }
+    P521Pt { x: rx, y: ry, z: rz }
+}
+
+/// Constant-time scalar multiplication `d * base` using a 4-bit fixed window over complete RCB
+/// formulas (520 doublings, 144 additions).
+priv fn p521_scalar_mul(d: [u8; 66], move base: P521Pt) -> P521Pt {
+    let table: [P521Pt; 16] = [
+        p521_pt_inf(), move base, p521_pt_inf(), p521_pt_inf(),
+        p521_pt_inf(), p521_pt_inf(), p521_pt_inf(), p521_pt_inf(),
+        p521_pt_inf(), p521_pt_inf(), p521_pt_inf(), p521_pt_inf(),
+        p521_pt_inf(), p521_pt_inf(), p521_pt_inf(), p521_pt_inf(),
+    ]
+    for j in 2u64..16 { table[j] = p521_pt_add(table[j - 1], table[1]) }
+    // Bit 520 is bit 0 of `d[0]`; the remaining 520 bits are 130 4-bit windows in `d[1..66]`.
+    let acc = p521_table_select(table, (d[0] & 1u8).to_u64())
+    let hi = p521_pt_inf()
+    let lo = p521_pt_inf()
+    for i in 1u64..66 {
+        let byte = d[i].to_u64()
+        acc = p521_pt_dbl(p521_pt_dbl(p521_pt_dbl(p521_pt_dbl(acc))))
+        hi = p521_table_select(table, (byte >> 4) & 0xfu64)
+        acc = p521_pt_add(acc, hi)
+        acc = p521_pt_dbl(p521_pt_dbl(p521_pt_dbl(p521_pt_dbl(acc))))
+        lo = p521_table_select(table, byte & 0xfu64)
+        acc = p521_pt_add(acc, lo)
+    }
+    std.mem.volatile_zero_slice<u64>(mut hi.x); std.mem.volatile_zero_slice<u64>(mut hi.y); std.mem.volatile_zero_slice<u64>(mut hi.z)
+    std.mem.volatile_zero_slice<u64>(mut lo.x); std.mem.volatile_zero_slice<u64>(mut lo.y); std.mem.volatile_zero_slice<u64>(mut lo.z)
+    for j in 0u64..16 {
+        std.mem.volatile_zero_slice<u64>(mut table[j].x)
+        std.mem.volatile_zero_slice<u64>(mut table[j].y)
+        std.mem.volatile_zero_slice<u64>(mut table[j].z)
+    }
+    acc
+}
+
+/// Whether `d` is a valid P-521 private scalar (`1 <= d < n`), checked in constant time.
+pub fn p521_scalar_valid(d: [u8; 66]) -> bool {
+    let w: [u64; 9] = [
+        std.bytes.load_u64_be(d, 58), std.bytes.load_u64_be(d, 50),
+        std.bytes.load_u64_be(d, 42), std.bytes.load_u64_be(d, 34),
+        std.bytes.load_u64_be(d, 26), std.bytes.load_u64_be(d, 18),
+        std.bytes.load_u64_be(d, 10), std.bytes.load_u64_be(d, 2),
+        (d[0].to_u64() << 8) | d[1].to_u64(),
+    ]
+    let nonzero = std.crypto.ct_is_zero_u64(w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7] | w[8]) ^ 1u64
+    let borrow = false
+    for i in 0u64..9 {
+        let (_, b) = std.u64.borrowing_sub(w[i], P521_N[i], borrow)
+        borrow = b
+    }
+    let (lt_n, _) = std.u64.carrying_add(0u64, 0u64, borrow)
+    std.mem.volatile_zero_slice<u64>(mut w)
+    (nonzero & lt_n) == 1u64
+}
+
+/// Derives a P-521 private scalar (`1 <= d < n`) from `seed` by rejection sampling.
+pub fn p521_scalar_from_seed(seed: [u8; 32]) -> [u8; 66] {
+    loop (i: u64 = 0) {
+        let k: [u8; 66] = [0; 66]
+        seed_into(seed, "p521 $i", mut k)
+        k[0] = k[0] & 1u8
+        if p521_scalar_valid(k) { break k }
+        std.mem.volatile_zero(mut k)
+        continue(i + 1)
+    }
+}
+
+/// Parses an uncompressed point `0x04 || X || Y` (SEC 1 §2.3.3) and verifies it lies on P-521.
+priv fn p521_point_parse(point: [u8]) -> Option<P521Pt> {
+    if point.len != P521_PUBLIC_LEN || point[0] != 0x04 { return .None }
+    let .Some(x) = p521_fe_from_bytes(point[1..67]) else { return .None }
+    let .Some(y) = p521_fe_from_bytes(point[67..133]) else { return .None }
+    // Check y^2 == x^3 - 3x + b (mod p).
+    let lhs = p521_fe_sq(y)
+    let x2 = p521_fe_sq(x)
+    let x3 = p521_fe_mul(x2, x)
+    let x3_3x = p521_fe_sub(x3, p521_fe_add(p521_fe_add(x, x), x))
+    let rhs = p521_fe_add(x3_3x, P521_B)
+    if p521_fe_is_zero(p521_fe_sub(lhs, rhs)) == 0 { return .None }
+    .Some(P521Pt { x, y, z: P521_ONE })
+}
+
+/// Whether `point` is a valid uncompressed P-521 point on the curve (not infinity).
+pub fn p521_point_valid(point: [u8]) -> bool { p521_point_parse(point) is .Some(_) }
+
+/// Writes the 133-byte uncompressed public key `d * G` into `out` (`d` must satisfy `p521_scalar_valid`).
+pub fn p521_public_into(d: [u8; 66], mut out: [u8]) requires out.len == P521_PUBLIC_LEN {
+    let g = P521Pt { x: P521_GX, y: P521_GY, z: P521_ONE }
+    let p = p521_scalar_mul(d, move g)
+    let zinv = p521_fe_inv(p.z)
+    let x = p521_fe_mul(p.x, zinv)
+    let y = p521_fe_mul(p.y, zinv)
+    out[0] = 0x04
+    p521_fe_to_bytes(x, mut out[1..67])
+    p521_fe_to_bytes(y, mut out[67..133])
+    std.mem.volatile_zero_slice<u64>(mut p.x); std.mem.volatile_zero_slice<u64>(mut p.y)
+    std.mem.volatile_zero_slice<u64>(mut p.z); std.mem.volatile_zero_slice<u64>(mut zinv)
+    std.mem.volatile_zero_slice<u64>(mut x); std.mem.volatile_zero_slice<u64>(mut y)
+}
+
+/// Computes the 66-byte ECDH shared secret `(d * peer).x` (SEC 1 §3.3.1, RFC 8446 §7.4.2).
+/// Rejects malformed encodings, points off the curve, and the point at infinity.
+pub fn p521_shared_into(d: [u8; 66], peer: [u8], mut out: [u8]) fails { BadP521Point } requires out.len == P521_SHARED_LEN {
+    if !p521_scalar_valid(d) { fail BadP521Point {} }
+    let .Some(q) = p521_point_parse(peer) else { fail BadP521Point {} }
+    let p = p521_scalar_mul(d, move q)
+    let inf = p521_fe_is_zero(p.z)
+    let zinv = p521_fe_inv(p.z)
+    let x = p521_fe_mul(p.x, zinv)
+    p521_fe_to_bytes(x, mut out)
+    std.mem.volatile_zero_slice<u64>(mut p.x); std.mem.volatile_zero_slice<u64>(mut p.y)
+    std.mem.volatile_zero_slice<u64>(mut p.z); std.mem.volatile_zero_slice<u64>(mut zinv)
+    std.mem.volatile_zero_slice<u64>(mut x)
+    if inf == 1u64 {
+        std.mem.volatile_zero(mut out)
+        fail BadP521Point {}
+    }
+}

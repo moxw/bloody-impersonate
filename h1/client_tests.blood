@@ -1,0 +1,184 @@
+namespace bloody_impersonate
+
+/// Feeds `wire` either whole or one byte at a time into a fresh `H1Reply` and returns the reply
+/// plus whether the connection may be reused.
+priv fn run_h1(wire: [u8], head_only: bool, max_body: u64, close_end: bool, byte_by_byte: bool) -> (Option<Response>, bool) fails { H1Error } {
+    let r = new_h1_reply(head_only, max_body)
+    let rx = std.bytes.Bytes.new()
+    if !byte_by_byte {
+        rx.push_bytes(wire)
+        let got = h1_advance(mut r, mut rx, close_end)?
+        return (got, h1_keeps_open(r, rx))
+    }
+    for i in 0u64..wire.len() {
+        rx.push_byte(wire[i])
+        let last = i + 1 == wire.len()
+        if h1_advance(mut r, mut rx, last && close_end)? is .Some(resp) {
+            if !last { rx.push_bytes(wire[i + 1..wire.len()]) }
+            return (.Some(resp), h1_keeps_open(r, rx))
+        }
+    }
+    if wire.len() == 0 && close_end {
+        let got = h1_advance(mut r, mut rx, true)?
+        return (got, h1_keeps_open(r, rx))
+    }
+    (.None, h1_keeps_open(r, rx))
+}
+
+test "push_h1_request keeps exact header order, spelling and body" {
+    let out = std.bytes.Bytes.new()
+    let headers: Vec<Header> = [
+        Header { name: "Host", value: "example.com" }
+        Header { name: "Connection", value: "keep-alive" }
+        Header { name: "Content-Length", value: "5" }
+        Header { name: "sec-ch-ua", value: r#""Chromium";v="154""# }
+        Header { name: "User-Agent", value: "ua" }
+    ]
+    push_h1_request("POST", "/api?a=1", headers, b"hello", mut out)
+    let want = "POST /api?a=1 HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\nContent-Length: 5\r\nsec-ch-ua: \"Chromium\";v=\"154\"\r\nUser-Agent: ua\r\n\r\nhello"
+    assert std.bytes.eq(out.view_of(), want)
+}
+
+test "sized, chunked, empty, close-framed and interim replies match whole and one byte at a time" {
+    let cases: Vec<(str, bool, bool, u16, str, bool)> = [
+        ("HTTP/1.1 200 OK\r\nX-First: a\r\nContent-Length: 5\r\nX-First: b\r\n\r\nhello", false, false, 200, "hello", true)
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;ext=1\r\nhi\r\n3\r\n!!!\r\n0\r\nX-Trailer: ok\r\n\r\n", false, false, 200, "hi!!!", true)
+        ("HTTP/1.1 204 No Content\r\nX-Tag: 1\r\n\r\n", false, false, 204, "", true)
+        ("HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n", false, false, 304, "", true)
+        ("HTTP/1.1 200 OK\r\nContent-Length: 999999\r\n\r\n", true, false, 200, "", true)
+        ("HTTP/1.1 200 OK\r\nX-Mode: close\r\n\r\nuntil eof", false, true, 200, "until eof", false)
+        ("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", false, false, 200, "ok", true)
+        // Framed reply followed by close_notify in the same read completes, but does not stay open.
+        ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", false, true, 200, "ok", false)
+    ]
+    for (wire, head_only, close_end, status, body, keep) in cases {
+        for slow in [false, true] {
+            let (got, open) = run_h1(wire, head_only, 64, close_end, slow)?
+            let resp = got ?? fail H1Error.Truncated
+            assert resp.status == status
+            assert std.bytes.eq(resp.body, body)
+            assert open == keep
+        }
+    }
+    // Header names are lowercased and wire order (including duplicates) is preserved.
+    let (got, _) = run_h1("HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nX-One:  \tval \t\r\nSet-Cookie: b=2\r\nContent-Length: 0\r\n\r\n", false, 64, false, false)?
+    let resp = got ?? fail H1Error.Truncated
+    assert resp.headers == [
+        Header { name: "set-cookie", value: "a=1" }
+        Header { name: "x-one", value: "val" }
+        Header { name: "set-cookie", value: "b=2" }
+        Header { name: "content-length", value: "0" }
+    ]
+}
+
+test "h1_keeps_open refuses Connection close/upgrade, HTTP/1.0, close-framed and leftover bytes" {
+    let cases: Vec<(str, bool, bool)> = [
+        ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi", false, true)
+        ("HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nhi", false, true)
+        ("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi", false, false)
+        ("HTTP/1.1 200 OK\r\nConnection: keep-alive, CLOSE\r\nContent-Length: 2\r\n\r\nhi", false, false)
+        ("HTTP/1.1 200 OK\r\nConnection: Upgrade\r\nContent-Length: 2\r\n\r\nhi", false, false)
+        ("HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nhi", false, false)
+        ("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nhi", false, false)
+        ("HTTP/1.1 200 OK\r\n\r\nhi", true, false)
+        // Leftover bytes after a framed reply disqualify reuse.
+        ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiEXTRA", false, false)
+        ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\nEXTRA", false, false)
+    ]
+    for (wire, close_end, want_open) in cases {
+        let (got, open) = run_h1(wire, false, 64, close_end, false)?
+        assert got.is_some()
+        assert open == want_open
+    }
+    // A kept-open connection carries a second reply cleanly, and a close-framed body waits for close.
+    let rx = std.bytes.Bytes.new()
+    let r1 = new_h1_reply(false, 64)
+    rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+    let a = h1_advance(mut r1, mut rx, false)? ?? fail H1Error.Truncated
+    assert std.bytes.eq(a.body, "one") && h1_keeps_open(r1, rx)
+    let r2 = new_h1_reply(false, 64)
+    rx.push_str("HTTP/1.1 200 OK\r\n\r\ntwo")
+    assert h1_advance(mut r2, mut rx, false)? is .None
+    assert !h1_keeps_open(r2, rx)
+    let b = h1_advance(mut r2, mut rx, true)? ?? fail H1Error.Truncated
+    assert std.bytes.eq(b.body, "two") && !h1_keeps_open(r2, rx)
+}
+
+test "hostile and truncated HTTP/1.1 replies fail with the right error" {
+    let endless_1xx = std.bytes.Bytes.new()
+    for _ in 0u64..9 { endless_1xx.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+    endless_1xx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+
+    let too_many_headers = std.bytes.Bytes.new()
+    too_many_headers.push_str("HTTP/1.1 200 OK\r\n")
+    for _ in 0u64..1025 { too_many_headers.push_str("a: 1\r\n") }
+    too_many_headers.push_str("\r\n")
+
+    let head_flood = std.bytes.Bytes.with_capacity(http.MAX_REPLY_HEAD + 32)
+    head_flood.push_str("HTTP/1.1 200 OK\r\nX-Pad: ")
+    for _ in 0u64..http.MAX_REPLY_HEAD { head_flood.push_byte('a') }
+
+    let cases: Vec<(Vec<u8>, u64, bool, H1Error)> = [
+        // Bad chunk sizes and chunk framing.
+        (std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"), 64, false, .Malformed)
+        (std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n-1\r\n"), 64, false, .Malformed)
+        (std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhiXX"), 64, false, .Malformed)
+        // Two different Content-Lengths, or CL + TE.
+        (std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nhi"), 64, false, .Malformed)
+        (std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"), 64, false, .Malformed)
+        // 101 Switching Protocols, bare LF, 205 with body, endless 1xx, header count flood.
+        (std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\n\r\n"), 64, false, .Malformed)
+        (std.bytes.of_str("HTTP/1.1 200 OK\nContent-Length: 0\n\n"), 64, false, .Malformed)
+        (std.bytes.of_str("HTTP/1.1 205 Reset Content\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n"), 64, false, .Malformed)
+        (std.bytes.Bytes.into_vec(move endless_1xx), 64, false, .Malformed)
+        (std.bytes.Bytes.into_vec(move too_many_headers), 64, false, .Malformed)
+        // Truncated head, after 1xx, sized body, chunked body.
+        (std.bytes.of_str(""), 64, true, .Truncated)
+        (std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"), 64, true, .Truncated)
+        (std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"), 64, true, .Truncated)
+        (std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi"), 64, true, .Truncated)
+        (std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"), 64, true, .Truncated)
+        // Body and head limits.
+        (std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"), 4, false, .TooLarge)
+        (std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"), 4, false, .TooLarge)
+        (std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nhello"), 4, true, .TooLarge)
+        (std.bytes.Bytes.into_vec(move head_flood), 64, false, .TooLarge)
+    ]
+    for (wire, max_body, close_end, want) in cases {
+        let res: Result<(Option<Response>, bool), H1Error> = try run_h1(wire.view_of(), false, max_body, close_end, false)
+        assert res == .Err(want)
+    }
+    // Check one byte at a time catches truncated sized and bad chunk too.
+    assert (try run_h1("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhi", false, 64, true, true)) == .Err(H1Error.Truncated)
+    assert (try run_h1("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", false, 64, false, true)) == .Err(H1Error.Malformed)
+}
+
+test "h1_advance_head and h1_advance_body stream bounded pieces without false truncation" {
+    // Chunked reply read in small `max_take` slices even with `closed = true` finishes cleanly.
+    let r = new_h1_reply(false, std.u64.MAX)
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    let (status, _) = h1_advance_head(mut r, mut rx, false)? ?? fail H1Error.Truncated
+    assert status == 200 && !h1_is_done(r)
+    let out = std.bytes.Bytes.new()
+    let pieces: u64 = 0
+    while !h1_advance_body(mut r, mut rx, true, 7, mut out)? { pieces += 1 }
+    assert pieces >= 2 && std.bytes.eq(out.view_of(), "hello world") && !h1_keeps_open(r, rx)
+
+    // Until-close reply read in bounded slices with `closed = true` also drains fully.
+    let r2 = new_h1_reply(false, std.u64.MAX)
+    let rx2 = std.bytes.Bytes.new()
+    rx2.push_str("HTTP/1.1 200 OK\r\n\r\nabcdefghij")
+    let (st2, _) = h1_advance_head(mut r2, mut rx2, false)? ?? fail H1Error.Truncated
+    assert st2 == 200
+    let out2 = std.bytes.Bytes.new()
+    while !h1_advance_body(mut r2, mut rx2, true, 3, mut out2)? {}
+    assert std.bytes.eq(out2.view_of(), "abcdefghij")
+
+    // Content-Length: 0 is complete as soon as the head arrives so streaming callers do not block for more bytes.
+    let r3 = new_h1_reply(false, std.u64.MAX)
+    let rx3 = std.bytes.Bytes.new()
+    rx3.push_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    let (st3, _) = h1_advance_head(mut r3, mut rx3, false)? ?? fail H1Error.Truncated
+    assert st3 == 200 && h1_is_done(r3) && h1_keeps_open(r3, rx3)
+}

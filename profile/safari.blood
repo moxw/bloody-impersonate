@@ -1,0 +1,136 @@
+/// Safari's ClientHello, HTTP/2 opening and headers. Sources: curl-impersonate's safari_17.0_macOS,
+/// safari_17.2_iOS, safari_18.0/18.4, safari_26.0/26.0.1 and safari270 signatures, plus uTLS's
+/// HelloSafari_26_3. No local packet capture stands behind these profiles.
+namespace bloody_impersonate
+
+/// What has changed in Safari's hello across macOS and iOS releases.
+@derive(Copy)
+priv struct SafariEra {
+    /// Safari 26 macOS+ and 27 iOS lead TLS 1.3 suites with AES-256 and ChaCha20 before AES-128.
+    priv aes256_first: bool = false
+    /// Safari 26 macOS+ and 27 iOS offer X25519MLKEM768.
+    priv mlkem: bool = false
+    /// Safari 26.0 (macOS and iOS) sends session_ticket (35); 17, 18, 26.0.1 and 27 do not.
+    priv ticket: bool = false
+    /// Safari 17 includes ecdsa_sha1 (0x0203) in signature_algorithms; 18+ dropped it.
+    priv ecdsa_sha1: bool = false
+    /// Safari <=18 lists TLS 1.0 and 1.1 in supported_versions; 26+ lists 1.3 and 1.2 only.
+    priv legacy_versions: bool = true
+}
+
+priv fn safari_hello(era: SafariEra) -> HelloSpec {
+    let cipher_suites: Vec<u16> = if era.aes256_first { [GREASE, 0x1302, 0x1303, 0x1301] } else { [GREASE, 0x1301, 0x1302, 0x1303] }
+    cipher_suites.append_copy([
+        0xc02c, 0xc02b, 0xcca9, 0xc030, 0xc02f, 0xcca8, 0xc00a, 0xc009, 0xc014, 0xc013,
+        0x009d, 0x009c, 0x0035, 0x002f, 0xc008, 0xc012, 0x000a,
+    ])
+    let groups: Vec<u16> = if era.mlkem { [GREASE, GROUP_X25519_MLKEM768] } else { [GREASE] }
+    let shares = groups.clone()
+    shares.push(GROUP_X25519)
+    groups.append_copy([GROUP_X25519, GROUP_P256, GROUP_P384, GROUP_P521])
+    // rsa_pss_rsae_sha384 (0x0805) really is there twice.
+    let schemes: Vec<u16> = if era.ecdsa_sha1 {
+        [0x0403, 0x0804, 0x0401, 0x0503, 0x0203, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201]
+    } else {
+        [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201]
+    }
+    let extensions: Vec<HelloExt> = [.Grease, .ServerName, .ExtendedMasterSecret, .RenegotiationInfo, .SupportedGroups { groups }, .EcPointFormats]
+    if era.ticket { extensions.push(.SessionTicket) }
+    extensions.append_move([
+        .Alpn { protocols: web_protocols() }
+        .StatusRequest
+        .SignatureAlgorithms { schemes }
+        .SignedCertificateTimestamp
+        .KeyShare { groups: shares, reuse_x25519: false }
+        .PskKeyExchangeModes
+        .SupportedVersions { versions: if era.legacy_versions { [GREASE, TLS_1_3, TLS_1_2, TLS_1_1, TLS_1_0] } else { [GREASE, TLS_1_3, TLS_1_2] } }
+        .CompressCertificate { algorithms: [CERT_ZLIB] }
+        .Grease
+    ])
+    // Hellos of 256 to 511 bytes are padded: those without ML-KEM, and a retry of the others.
+    extensions.push(.Padding)
+    HelloSpec { cipher_suites, extensions }
+}
+
+/// Safari 17.x HTTP/2 opening (SETTINGS 2;4;3, WINDOW_UPDATE 10485760, pseudo `mspa`, weight 255).
+priv fn safari17_h2(initial_window: u32) -> H2Spec {
+    H2Spec {
+        settings: [
+            Setting { id: SETTINGS_ENABLE_PUSH, value: 0 }
+            Setting { id: SETTINGS_INITIAL_WINDOW_SIZE, value: initial_window }
+            Setting { id: SETTINGS_MAX_CONCURRENT_STREAMS, value: 100 }
+        ]
+        window_update: 10485760
+        pseudo_order: "mspa"
+        priority: .Some(StreamPriority { depends_on: 0, exclusive: false, weight: 255 })
+        fetch_priority: .Some(StreamPriority { depends_on: 0, exclusive: false, weight: 255 })
+        hpack: .Chromium
+    }
+}
+
+/// Safari 18+ HTTP/2 opening. How Safari indexes headers is not in the signatures, so Chromium's
+/// rules stand in.
+priv fn safari_h2(connect_protocol: bool, priority: Option<StreamPriority>) -> H2Spec {
+    let settings: Vec<Setting> = [
+        Setting { id: SETTINGS_ENABLE_PUSH, value: 0 }
+        Setting { id: SETTINGS_MAX_CONCURRENT_STREAMS, value: 100 }
+        Setting { id: SETTINGS_INITIAL_WINDOW_SIZE, value: 2097152 }
+    ]
+    if connect_protocol { settings.push(Setting { id: SETTINGS_ENABLE_CONNECT_PROTOCOL, value: 1 }) }
+    settings.push(Setting { id: SETTINGS_NO_RFC7540_PRIORITIES, value: 1 })
+    H2Spec {
+        settings
+        window_update: 10420225
+        pseudo_order: "msap"
+        priority
+        fetch_priority: priority
+        hpack: .Chromium
+    }
+}
+
+priv fn safari_headers(p: Profile) -> ProfileHeaders {
+    let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/"
+    let h = ProfileHeaders {
+        family: .Safari18
+        user_agent: ""
+        accept: ACCEPT_OTHERS
+        accept_encoding: "gzip, deflate, br"
+        accept_language: "en-US,en;q=0.9"
+        priority: true
+    }
+    match p {
+        .Safari170 => {
+            h.family = .Safari17
+            h.user_agent = "${mac}17.0 Safari/605.1.15"
+            h.priority = false
+        }
+        .Safari172Ios => {
+            h.family = .Safari17
+            h.user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1"
+            h.priority = false
+        }
+        .Safari180 => { h.user_agent = "${mac}18.0 Safari/605.1.15" }
+        .Safari180Ios => { h.user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1" }
+        .Safari184 => { h.user_agent = "${mac}18.4 Safari/605.1.15" }
+        .Safari184Ios => { h.user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1" }
+        .Safari260 => {
+            h.user_agent = "${mac}26.0 Safari/605.1.15"
+            h.accept_encoding = "gzip, deflate, br, zstd"
+        }
+        .Safari260Ios => {
+            h.user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
+            h.accept_encoding = "gzip, deflate, br, zstd"
+        }
+        .Safari2601 => { h.user_agent = "${mac}26.0.1 Safari/605.1.15" }
+        .Safari270Ios => {
+            h.user_agent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.0 Mobile/15E148 Safari/604.1"
+            h.accept_encoding = "gzip, deflate, br, zstd"
+            h.upgrade_insecure = true
+        }
+        _ => {
+            h.user_agent = "${mac}27.0 Safari/605.1.15"
+            h.accept_encoding = "gzip, deflate, br, zstd"
+        }
+    }
+    h
+}

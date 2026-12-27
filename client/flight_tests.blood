@@ -1,0 +1,308 @@
+namespace bloody_impersonate
+
+/// A Certificate message without its header, whose one entry carries `exts`.
+priv fn certificate_body(leaf: [u8], exts: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    let list = open_len(mut out, 3)
+    let cert = open_len(mut out, 3)
+    out.push_bytes(leaf)
+    close_len(mut out, cert, 3)
+    let block = open_len(mut out, 2)
+    out.push_bytes(exts)
+    close_len(mut out, block, 2)
+    close_len(mut out, list, 3)
+    out.into_vec()
+}
+
+priv fn compressed_message(algorithm: u16, size: u64, packed: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HS_COMPRESSED_CERTIFICATE)
+    let message = open_len(mut out, 3)
+    out.push_u16_be(algorithm)
+    out.push_u24_be(size.to_u32())
+    let body = open_len(mut out, 3)
+    out.push_bytes(packed)
+    close_len(mut out, body, 3)
+    close_len(mut out, message, 3)
+    out.into_vec()
+}
+
+priv fn read_leaf(body: [u8], host: str, pki: TestPki) -> Vec<u8> fails { BadHello, tls.RuleBroken, tls.CertRejected, Unsupported, DelegatedRejected, tls.BadServerName } {
+    read_certificate(body, Profile.Firefox160.hello(), tls.ServerName.parse(host)?, test_roots(pki)?, test_now())?.leaf
+}
+
+test "a certificate is read, and only for its own host" {
+    let pki = test_pki()?
+    let body = certificate_body(pki.leaf, "")
+    assert std.bytes.eq(read_leaf(body, HOST, pki)?, pki.leaf)
+    let mismatch = try { read_leaf(body, "other.example", pki)?; false } catch { tls.CertRejected { fault, .. } => fault == .NameMismatch, _ => ? }
+    assert mismatch
+}
+
+test "a certificate's extensions must answer the hello" {
+    let pki = test_pki()?
+    // OCSP and SCTs were asked for.
+    let _ = read_leaf(certificate_body(pki.leaf, b"\x00\x05\x00\x01\x01\x00\x12\x00\x01\x01"), HOST, pki)?
+    // A truncated delegated_credentials extension fails with DelegatedError.Malformed.
+    let delegated = try { read_leaf(certificate_body(pki.leaf, b"\x00\x22\x00\x01\x01"), HOST, pki)?; false } catch { DelegatedRejected { error: .Malformed } => true, _ => ? }
+    assert delegated
+    let unasked = try { read_leaf(certificate_body(pki.leaf, b"\x00\x99\x00\x00"), HOST, pki)?; false } catch { tls.RuleBroken { rule } => rule == .UnsupportedExtension, _ => ? }
+    assert unasked
+    let twice = try { read_leaf(certificate_body(pki.leaf, b"\x00\x05\x00\x00\x00\x05\x00\x00"), HOST, pki)?; false } catch { tls.RuleBroken { rule } => rule == .IllegalParameter, _ => ? }
+    assert twice
+}
+
+test "zlib and Zstandard certificates inflate to exactly the size they promise" {
+    let body: Vec<u8> = [(i * i % 251).to_u8() for i in 0u64..3000]
+    let zlib = std.compress.deflate.deflate_zlib(body)
+    let zstd = std.compress.zstd.compress(body)
+    // Firefox offers all three algorithms.
+    let spec = Profile.Firefox160.hello()
+    assert read_compressed_certificate(compressed_message(CERT_ZLIB, 3000, zlib), spec)? == body
+    assert read_compressed_certificate(compressed_message(CERT_ZSTD, 3000, zstd), spec)? == body
+    for size in [0u64, 2999, 3001, CERTIFICATE_MAX + 1] {
+        assert !inflates(compressed_message(CERT_ZLIB, size, zlib), spec)
+        assert !inflates(compressed_message(CERT_ZSTD, size, zstd), spec)
+    }
+    // Chrome offers Brotli alone.
+    assert !inflates(compressed_message(CERT_ZLIB, 3000, zlib), Profile.Chrome154.hello())
+}
+
+priv fn inflates(msg: [u8], spec: HelloSpec) -> bool {
+    let read: Option<Vec<u8>> = try read_compressed_certificate(msg, spec)
+    read.is_some()
+}
+
+test "EncryptedExtensions may answer only what was offered" {
+    let chrome = Profile.Chrome154.hello()
+    let alpn = read_encrypted_extensions(b"\x08\x00\x00\x0b\x00\x09\x00\x10\x00\x05\x00\x03\x02h2", chrome, tls.ServerName.parse(HOST)?)?
+    assert alpn.alpn == .Some("h2") && alpn.alps is .None
+    // h3 was never offered.
+    assert !encrypted_extensions_ok(b"\x08\x00\x00\x0b\x00\x09\x00\x10\x00\x05\x00\x03\x02h3", chrome)
+    // record_size_limit: Firefox offers it and Chrome does not. 64 is the least allowed.
+    assert !encrypted_extensions_ok(b"\x08\x00\x00\x08\x00\x06\x00\x1c\x00\x02\x01\x00", chrome)
+    assert read_encrypted_extensions(b"\x08\x00\x00\x08\x00\x06\x00\x1c\x00\x02\x01\x00", Profile.Firefox160.hello(), tls.ServerName.parse(HOST)?)?.record_max == 255
+    assert !encrypted_extensions_ok(b"\x08\x00\x00\x08\x00\x06\x00\x1c\x00\x02\x00\x3f", Profile.Firefox160.hello())
+    // ALPS means nothing without a protocol.
+    assert !encrypted_extensions_ok(b"\x08\x00\x00\x06\x00\x04\x44\xcd\x00\x00", chrome)
+    // key_share was offered but belongs in ServerHello.
+    assert !encrypted_extensions_ok(b"\x08\x00\x00\x06\x00\x04\x00\x33\x00\x00", chrome)
+    // ALPS for http/1.1, when Chrome offers settings for h2 alone.
+    let alps = b"\x08\x00\x00\x15\x00\x13\x00\x10\x00\x0b\x00\x09\x08http/1.1\x44\xcd\x00\x00"
+    assert !encrypted_extensions_ok(alps, chrome)
+    // A nod to the name: empty, and only if a name was sent.
+    let nod = b"\x08\x00\x00\x06\x00\x04\x00\x00\x00\x00"
+    assert encrypted_extensions_ok(nod, chrome)
+    assert !encrypted_extensions_ok(nod, chrome, "192.0.2.1")
+    assert !encrypted_extensions_ok(b"\x08\x00\x00\x07\x00\x05\x00\x00\x00\x01\x00", chrome)
+}
+
+priv fn request_fault(msg: [u8]) -> Option<tls.Rule> fails { BadHello } {
+    try { read_certificate_request(msg)?; Option.None } catch { tls.RuleBroken { rule } => .Some(rule), _ => ? }
+}
+
+test "a CertificateRequest is read whole" {
+    assert request_fault(b"\x0d\x00\x00\x0b\x00\x00\x08\x00\x0d\x00\x04\x00\x02\x04\x03")? is .None
+    // A context, no signature algorithms, the same twice, and a byte too many.
+    assert request_fault(b"\x0d\x00\x00\x0c\x01\x07\x00\x08\x00\x0d\x00\x04\x00\x02\x04\x03")? == .Some(.IllegalParameter)
+    assert request_fault(b"\x0d\x00\x00\x03\x00\x00\x00")? == .Some(.MissingExtension)
+    assert request_fault(b"\x0d\x00\x00\x0b\x00\x00\x08\x00\x0d\x00\x00\x00\x0d\x00\x00")? == .Some(.IllegalParameter)
+    let long: Option<Option<tls.Rule>> = try request_fault(b"\x0d\x00\x00\x0c\x00\x00\x08\x00\x0d\x00\x04\x00\x02\x04\x03\x00")
+    assert !(long is .Some(.None))
+}
+
+priv fn encrypted_extensions_ok(msg: [u8], spec: HelloSpec, host: str = HOST) -> bool {
+    let name = tls.ServerName.parse(host) ?? return false
+    let read: Option<Negotiated> = try read_encrypted_extensions(msg, spec, name)
+    read.is_some()
+}
+
+/// A CertificateVerify over `messages` signed with the test leaf's key.
+priv fn signed_verify(messages: [u8]) -> Vec<u8> {
+    let digest: [u8; 32] = [0; 32]
+    tls.hash_into(.Sha256, messages, mut digest)
+    let signed = std.bytes.Bytes.new()
+    for _ in 0u64..64 { signed.push_byte(0x20) }
+    signed.push_str("TLS 1.3, server CertificateVerify")
+    signed.push_byte(0)
+    signed.push_bytes(digest)
+    tls.hash_into(.Sha256, signed, mut digest)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HS_CERTIFICATE_VERIFY)
+    let message = open_len(mut out, 3)
+    out.push_u16_be(0x0403)
+    let sig = open_len(mut out, 2)
+    out.push_bytes(tls.ecdsa_p256_sign(LEAF_KEY, digest))
+    close_len(mut out, sig, 2)
+    close_len(mut out, message, 3)
+    out.into_vec()
+}
+
+priv fn verify_fault(msg: [u8], leaf: [u8], messages: [u8]) -> Option<tls.Rule> fails { BadHello, tls.CertRejected, Unsupported, DelegatedRejected } {
+    try { read_certificate_verify(msg, Profile.Chrome154.hello(), leaf, .None, .Sha256, messages)?; Option.None } catch {
+        tls.RuleBroken { rule } => .Some(rule)
+        _ => ?
+    }
+}
+
+test "CertificateVerify must be the leaf's signature over this handshake" {
+    let pki = test_pki()?
+    let msg = signed_verify("what was said")
+    assert verify_fault(msg, pki.leaf, "what was said")? is .None
+    assert verify_fault(msg, pki.leaf, "something else")? == .Some(.BadCertificateVerify)
+    // The root's key is another one.
+    assert verify_fault(msg, pki.root, "what was said")? == .Some(.BadCertificateVerify)
+    // An RSA scheme does not fit a P-256 key.
+    msg[4] = 0x08
+    msg[5] = 0x04
+    assert verify_fault(msg, pki.leaf, "what was said")? == .Some(.BadSignatureScheme)
+    // Offered ECDSA P-521 (0x0603, Firefox) fails with Unsupported.SignatureScheme.
+    msg[4] = 0x06
+    msg[5] = 0x03
+    let p521_sig = try { read_certificate_verify(msg, Profile.Firefox160.hello(), pki.leaf, .None, .Sha256, "what was said")?; false } catch {
+        Unsupported.SignatureScheme { scheme: 0x0603 } => true
+        _ => ?
+    }
+    assert p521_sig
+    // Unoffered 0x0603 (Chrome) is BadSignatureScheme.
+    assert verify_fault(msg, pki.leaf, "what was said")? == .Some(.BadSignatureScheme)
+}
+
+test "a Finished under the wrong key ends the connection" {
+    for forged in [true, false] {
+        let tx = std.bytes.Bytes.new()
+        let c = TlsClient.start(Profile.Chrome154.hello(), HOST, test_seed(1), mut tx)?
+        c.phase = .Finished
+        c.keyed = true
+        c.secrets.server = [3; 48]
+        install(mut c.read, c.suite, c.secrets.server)
+        install(mut c.write, c.suite, c.secrets.client)
+        let mac: [u8; 32] = [0; 32]
+        finished_into(if forged { [4; 48] } else { [3; 48] }, .Sha256, c.messages, mut mac)
+        let msg = std.bytes.Bytes.new()
+        msg.push_bytes(b"\x14\x00\x00\x20")
+        msg.push_bytes(mac)
+        let server = tls.HalfConn.from_secret(.Aes128GcmSha256, c.secrets.server[0..32])
+        let rx = std.bytes.Bytes.new()
+        server.seal(.Handshake, msg, mut rx)
+        server.wipe()
+        let end = try c.advance(tls.TrustStore.new(), test_now(), mut rx, mut std.bytes.Bytes.new(), mut tx)
+        c.close(mut tx)
+        if forged {
+            assert end == .Err(TlsError.Tls { error: tls.Error.Protocol { rule: .BadFinished, at: .Finished } })
+        } else {
+            assert end is .Ok(.Open)
+        }
+    }
+}
+
+/// RFC 8448 §3 NewSessionTicket (205 bytes).
+priv const RFC8448_NEW_SESSION_TICKET: str = "040000c90000001efad6aac502000000b22c035d829359ee5ff7af4ec900000000262a6494dc486d2c8a34cb33fa90bf1b0070ad3c498883c9367c09a2be785abc55cd226097a3a982117283f82a03a143efd3ff5dd36d64e861be7fd61d2827db279cce145077d454a3664d4e6da4d29ee03725a6a4dafcd0fc67d2aea70529513e3da2677fa5906c5b3f7d8f92f228bda40dda721470f9fbf297b5aea617646fac5c03272e970727c621a79141ef5f7de6505e5bfbc388e93343694093934ae4d3570008002a000400000400"
+/// RFC 8448 §4 ClientHello (512 bytes) and its 32-byte PSK binder.
+priv const RFC8448_RESUMED_CLIENT_HELLO: str = "010001fc03031bc3ceb6bbe39cff938355b5a50adb6db21b7a6af649d7b4bc419d7876487d95000006130113031302010001cd0000000b0009000006736572766572ff01000100000a00140012001d00170018001901000101010201030104003300260024001d0020e4ffb68ac05f8d96c99da26698346c6be16482badddafe051a66b4f18d668f0b002a0000002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c0002400100150057000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002900dd00b800b22c035d829359ee5ff7af4ec900000000262a6494dc486d2c8a34cb33fa90bf1b0070ad3c498883c9367c09a2be785abc55cd226097a3a982117283f82a03a143efd3ff5dd36d64e861be7fd61d2827db279cce145077d454a3664d4e6da4d29ee03725a6a4dafcd0fc67d2aea70529513e3da2677fa5906c5b3f7d8f92f228bda40dda721470f9fbf297b5aea617646fac5c03272e970727c621a79141ef5f7de6505e5bfbc388e93343694093934ae4d357fad6aacb0021203add4fb2d8fdf822a0ca3cf7678ef5e88dae990141c5924d57bb6fa31b9e5f9d"
+priv const RFC8448_RESUMED_BINDER: str = "3add4fb2d8fdf822a0ca3cf7678ef5e88dae990141c5924d57bb6fa31b9e5f9d"
+
+test "RFC 8448 §3 and §4 resumption key schedule and binder vectors" {
+    // §3: parse NewSessionTicket and derive PSK from resumption_master_secret and ticket_nonce.
+    let nst = std.text.from_hex(RFC8448_NEW_SESSION_TICKET)?
+    let parsed = read_new_session_ticket(nst)?
+    assert parsed.lifetime == 30 && parsed.age_add == 0xfad6aac5
+    assert wire_len(parsed.nonce) == 2 && wire_len(parsed.ticket) == 178
+    let res_master_vec = std.text.from_hex("7df235f2031d2a051287d02b0241b0bfdaf86cc856231f2d5aba46c434ec196c")?
+    let res_master: [u8; 48] = [0; 48]
+    for i in 0u64..32 { res_master[i] = res_master_vec[i] }
+    let psk: [u8; 48] = [0; 48]
+    ticket_psk_into(res_master, .Sha256, nst.view_of()[parsed.nonce.at..parsed.nonce.end], mut psk)
+    assert std.bytes.eq(psk[0..32], std.text.from_hex("4ecd0eb6ec3b4d87f5d6028f922ca4c5851a277fd41311c9e62d2c9492e1c4f3")?)
+    // §4: obfuscated_ticket_age at +6 ms.
+    let t0 = std.time.Timestamp { ns: 1_000_000_000 }
+    let ticket = Ticket {
+        host: "server", suite: .Aes128GcmSha256, alpn: .None, lifetime: parsed.lifetime, received: t0,
+        name: tls.ServerName.parse("server")?, trust: [0; 32], age_add: parsed.age_add,
+        bytes: std.bytes.Bytes.from_vec(std.slice.to_vec(nst.view_of()[parsed.ticket.at..parsed.ticket.end])), psk: psk_bytes(psk),
+    }
+    assert ticket_obfuscated_age(ticket, std.time.Timestamp { ns: t0.ns + 6_000_000 }) == 0xfad6aacb
+    // §4: PSK binder over 477-byte ClientHello prefix.
+    let ch = std.text.from_hex(RFC8448_RESUMED_CLIENT_HELLO)?
+    let binder: [u8; 32] = [0; 32]
+    binder_into(psk[0..32], .Sha256, "", ch.view_of()[0..477], mut binder)
+    assert std.bytes.eq(binder, std.text.from_hex(RFC8448_RESUMED_BINDER)?)
+    // §4: handshake and application traffic secrets from PSK + X25519 shared secret.
+    let sh = std.text.from_hex("0200005c03033ccfd2dec890222763472ae8136777c9d7358777bb66e91ea5122495f559ea2d00130100003400290002000000330024001d0020121761ee42c333e1b9e77b60dd57c2053cd94512ab47f115e86eff50942cea31002b00020304")?
+    let ee = std.text.from_hex("080000280026000a00140012001d00170018001901000101010201030104001c0002400100000000002a0000")?
+    let shared = std.text.from_hex("f44194756ff9ec9d25180635d66ea6824c6ab3bf179977be37f723570e7ccb2e")?
+    let transcript = std.bytes.Bytes.new()
+    transcript.push_bytes(ch)
+    transcript.push_bytes(sh)
+    let secrets = no_secrets()
+    enter_handshake(mut secrets, .Sha256, psk[0..32], shared, transcript)
+    assert std.bytes.eq(secrets.client[0..32], std.text.from_hex("2faac08f851d35fea3604fcb4de82dc62c9b164a70974d0462e27f1ab278700f")?)
+    assert std.bytes.eq(secrets.server[0..32], std.text.from_hex("fe927ae271312e8bf0275b581c54eef020450dc4ecffaa05a1a35d27518e7803")?)
+    transcript.push_bytes(ee)
+    let sfin: [u8; 32] = [0; 32]
+    finished_into(secrets.server, .Sha256, transcript, mut sfin)
+    assert std.bytes.eq(sfin, std.text.from_hex("48d3e0e1b3d907c6acff145e16090388c77b05c050b634ab1a88bbd0dd1a34b2")?)
+    transcript.push_bytes(b"\x14\x00\x00\x20")
+    transcript.push_bytes(sfin)
+    enter_application(mut secrets, .Sha256, transcript)
+    assert std.bytes.eq(secrets.client[0..32], std.text.from_hex("2abbf2b8e381d23dbebe1dd2a7d16a8bf484cb4950d23fb7fb7fa8547062d9a1")?)
+    assert std.bytes.eq(secrets.server[0..32], std.text.from_hex("cc21f1bf8feb7dd5fa505bd9c4b468a9984d554a993dc49e6d285598fb672691")?)
+    wipe_secrets(mut secrets)
+    ticket.wipe()
+}
+
+/// Builds a NewSessionTicket message for tests.
+priv fn build_nst(lifetime: u32, age_add: u32, nonce: [u8], ticket: [u8], exts: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HS_NEW_SESSION_TICKET)
+    let msg = open_len(mut out, 3)
+    out.push_u32_be(lifetime)
+    out.push_u32_be(age_add)
+    let n = open_len(mut out, 1)
+    out.push_bytes(nonce)
+    close_len(mut out, n, 1)
+    let t = open_len(mut out, 2)
+    out.push_bytes(ticket)
+    close_len(mut out, t, 2)
+    let e = open_len(mut out, 2)
+    out.push_bytes(exts)
+    close_len(mut out, e, 2)
+    close_len(mut out, msg, 3)
+    out.into_vec()
+}
+
+test "NewSessionTicket validates framing and extensions per RFC 8446 §4.6.1" {
+    // Valid with unknown extension (0x1234) and 4-byte early_data (0x002a).
+    let ok = build_nst(3600, 1, b"\x01", b"\xaa\xbb", b"\x00\x2a\x00\x04\x00\x00\x01\x00\x12\x34\x00\x02\xab\xcd")
+    let _ = read_new_session_ticket(ok)?
+    // Empty ticket -> Decode.
+    let empty = try { read_new_session_ticket(build_nst(60, 1, "", "", ""))?; Option.None<tls.Rule> } catch { tls.RuleBroken { rule } => .Some(rule), BadHello { .. } => .Some(.Decode) }
+    assert empty == .Some(.Decode)
+    // Bad early_data length -> Decode; duplicate extension -> IllegalParameter; server_name -> IllegalParameter.
+    for (exts_hex, want) in [
+        ("002a00020000", tls.Rule.Decode),
+        ("1234000012340000", tls.Rule.IllegalParameter),
+        ("00000000", tls.Rule.IllegalParameter),
+    ] {
+        let got = try { read_new_session_ticket(build_nst(60, 1, "", b"\x01", std.text.from_hex(exts_hex) ?? []))?; Option.None<tls.Rule> } catch { tls.RuleBroken { rule } => .Some(rule), BadHello { .. } => .Some(.Decode) }
+        assert got == .Some(want)
+    }
+}
+
+test "flight parsers fail BadHello instead of trapping on messages shorter than 4 bytes" {
+    let spec = Profile.Chrome154.hello()
+    let sid: [u8; 32] = [0; 32]
+    let pki = test_pki()?
+    for n in 0u64..4 {
+        let short = Vec.filled<u8>(n, 0)
+        let sh: Option<Option<ServerHelloParts>> = try read_server_hello(short, spec, sid)
+        assert sh is .None
+        let ee: Option<Negotiated> = try read_encrypted_extensions(short, spec, tls.ServerName.parse(HOST)?)
+        assert ee is .None
+        let cc: Option<Vec<u8>> = try read_compressed_certificate(short, spec)
+        assert cc is .None
+        let cv: Option<()> = try read_certificate_verify(short, spec, pki.leaf, .None, .Sha256, "")
+        assert cv is .None
+    }
+}

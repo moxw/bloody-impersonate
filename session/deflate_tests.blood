@@ -1,0 +1,233 @@
+/// Tests for the incremental RFC 1951 (raw DEFLATE) and RFC 1950 (zlib) streaming decoder.
+namespace bloody_impersonate
+
+// Independent test vectors from Python 3.14's `zlib.compressobj` across levels, strategies and windows.
+priv const DF_ZLIB_EMPTY: str = "789c030000000001"
+priv const DF_RAW_EMPTY: str = "0300"
+priv const DF_ZLIB_STORED: str = "7801011f00e0ff73746f72656420626c6f636b207061796c6f61642030313233343536373839b42009f4"
+priv const DF_RAW_STORED: str = "011f00e0ff73746f72656420626c6f636b207061796c6f61642030313233343536373839"
+priv const DF_ZLIB_FIXED: str = "78014bcbac484d51c8284d4bcb4dcc53284a2d484d2c010a60324a522b4a14019c46115a"
+priv const DF_RAW_FIXED: str = "4bcbac484d51c8284d4bcb4dcc53284a2d484d2c010a60324a522b4a1401"
+priv const DF_ZLIB_W9: str = "18d32bce4dccc95128cfcc4bc92f573035345248aa2c492d56281e151e7ac2005dd19ec1"
+priv const DF_ZLIB_HUFF: str = "780105c18501c0300800b057788d0a75a8cbae5fe217514106e1fc800514ead42d0d40a58d25e7434cb9b0d4d6c75cfbdcf7f945549041383f6001853a754b03506963c9f910532e2cb5f531d73ef77d7e11156410ce0f5840a14eddd20054da58723ec4940b4b6d7dccb5cf7d9f5f44051984f3031650a853b734009536969c0f31e5c2525b1f73ed73dff70356b45191"
+priv const DF_RAW_DYN_L9: str = "0bc94855282ccd4cce56482aca2fcf5348cbaf50c82acd2d2856c82f4b2d5228014ae72456552aa4e4a7eb29848c2a1e498a191899985958d9d83938b9b87978f9f8050485844544c5c42524a5a46564e5e4151495945554d5d43534b5b47574f5f40d0c8d8c4d4ccdcc2d2cadac6d6cedec1d1c9d9c5d5cdddc3d3cbdbc7d7cfdfc030283824342c3c22322a3a26362e3e2131293925352d3d23332b3b27372f3f20b0a8b8a4b4acbca2b2aabaa6b6aebea1b1a9b9a5b5adbda3b3abbba7b7afbfa274c9c3479cad469d367cc9c357bcedc79f3172c5cb478c9d265cb57ac5cb57acdda75eb376cdcb479cbd66ddb77ecdcb57bcfde7dfb0f1c3c74f8c8d163c74f9c3c75faccd973e72f5cbc74f9cad56bd76fdcbc75fbcedd7bf71f3c7cf4f8c9d367cf5fbc7cf5facddb77ef3f7cfcf4f9cbd76fdf7ffcfcf5fbcfdf7fff01"
+priv const DF_ZLIB_DYN_L9: str = "78da0bc94855282ccd4cce56482aca2fcf5348cbaf50c82acd2d2856c82f4b2d5228014ae72456552aa4e4a7eb29848c2a1e498a191899985958d9d83938b9b87978f9f8050485844544c5c42524a5a46564e5e4151495945554d5d43534b5b47574f5f40d0c8d8c4d4ccdcc2d2cadac6d6cedec1d1c9d9c5d5cdddc3d3cbdbc7d7cfdfc030283824342c3c22322a3a26362e3e2131293925352d3d23332b3b27372f3f20b0a8b8a4b4acbca2b2aabaa6b6aebea1b1a9b9a5b5adbda3b3abbba7b7afbfa274c9c3479cad469d367cc9c357bcedc79f3172c5cb478c9d265cb57ac5cb57acdda75eb376cdcb479cbd66ddb77ecdcb57bcfde7dfb0f1c3c74f8c8d163c74f9c3c75faccd973e72f5cbc74f9cad56bd76fdcbc75fbcedd7bf71f3c7cf4f8c9d367cf5fbc7cf5facddb77ef3f7cfcf4f9cbd76fdf7ffcfcf5fbcfdf7fff01cda94164"
+
+/// Drives `DeflateDecoder` with `in_step`-byte input chunks (`0` = all) and `out_step` output cap,
+/// returning `(decoded, max_bytes_emitted_in_one_call)`.
+priv fn run_deflate_stream(mode: DeflateMode, wire: [u8], in_step: u64, out_step: u64) -> (Vec<u8>, u64) fails { DecodeError } {
+    let d = new_deflate_decoder(mode)
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let max_made: u64 = 0
+    while at < wire.len() {
+        let take = if in_step == 0 { wire.len() - at } else { std.num.min(in_step, wire.len() - at) }
+        let slice = wire[at..at + take]
+        let off: u64 = 0
+        loop {
+            let (used, made) = deflate_push_bounded(mut d, slice[off..slice.len()], out_step, mut out)?
+            if made > max_made { max_made = made }
+            off += used
+            if off == slice.len() {
+                if made == 0 || out_step == 0 { break }
+                // Keep draining pending match/stored output when hitting out_step.
+                let (_, more) = deflate_push_bounded(mut d, b"", out_step, mut out)?
+                if more > max_made { max_made = more }
+                if more == 0 { break }
+            }
+        }
+        at += take
+    }
+    loop {
+        let (made, done) = deflate_finish(mut d, out_step, mut out)?
+        if made > max_made { max_made = made }
+        if done { break }
+    }
+    (out, max_made)
+}
+
+@overflow(wrap)
+priv fn df_lcg(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed >> 33
+}
+
+test "incremental deflate/zlib matches Python vectors and std.compress across every byte split and budget" {
+    let cases: Vec<(DeflateMode, str)> = [
+        (.Auto, DF_ZLIB_EMPTY)
+        (.Auto, DF_RAW_EMPTY)
+        (.Auto, DF_ZLIB_STORED)
+        (.Auto, DF_RAW_STORED)
+        (.Auto, DF_ZLIB_FIXED)
+        (.Auto, DF_RAW_FIXED)
+        (.Auto, DF_ZLIB_W9)
+        (.Auto, DF_ZLIB_HUFF)
+        (.Auto, DF_RAW_DYN_L9)
+        (.Auto, DF_ZLIB_DYN_L9)
+        (.Zlib, DF_ZLIB_DYN_L9)
+        (.Raw, DF_RAW_DYN_L9)
+    ]
+    for (mode, hex) in cases {
+        let wire = std.text.from_hex(hex)?
+        let want = decode_deflate(wire.view_of(), 1_000_000)?
+        for in_step in [0u64, 1, 2, 7] {
+            for out_step in [0u64, 1, 13] {
+                let (got, max_made) = run_deflate_stream(mode, wire.view_of(), in_step, out_step)?
+                assert got == want
+                if out_step > 0 { assert max_made <= out_step }
+            }
+        }
+    }
+}
+
+test "incremental deflate/zlib handles >32 KiB ring wrap-around and random chunk splits differentially" {
+    // 70 KiB mixed repetitive + pseudo-random payload forces sliding-window wrap-around (> 32 KiB).
+    let src = Vec.with_capacity<u8>(70_000)
+    let seed: u64 = 0xdeadbeef1234
+    for i in 0u64..70_000 {
+        if (i / 1024) % 2 == 0 {
+            src.push(((i % 97) + 32).to_u8())
+        } else {
+            src.push((df_lcg(mut seed) & 0xff).to_u8())
+        }
+    }
+    let zlib_wire = std.compress.deflate.deflate_zlib(src.view_of())
+    let raw_wire = std.compress.deflate.deflate(src.view_of())
+
+    for wire in [zlib_wire, raw_wire] {
+        let d = new_deflate_decoder(.Auto)
+        let out: Vec<u8> = []
+        let at: u64 = 0
+        while at < wire.len() {
+            let step = 1 + (df_lcg(mut seed) % 137)
+            let take = std.num.min(step, wire.len() - at)
+            let off: u64 = 0
+            while off < take {
+                let (used, made) = deflate_push_bounded(mut d, wire.view_of()[at + off..at + take], 4096, mut out)?
+                assert made <= 4096
+                off += used
+            }
+            at += take
+        }
+        loop {
+            let (made, done) = deflate_finish(mut d, 4096, mut out)?
+            assert made <= 4096
+            if done { break }
+        }
+        assert out == src
+    }
+}
+
+test "deflate/zlib refuses truncation, trailing garbage, bad checksums, and matches one-shot on bit flips" {
+    // Every proper prefix of valid streams fails Broken, and trailing garbage byte fails Broken.
+    for hex in [DF_ZLIB_EMPTY, DF_RAW_EMPTY, DF_ZLIB_STORED, DF_RAW_STORED, DF_ZLIB_FIXED, DF_RAW_FIXED, DF_ZLIB_W9] {
+        let wire = std.text.from_hex(hex)?
+        for cut in 0u64..wire.len() {
+            assert (try run_deflate_stream(.Auto, wire.view_of()[0..cut], 1, 0)) == .Err(DecodeError.Broken)
+        }
+        let extra = wire.clone()
+        extra.push(0x42)
+        assert (try run_deflate_stream(.Auto, extra.view_of(), 1, 0)) == .Err(DecodeError.Broken)
+    }
+
+    // Invalid BTYPE=3, bad NLEN, bad Adler-32, FDICT=1 in Zlib mode, dist past CINFO window.
+    for (mode, hex) in [
+        (DeflateMode.Raw, "0700")
+        (DeflateMode.Raw, "01020000006162")
+        (DeflateMode.Zlib, "789ccb48cdc9c95748cac9cf4fa95428cf2fca49010042260707")
+        (DeflateMode.Zlib, "78bb030000000001")
+    ] {
+        let wire = std.text.from_hex(hex)?
+        assert (try run_deflate_stream(mode, wire.view_of(), 1, 0)) == .Err(DecodeError.Broken)
+    }
+
+    // Bit-flip fuzzing against std.compress.deflate one-shot (`inflate_zlib` / `inflate_raw`):
+    // never traps, and never disagrees on success vs failure or decoded bytes.
+    let fuzz_targets: Vec<(DeflateMode, Vec<u8>)> = [
+        (.Zlib, std.text.from_hex(DF_ZLIB_FIXED)?)
+        (.Raw, std.text.from_hex(DF_RAW_FIXED)?)
+        (.Zlib, std.text.from_hex(DF_ZLIB_STORED)?)
+        (.Raw, std.text.from_hex(DF_RAW_DYN_L9)?)
+        (.Zlib, std.text.from_hex(DF_ZLIB_DYN_L9)?)
+    ]
+    let seed: u64 = 0xcafebabe
+    for (mode, base) in fuzz_targets {
+        for _ in 0u64..80 {
+            let mut_wire = base.clone()
+            let byte_i = df_lcg(mut seed) % mut_wire.len()
+            let bit_i = df_lcg(mut seed) % 8
+            mut_wire[byte_i] = mut_wire[byte_i] ^ (1u8 << bit_i.to_u8())
+            let ref_res: Result<Vec<u8>, DecodeError> = if mode is .Zlib {
+                try {
+                    let v = try { std.compress.deflate.inflate_zlib(mut_wire.view_of(), std.compress.deflate.Options { max_out: 262_144 })? } catch { _ => fail DecodeError.Broken }
+                    v
+                }
+            } else {
+                try {
+                    let v = try { std.compress.deflate.inflate_raw(mut_wire.view_of(), 262_144)? } catch { _ => fail DecodeError.Broken }
+                    v
+                }
+            }
+            let got_res: Result<(Vec<u8>, u64), DecodeError> = try run_deflate_stream(mode, mut_wire.view_of(), 3, 256)
+            match (ref_res, got_res) {
+                (.Ok(want), .Ok((got, _))) => assert got == want
+                (.Err(_), .Err(_)) => ()
+                // Note: stdlib inflate_raw accepts trailing bytes only if exact check passes; both must agree.
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "deflate/zlib decompression bomb stays strictly bounded per read step" {
+    let big = Vec.filled<u8>(524_288, 'a')
+    for wire in [std.compress.deflate.deflate_zlib(big.view_of()), std.compress.deflate.deflate(big.view_of())] {
+        assert wire.len() < 2048
+        let (got, max_made) = run_deflate_stream(.Auto, wire.view_of(), 0, 4096)?
+        assert got.len() == big.len() && max_made == 4096 && got == big
+    }
+}
+
+test "deflate rebuilds its fixed Huffman tables after a dynamic block" {
+    // Python zlib: a fixed block, a dynamic one of 400 bytes, then two fixed ones, with empty stored blocks between.
+    let wire = std.text.from_hex("4acbac484d51c8cf4bd55100000000ffff04c1011200210400c0b7ba12a648a3f8feed028f48ffc0c20af63d1d5f07ddecd60844b22573212cc525b7bc729a1ca739dc49259ec641021e91fe818515ec7b3abe0ebad9ad1188644be642588a4b6e79e534394e73b8934a3c8d83043c22fd030b2bd8f7747c1d74b35b2310c996cc85b01497dcf2ca69729ce6702795781a07097844fa071656b0efe9f83ae866b74620922d990b61292eb9e595d3e438cde14e2af1340e12f088f40f2cac60dfd3f175d0cd6e8d40245b3217c2525c72cb2ba7c9719ac39d54e2691c24e011e91f5858c1bea7e3eba09bdd1a8148b6642e84a5b8e496574e93e3f4030000ffff4acbac484d512829cf07000000ffff4bcbac484d512829cf0700")?
+    let want = std.bytes.of_str("fixed one, ")
+    for i in 0u64..400 { want.push((97 + (i * i * 7 + i / 3) % 23).to_u8()) }
+    for b in std.bytes.of_str("fixed twofixed two") { want.push(b) }
+    for step in [0u64, 1, 7] {
+        let (got, _) = run_deflate_stream(.Raw, wire.view_of(), step, 4096)?
+        assert got == want
+    }
+}
+
+test "deflate fast-path edge splits and 64 KiB of empty fixed blocks stay exact and bounded" {
+    // 48 KiB mixed payload crossing 32 KiB window boundary, tested right around fast-loop margins (8 B in, 266 B out).
+    let src = Vec.with_capacity<u8>(49_152)
+    let seed: u64 = 0x123456789abc
+    for i in 0u64..49_152 {
+        if (i / 512) % 3 == 0 {
+            src.push(((i % 61) + 48).to_u8())
+        } else {
+            src.push((df_lcg(mut seed) & 0xff).to_u8())
+        }
+    }
+    let z_wire = std.compress.deflate.deflate_zlib(src.view_of())
+    for in_step in [7u64, 8, 9, 17] {
+        for out_step in [265u64, 266, 267] {
+            let (got, max_made) = run_deflate_stream(.Zlib, z_wire.view_of(), in_step, out_step)?
+            assert got == src && max_made <= out_step
+        }
+    }
+
+    // 64 KiB of 10-bit empty fixed blocks (52,427 non-final + 1 final) must decode cleanly with zero output.
+    let w = BrBitWriter { out: Vec.with_capacity<u8>(65_540), buf: 0, count: 0 }
+    for _ in 0u64..52_427 {
+        br_bw_put(mut w, 2, 3)
+        br_bw_put(mut w, 0, 7)
+    }
+    br_bw_put(mut w, 3, 3)
+    br_bw_put(mut w, 0, 7)
+    let empty_blocks = br_bw_finish(mut w)
+    let (got_empty, _) = run_deflate_stream(.Raw, empty_blocks.view_of(), 16_384, STREAM_DECODE_STEP)?
+    assert got_empty.is_empty()
+}

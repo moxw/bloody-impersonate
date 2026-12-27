@@ -1,0 +1,148 @@
+/// TLS 1.3 (RFC 8446 §4.6.1) and TLS 1.2 (RFC 5077, RFC 7627) session tickets, single-use and
+/// bound to one host and the trust store that vouched for it.
+/// Tests: client/tls_tests.blood, client/tls12_tests.blood.
+namespace bloody_impersonate
+
+/// Seven days in seconds: the longest a client may keep a ticket (RFC 8446 §4.6.1).
+priv const TICKET_MAX_LIFETIME: u32 = 604800
+/// Default lifetime (2 hours) when a TLS 1.2 server sends lifetime_hint 0 ("unspecified", RFC 5077 §3.3).
+priv const TICKET12_DEFAULT_LIFETIME: u32 = 7200
+/// The most tickets kept per connection: the newest two.
+priv const TICKETS_MAX: u64 = 2
+/// The largest opaque ticket kept, so a ClientHello with ML-KEM and a retry cookie still fits in
+/// its 16-bit extension block.
+priv const TICKET_MAX_LEN: u64 = 16384
+
+/// A TLS 1.3 or TLS 1.2 session ticket, holding everything needed for one resumed handshake to
+/// `host`. Call `wipe` when discarding one unused.
+pub struct Ticket {
+    pub host: str
+    pub suite: tls.CipherSuite
+    pub alpn: Option<str>
+    /// Seconds from `received` until the ticket expires (capped at 7 days, RFC 8446 §4.6.1).
+    pub lifetime: u32
+    pub received: std.time.Timestamp
+    /// TLS version this ticket resumes (`TLS_1_3` or `TLS_1_2`).
+    pub version: u16 = TLS_1_3
+    priv name: tls.ServerName
+    /// The fingerprint of the `TrustStore` the server's certificate was verified against. A resumed
+    /// handshake shows no certificate, so the ticket stands for that check and no other.
+    priv trust: [u8; 32]
+    /// TLS 1.2 wire cipher suite code (0 for TLS 1.3, where `suite` is unambiguous).
+    priv suite_code: u16 = 0
+    priv age_add: u32
+    priv bytes: std.bytes.Bytes
+    /// PSK for TLS 1.3 (bytes past `suite.hash().len()` are zero), or extended master secret for
+    /// TLS 1.2 (RFC 7627): 48 bytes. On the heap, so that moving a ticket leaves no copy to wipe.
+    priv psk: std.bytes.Bytes
+}
+
+/// Whether `t` is past its lifetime at `now`, or `now` precedes when it was received.
+pub fn Ticket.is_expired(t: Ticket, now: std.time.Timestamp) -> bool {
+    if now.ns < t.received.ns { return true }
+    let limit: i64 = t.lifetime.to_i64() * 1_000_000_000
+    if t.received.ns > std.i64.MAX - limit { false } else { now.ns >= t.received.ns + limit }
+}
+
+/// Wipes the ticket's PSK and opaque bytes.
+pub fn Ticket.wipe(mut t: Ticket) {
+    t.psk.zeroize()
+    t.bytes.zeroize()
+}
+
+priv fn psk_bytes(secret: [u8; 48]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(48)
+    out.push_bytes(secret)
+    out
+}
+
+priv fn wipe_opt_ticket(mut slot: Option<Ticket>) {
+    let old = std.mem.replace(mut slot, .None)
+    match move old {
+        .Some(t) => t.wipe()
+        .None => ()
+    }
+}
+
+/// Whether `spec` offers at least one TLS 1.3 cipher suite using `hash`.
+priv fn spec_offers_hash(spec: HelloSpec, hash: tls.HashAlg) -> bool {
+    for code in spec.cipher_suites {
+        if tls.CipherSuite.from_code(code) is .Some(s) && s.hash() == hash { return true }
+    }
+    false
+}
+
+/// Whether `t` may be offered to `name` under `spec` at `now`.
+priv fn ticket_usable(t: Ticket, spec: HelloSpec, name: tls.ServerName, now: std.time.Timestamp) -> bool {
+    if t.name != name || t.is_expired(now) || t.bytes.is_empty() || t.bytes.len() > TICKET_MAX_LEN { return false }
+    if t.version == TLS_1_3 {
+        spec_offers(spec, EXT_PSK_MODES) && spec_offers_hash(spec, t.suite.hash())
+    } else if t.version == TLS_1_2 {
+        spec_offers_version(spec, TLS_1_2)
+            && spec_offers(spec, EXT_SESSION_TICKET)
+            && spec_offers(spec, EXT_EXTENDED_MASTER_SECRET)
+            && spec.cipher_suites.contains(t.suite_code)
+            && !is_grease(t.suite_code)
+            && tls12_suite(t.suite_code) is .Some((s, _))
+            && s == t.suite
+    } else {
+        false
+    }
+}
+
+/// Obfuscated ticket age in milliseconds (§4.2.11.1): `(age_ms + ticket_age_add) mod 2^32`.
+priv fn ticket_obfuscated_age(t: Ticket, now: std.time.Timestamp) -> u32 {
+    let age_ms: u64 = if now.ns > t.received.ns { ((now.ns - t.received.ns) / 1_000_000).to_u64() } else { 0 }
+    ((age_ms + t.age_add.to_u64()) & 0xffff_ffff).to_u32()
+}
+
+/// The wire length of a single-entry `pre_shared_key` extension, header included (§4.2.11).
+priv fn psk_extension_len(ticket_len: u64, hash: tls.HashAlg) -> u64 {
+    // 4 (ext hdr) + 2 (ids len) + 2 (id len) + ticket_len + 4 (age) + 2 (binders len) + 1 (binder len) + hash_len
+    15 + ticket_len + hash.len()
+}
+
+/// Whether `offered` remains valid after a HelloRetryRequest chose `hash` (§4.1.2, §4.2.11.2).
+/// A TLS 1.2 ticket in `session_ticket` stays verbatim in ClientHello2 per §4.1.2.
+priv fn retry_keeps_ticket(offered: Option<Ticket>, hash: tls.HashAlg, now: std.time.Timestamp) -> bool {
+    match offered {
+        .Some(t) if t.version == TLS_1_3 => t.suite.hash() == hash && !t.is_expired(now)
+        .Some(t) if t.version == TLS_1_2 => true
+        _ => false
+    }
+}
+
+/// Validates ServerHello's `pre_shared_key` extension against `offered` and copies the PSK into
+/// `psk` (§4.2.11). `roots` must still be the store the ticket was verified against.
+priv fn select_psk(offered: Option<Ticket>, suite: tls.CipherSuite, msg: [u8], body: WireReader, roots: tls.TrustStore, mut psk: [u8; 48])
+    fails { BadHello, tls.RuleBroken, tls.CertRejected } {
+    let r = body
+    let selected = wire_u16(mut r, msg)?
+    wire_done(r)?
+    match offered {
+        .Some(t) if t.version == TLS_1_3 => {
+            if selected != 0 || suite.hash() != t.suite.hash() { fail broken(.IllegalParameter) }
+            if t.trust != roots.fingerprint() { fail tls.CertRejected { fault: .UnknownIssuer, depth: 0 } }
+            for i in 0..suite.hash().len() { psk[i] = t.psk.byte(i) }
+        }
+        _ => fail broken(.UnsupportedExtension)
+    }
+}
+
+/// Calls `write_hello` with an optional borrowed ticket.
+priv fn write_client_hello(
+    spec: HelloSpec, host: str, seed: [u8; 32], retry: HelloRetry,
+    offered: Option<Ticket>, now: std.time.Timestamp, prefix: [u8], mut out: std.bytes.Bytes,
+) fails { HelloError } {
+    match offered {
+        .Some(t) if t.version == TLS_1_3 => {
+            let hash = t.suite.hash()
+            let offer = PskOffer { hash, age: ticket_obfuscated_age(t, now) }
+            write_hello(spec, host, seed, retry, .Some(offer), t.bytes.view_of(), t.psk.view_range(0, hash.len()), prefix, mut out)?
+        }
+        .Some(t) if t.version == TLS_1_2 => {
+            write_hello(spec, host, seed, retry, .None, t.bytes.view_of(), "", prefix, mut out)?
+        }
+        _ => write_hello(spec, host, seed, retry, .None, "", "", prefix, mut out)?
+    }
+}

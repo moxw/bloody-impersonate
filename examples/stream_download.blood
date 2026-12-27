@@ -1,0 +1,32 @@
+/// Stream a download to a file while enforcing a maximum byte limit.
+///
+/// `blood run bloody_impersonate.examples.stream_download.main -- URL OUT_PATH [MAX_BYTES]`
+namespace bloody_impersonate.examples
+
+pub fn bloody_impersonate.examples.stream_download.main() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { tls.Error, std.sys.IoError, bloody_impersonate.RequestError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    let url = args.get_cloned(0) ?? "https://example.com"
+    let out_path = args.get_cloned(1) ?? "download.bin"
+    let max_bytes: u64 = if args.len() > 2 { std.num.parse_u64(args[2])? } else { 1_048_576 }
+    let s = bloody_impersonate.Session.new(bloody_impersonate.SessionOptions { profile: .Chrome154 })?
+    defer { s.close() }
+    let page = s.open(bloody_impersonate.Request { url })?
+    defer { page.close(mut s) }
+    let fd = std.sys.Fs.open(out_path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let part = std.bytes.Bytes.new()
+    let total: u64 = 0
+    while page.read(mut part)? {
+        if total + part.len() > max_bytes {
+            std.sys.Stdio.eprintln("download exceeded $max_bytes bytes")
+            return 1
+        }
+        std.sys.Fs.write_all(fd, part)?
+        total += part.len()
+        part.clear()
+    }
+    std.sys.Stdio.write_out("status=${page.status} saved=$total bytes to $out_path\n")?
+    0
+}

@@ -1,0 +1,68 @@
+namespace bloody_impersonate
+
+/// Decodes `hex` and writes the fields the way RFC 7541 Appendix C lists them.
+priv fn listed(mut d: HpackDecoder, hex: str) -> str fails { BadFields, std.Malformed } {
+    let fields = read_fields(mut d, std.text.from_hex(hex)?)?
+    std.text.join(["${f.name}: ${f.value}" for f in fields], "\n")
+}
+
+// RFC 7541 Appendix C.6: three responses, Huffman-coded, in a table of 256 bytes that evicts.
+test "the RFC's responses decode, and leave the table the RFC says" {
+    let d = hpack_decoder(256)
+    let date = "date: Mon, 21 Oct 2013 20:13:21 GMT\nlocation: https://www.example.com"
+    assert listed(mut d, "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3")?
+        == ":status: 302\ncache-control: private\n$date"
+    assert d.used == 222
+    assert listed(mut d, "4883640effc1c0bf")? == ":status: 307\ncache-control: private\n$date"
+    assert d.used == 222
+    let last = listed(mut d, "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007")?
+    assert last.starts_with(":status: 200\ncache-control: private\ndate: Mon, 21 Oct 2013 20:13:22 GMT\n")
+    assert last.ends_with("\ncontent-encoding: gzip\nset-cookie: foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1")
+    assert d.used == 215
+}
+
+test "a server may use all of the table a browser offers, and no more" {
+    // Size 65536, as Go's servers set it at once; then 65537.
+    assert listed(mut hpack_decoder(65536), "3fe1ff0388")? == ":status: 200"
+    assert (try hpack_read(mut hpack_decoder(65536), b"\x3f\xe2\xff\x03\x88")) is .Err(_)
+    assert (try hpack_read(mut hpack_decoder(4096), b"\x3f\xe1\xff\x03\x88")) is .Err(_)
+    // 1,000 fields go in, and each is still found where it should be.
+    let d = hpack_decoder(65536)
+    let block = std.bytes.Bytes.new()
+    block.push_bytes(b"\x3f\xe1\xff\x03")
+    for n in 1000u64..2000 { block.push_str("\x40\x01x\x04$n") }
+    assert hpack_read(mut d, block)?.len() == 1000 && d.used == 37000
+    for back in [1u64, 500, 1000] {
+        let one = std.bytes.Bytes.new()
+        push_hpack_int(mut one, 0x80, 7, 61 + back)
+        assert read_fields(mut d, one)? == [Header { name: "x", value: "${2000 - back}" }]
+    }
+    // Shrunk to hold 100, the newest stay.
+    let shrink = std.bytes.Bytes.new()
+    push_hpack_int(mut shrink, 0x20, 5, 3700)
+    push_hpack_int(mut shrink, 0x80, 7, 61 + 100)
+    assert read_fields(mut d, shrink)? == [Header { name: "x", value: "1900" }] && d.table.len() - d.first == 100
+}
+
+test "broken blocks are refused" {
+    for hex in [
+        "80"                     // index 0
+        "be"                     // an entry the table doesn't have
+        "ffffffffff7f"           // an integer without end
+        "40"                     // no name
+        "400a61"                 // a name longer than the block
+        "8820"                   // a size after the first field
+        "202122"                 // more than two size updates in one block (§4.2)
+        "2520"                   // second size update smaller than the first (§4.2)
+        "0085ffffffffff0161"     // the end-of-string code
+        "0081180161"      // 'a' and padding that isn't ones
+        "0082ffff0161"           // sixteen bits of padding
+    ] { assert (try hpack_read(mut hpack_decoder(4096), std.text.from_hex(hex)?)) is .Err(_) }
+    // Few bytes that say a lot: one entry of 4,000 bytes, a hundred times over.
+    let bomb = std.bytes.Bytes.new()
+    bomb.push_bytes(b"\x40\x01x")
+    push_hpack_int(mut bomb, 0, 7, 4000)
+    bomb.push_bytes(Vec.filled<u8>(4000, 'a'))
+    bomb.push_bytes(Vec.filled<u8>(100, 0xbe))
+    assert (try hpack_read(mut hpack_decoder(4096), bomb)) is .Err(_)
+}

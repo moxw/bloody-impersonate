@@ -1,0 +1,171 @@
+/// Each profile's hello is written, read back and fingerprinted. The expected values were worked
+/// out by a separate Python script from curl-impersonate's signature files; where a file carries
+/// published hashes the script agrees with them (aside from stale desktop third_party metadata in
+/// chrome_131_android and chrome_133).
+namespace bloody_impersonate
+
+priv const HOST: str = "www.example.com"
+
+priv fn test_seed(n: u64) -> [u8; 32] {
+    let seed: [u8; 32] = [0x5a; 32]
+    std.bytes.store_u64_be_slice(mut seed, 0, n)
+    seed
+}
+
+priv fn hello_of(p: Profile, host: str, n: u64) -> ClientHello fails { HelloError, BadHello } {
+    let out = std.bytes.Bytes.new()
+    p.hello().write_into(host, test_seed(n), mut out)?
+    ClientHello.parse(out)?
+}
+
+priv fn check_profile(p: Profile, ja3n: str, ja4: str) needs { std.test.Asserts } fails { HelloError, BadHello } {
+    for n in 0u64..8 {
+        let h = hello_of(p, HOST, n)?
+        std.test.assert_eq("ja3n of ${p.name()}", h.ja3n()?, ja3n)
+        std.test.assert_eq("ja4 of ${p.name()}", h.ja4()?, ja4)
+    }
+}
+
+test "every profile matches its independent JA3N and JA4 from curl-impersonate" {
+    let cases: Vec<(Profile, str, str)> = [
+        (.Chrome100, "aa56c057ad164ec4fdcb7a5a283be9fc", "t13d1516h2_8daaf6152771_e5627efa2ab1")
+        (.Chrome110, "aa56c057ad164ec4fdcb7a5a283be9fc", "t13d1516h2_8daaf6152771_e5627efa2ab1")
+        (.Chrome123, "473f0e7c0b6a0f7b049072f4e683068b", "t13d1516h2_8daaf6152771_02713d6af862")
+        (.Chrome124, "4c9ce26028c11d7544da00d3f7e4f45c", "t13d1516h2_8daaf6152771_02713d6af862")
+        (.Chrome131, "dee19b855b658c6aa0f575eda2525e19", "t13d1516h2_8daaf6152771_02713d6af862")
+        (.Chrome131Android, "473f0e7c0b6a0f7b049072f4e683068b", "t13d1516h2_8daaf6152771_02713d6af862")
+        (.Chrome133a, "8e19337e7524d2573be54efb2b0784c9", "t13d1516h2_8daaf6152771_d8a2da3f94cd")
+        (.Chrome136, "8e19337e7524d2573be54efb2b0784c9", "t13d1516h2_8daaf6152771_d8a2da3f94cd")
+        (.Chrome142, "8e19337e7524d2573be54efb2b0784c9", "t13d1516h2_8daaf6152771_d8a2da3f94cd")
+        (.Chrome150, "8e19337e7524d2573be54efb2b0784c9", "t13d1516h2_8daaf6152771_806a8c22fdea")
+        (.Chrome154, "bd4930bd9b000ee684830e44bab76fdf", "t13d1517h2_8daaf6152771_cb7bf5808d99")
+        (.Edge101, "aa56c057ad164ec4fdcb7a5a283be9fc", "t13d1516h2_8daaf6152771_e5627efa2ab1")
+        (.Firefox133, "90634f51dcf65fc506946108904d6913", "t13d1716h2_5b57614c22b0_eeeea6562960")
+        (.Firefox135, "e4147a4860c1f347354f0a84d8787c02", "t13d1717h2_5b57614c22b0_3cbfd9057e0d")
+        (.Firefox144, "e4147a4860c1f347354f0a84d8787c02", "t13d1717h2_5b57614c22b0_3cbfd9057e0d")
+        (.Firefox160, "f9c6a2c424206e61efb6c1a6325596b5", "t13d1517h2_8daaf6152771_3cbfd9057e0d")
+        (.Tor145, "7b0f620d5ed159195cfe1b7e75b25ef3", "t13d1513h2_8daaf6152771_748f4c70de1c")
+        (.Safari170, "44f7ed5185d22c92b96da72dbe68d307", "t13d2014h2_a09f3c656075_14788d8d241b")
+        (.Safari172Ios, "44f7ed5185d22c92b96da72dbe68d307", "t13d2014h2_a09f3c656075_14788d8d241b")
+        (.Safari180, "44f7ed5185d22c92b96da72dbe68d307", "t13d2014h2_a09f3c656075_e42f34c56612")
+        (.Safari180Ios, "44f7ed5185d22c92b96da72dbe68d307", "t13d2014h2_a09f3c656075_e42f34c56612")
+        (.Safari184, "44f7ed5185d22c92b96da72dbe68d307", "t13d2014h2_a09f3c656075_e42f34c56612")
+        (.Safari184Ios, "44f7ed5185d22c92b96da72dbe68d307", "t13d2014h2_a09f3c656075_e42f34c56612")
+        (.Safari260, "e705d4fe76d15abbdc3665ddc02b25c0", "t13d2014h2_a09f3c656075_d0a99439f9b1")
+        (.Safari260Ios, "a613b7767166e69daac34695fac17904", "t13d2015h2_a09f3c656075_c258b721e490")
+        (.Safari2601, "63eaa93caec132011d68ceb96955c1ee", "t13d2013h2_a09f3c656075_7f0f34a4126d")
+        (.Safari270, "63eaa93caec132011d68ceb96955c1ee", "t13d2013h2_a09f3c656075_7f0f34a4126d")
+        (.Safari270Ios, "63eaa93caec132011d68ceb96955c1ee", "t13d2013h2_a09f3c656075_7f0f34a4126d")
+    ]
+    assert cases.len() == PROFILES.len()
+    for (p, ja3n, ja4) in cases { check_profile(p, ja3n, ja4)? }
+}
+
+test "the profiles that do not permute have one JA3" {
+    let fixed: Vec<(Profile, str)> = [
+        (.Chrome100, "cd08e31494f9531f560d64c695473da9")
+        (.Edge101, "cd08e31494f9531f560d64c695473da9")
+        (.Firefox133, "2d692a4485ca2f5f2b10ecb2d2909ad3")
+        (.Firefox135, "6f7889b9fb1a62a9577e685c1fcfa919")
+        (.Firefox144, "6f7889b9fb1a62a9577e685c1fcfa919")
+        (.Firefox160, "9d42e90b0225e779f03141ddcd699df2")
+        (.Tor145, "0faf2a91198d40dbd58b9308f3fca2fd")
+        (.Safari170, "773906b0efdefa24a7f2b8eb6985bf37")
+        (.Safari172Ios, "773906b0efdefa24a7f2b8eb6985bf37")
+        (.Safari180, "773906b0efdefa24a7f2b8eb6985bf37")
+        (.Safari180Ios, "773906b0efdefa24a7f2b8eb6985bf37")
+        (.Safari184, "773906b0efdefa24a7f2b8eb6985bf37")
+        (.Safari184Ios, "773906b0efdefa24a7f2b8eb6985bf37")
+        (.Safari260, "6618231821d2d40f8d1859f5a43a0307")
+        (.Safari260Ios, "fb3660676bafc9799c86bd51a1ea12f5")
+        (.Safari2601, "ecdf4f49dd59effc439639da29186671")
+        (.Safari270, "ecdf4f49dd59effc439639da29186671")
+        (.Safari270Ios, "ecdf4f49dd59effc439639da29186671")
+    ]
+    for (p, ja3) in fixed { std.test.assert_eq("ja3 of ${p.name()}", hello_of(p, HOST, 1)?.ja3()?, ja3) }
+}
+
+test "a profile is found by its name and aliases" {
+    for p in PROFILES { assert Profile.from_name(p.name()) is .Some(found) && found == p }
+    assert Profile.from_name("chrome") is .Some(.Chrome154)
+    assert Profile.from_name("chrome133") is .Some(.Chrome133a)
+    assert Profile.from_name("edge") is .Some(.Edge101)
+    assert Profile.from_name("firefox") is .Some(.Firefox160)
+    assert Profile.from_name("safari") is .Some(.Safari270)
+    assert Profile.from_name("tor") is .Some(.Tor145)
+    assert Profile.from_name("netscape4") is .None
+}
+
+/// Blanks what is random in a hello: random, session id, the keys and the GREASE ECH bytes.
+priv fn blanked(hello: [u8]) -> Vec<u8> {
+    let out = std.slice.to_vec(hello)
+    let parsed = ClientHello.parse(hello) ?? { assert false; return out }
+    let secrets: Vec<Vec<u8>> = [parsed.random.clone(), parsed.session_id.clone()]
+    for share in parsed.key_shares() ?? [] { secrets.push(share.key.clone()) }
+    if parsed.extension(EXT_ECH) is .Some(ech) {
+        // config_id, the encapsulated key and the payload, but not the lengths between them.
+        for (from, to) in [(5u64, 6u64), (8u64, 40u64), (42u64, ech.len)] {
+            secrets.push(std.slice.to_vec(ech[from..to]))
+        }
+    }
+    for secret in secrets {
+        if secret.len() < 2 { continue }
+        let at = std.bytes.find(out, 0, out.len(), secret)
+        while at < out.len() {
+            for i in 0u64..secret.len() { out[at + i] = 0xee }
+            at = std.bytes.find(out, 0, out.len(), secret)
+        }
+    }
+    out
+}
+
+/// The offset of the byte in ECH that `blanked` leaves: config_id is too short to search for.
+priv fn blank_config_id(mut hello: Vec<u8>) {
+    let at = std.bytes.find(hello, 0, hello.len(), b"\xfe\x0d")
+    if at < hello.len() { hello[at + 9] = 0xee }
+}
+
+test "Firefox 160's hello is Firefox 161's, byte for byte, but for its random parts" {
+    let theirs = blanked(capture(CAPTURE_FIREFOX_161)?.view_of()[5..1887])
+    blank_config_id(mut theirs)
+    let same: u64 = 0
+    for n in 0u64..16 {
+        let out = std.bytes.Bytes.new()
+        Profile.Firefox160.hello().write_into("localhost", test_seed(n), mut out)?
+        let ours = blanked(out)
+        blank_config_id(mut ours)
+        assert ours.len() == theirs.len()
+        // The ECH AEAD is AES-128-GCM or ChaCha20-Poly1305 at random: this capture has the second.
+        if std.bytes.eq(ours, theirs) { same += 1 }
+    }
+    assert same > 0 && same < 16
+}
+
+/// Every extension but the random ones as `code:body`, GREASE written as one value, sorted.
+priv fn extension_shapes(h: ClientHello, skip: u16) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in h.extensions {
+        if e.code == skip { continue }
+        let body = e.body.clone()
+        let code = if is_grease(e.code) { GREASE } else { e.code }
+        let lists = code == EXT_SUPPORTED_GROUPS || code == EXT_SIGNATURE_ALGORITHMS
+        if lists || code == EXT_SUPPORTED_VERSIONS || code == EXT_KEY_SHARE {
+            let i: u64 = if code == EXT_SUPPORTED_VERSIONS { 1 } else { 2 }
+            if is_grease(std.bytes.load_u16_be(body, i)) { std.bytes.store_u16_be_slice(mut body, i, GREASE) }
+        }
+        // A key share keeps its GREASE entry and first group; ECH its suite. Lengths follow.
+        let shown: u64 = if code == EXT_KEY_SHARE { 11 } else if code == EXT_ECH { 5 } else { body.len() }
+        let size = if code == EXT_ECH { "144..240" } else { "${body.len()}" }
+        out.push("$code:$size:${std.enc.hex_str(body.view_of()[0..shown])}")
+    }
+    out.sort()
+    out
+}
+
+test "Chrome 154 has the extensions Chromium 158 sends, trust anchors aside" {
+    let theirs = ClientHello.parse(capture(CAPTURE_BRAVE_158_A)?)?
+    let ours = hello_of(.Chrome154, "localhost", 3)?
+    std.test.assert_eq("extensions", std.text.join(extension_shapes(ours, EXT_TRUST_ANCHORS), "\n"), std.text.join(extension_shapes(theirs, EXT_TRUST_ANCHORS), "\n"))
+    assert join_hex(ours.cipher_suites) == join_hex(theirs.cipher_suites)
+    assert is_grease(ours.cipher_suites[0]) && is_grease(theirs.cipher_suites[0])
+}

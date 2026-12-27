@@ -1,0 +1,351 @@
+/// ML-KEM-768 (FIPS 203) and the round-3 Kyber-768 it came from, client side: make a key pair and
+/// open the server's ciphertext. Chrome 124 to 130 offer the older one, everything since the newer.
+///
+/// UNAUDITED. Secret-dependent steps avoid branches and table lookups, and nothing checks that the
+/// compiler keeps them that way.
+/// Tests: kem/kyber_tests.blood, against Go's crypto/mlkem and Cloudflare's CIRCL.
+namespace bloody_impersonate
+
+pub const KYBER_PUBLIC_LEN: u64 = 1184
+pub const KYBER_CIPHERTEXT_LEN: u64 = 1088
+
+/// The two differ only in hashing: FIPS 203 adds a domain byte to key generation and drops the
+/// final hash over the ciphertext.
+@derive(Copy, Eq, Show)
+pub enum KyberKind { MlKem768, Round3 }
+
+priv const KY_Q: u32 = 3329
+priv const KY_K: u64 = 3
+
+/// 17^bitrev7(i) mod q (FIPS 203 Appendix A).
+priv const KY_ZETAS: [u16; 128] = [
+    1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+    296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+    289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+    2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+    17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+    1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+    2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+]
+
+/// A client's key pair, all of it derived from 64 bytes of seed.
+pub struct KyberKey {
+    priv kind: KyberKind
+    /// The secret vector, in the NTT domain.
+    priv s: [u16; 768]
+    priv public: Vec<u8>
+    /// SHA3-256 of `public`.
+    priv public_hash: [u8; 32]
+    /// What a refused ciphertext's key is made from.
+    priv z: [u8; 32]
+}
+
+/// floor(x / q) and x mod q without a division (Barrett).
+@overflow(wrap)
+priv fn ky_divmod(x: u32) -> (u32, u32) {
+    let quotient: u32 = ((x.to_u64() * 1290167) >> 32).to_u32()
+    let rest: u32 = x - quotient * KY_Q
+    // rest < 2q: take q away once more unless that would borrow; black_box keeps LLVM from
+    // folding the mask into a branch or conditional move.
+    let over: u32 = (1u32 - ((rest - KY_Q) >> 31)).black_box()
+    let mask: u32 = (0u32 - over).black_box()
+    (quotient + over, rest - (KY_Q & mask))
+}
+
+priv fn ky_reduce(x: u32) -> u16 { ky_divmod(x).1.to_u16() }
+
+@overflow(wrap)
+priv fn ky_mul(a: u16, b: u16) -> u16 { ky_reduce(a.to_u32() * b.to_u32()) }
+@overflow(wrap)
+priv fn ky_add(a: u16, b: u16) -> u16 { ky_reduce(a.to_u32() + b.to_u32()) }
+@overflow(wrap)
+priv fn ky_sub(a: u16, b: u16) -> u16 { ky_reduce(a.to_u32() + KY_Q - b.to_u32()) }
+
+/// FIPS 203 Algorithm 9.
+priv fn ky_ntt(mut f: [u16]) requires f.len == 256 {
+    let k: u64 = 1
+    let len: u64 = 128
+    while len >= 2 {
+        let start: u64 = 0
+        while start < 256 {
+            let zeta = KY_ZETAS[k]
+            k += 1
+            for j in start..start + len {
+                let t = ky_mul(zeta, f[j + len])
+                f[j + len] = ky_sub(f[j], t)
+                f[j] = ky_add(f[j], t)
+            }
+            start += 2 * len
+        }
+        len = len / 2
+    }
+}
+
+/// FIPS 203 Algorithm 10.
+priv fn ky_inverse_ntt(mut f: [u16]) requires f.len == 256 {
+    let k: u64 = 127
+    let len: u64 = 2
+    while len <= 128 {
+        let start: u64 = 0
+        while start < 256 {
+            let zeta = KY_ZETAS[k]
+            k -= 1
+            for j in start..start + len {
+                let t = f[j]
+                f[j] = ky_add(t, f[j + len])
+                f[j + len] = ky_mul(zeta, ky_sub(f[j + len], t))
+            }
+            start += 2 * len
+        }
+        len = len * 2
+    }
+    for i in 0u64..256 { f[i] = ky_mul(f[i], 3303) }
+}
+
+/// Adds the product of two NTT-domain polynomials to `acc` (FIPS 203 Algorithms 11 and 12).
+@overflow(wrap)
+priv fn ky_mul_add(mut acc: [u16], a: [u16], b: [u16]) requires acc.len == 256 && a.len == 256 && b.len == 256 {
+    for i in 0u64..128 {
+        let at = 2 * i
+        let zeta = KY_ZETAS[64 + i / 2]
+        let gamma: u16 = if i % 2 == 0 { zeta } else { KY_Q.to_u16() - zeta }
+        let high = ky_mul(ky_mul(a[at + 1], b[at + 1]), gamma)
+        acc[at] = ky_reduce(acc[at].to_u32() + a[at].to_u32() * b[at].to_u32() + high.to_u32())
+        acc[at + 1] = ky_reduce(acc[at + 1].to_u32() + a[at].to_u32() * b[at + 1].to_u32() + a[at + 1].to_u32() * b[at].to_u32())
+    }
+}
+
+/// Entry (row, column) of the public matrix, by rejection (FIPS 203 Algorithm 7).
+priv fn ky_matrix_entry(rho: [u8], row: u64, column: u64, mut out: [u16]) requires rho.len == 32 && out.len == 256 {
+    let xof = std.crypto.Shake128.new()
+    xof.update(rho)
+    let place: [u8; 2] = [column.to_u8(), row.to_u8()]
+    xof.update(place)
+    let block: [u8; 168] = [0; 168]
+    let n: u64 = 0
+    while n < 256 {
+        xof.squeeze(mut block)
+        let i: u64 = 0
+        while i < 168 && n < 256 {
+            let middle = block[i + 1].to_u16()
+            let first: u16 = block[i].to_u16() | ((middle & 15) << 8)
+            let second: u16 = (middle >> 4) | (block[i + 2].to_u16() << 4)
+            if first < 3329 { out[n] = first; n += 1 }
+            if second < 3329 && n < 256 { out[n] = second; n += 1 }
+            i += 3
+        }
+    }
+}
+
+/// A small polynomial from the binomial distribution with eta = 2 (FIPS 203 Algorithm 8).
+priv fn ky_noise(seed: [u8], nonce: u8, mut out: [u16]) requires seed.len == 32 && out.len == 256 {
+    let input: [u8; 33] = [0; 33]
+    let _ = std.slice.copy_bytes(mut input[0..32], seed)
+    input[32] = nonce
+    let bits: [u8; 128] = [0; 128]
+    std.crypto.shake256_into(input, mut bits)
+    for i in 0u64..256 {
+        let nibble = (bits[i / 2] >> (4 * (i % 2)).to_u8()) & 15
+        let up: u16 = ((nibble & 1) + ((nibble >> 1) & 1)).to_u16()
+        let down: u16 = (((nibble >> 2) & 1) + (nibble >> 3)).to_u16()
+        out[i] = ky_sub(up, down)
+    }
+    std.mem.volatile_zero(mut input)
+    std.mem.volatile_zero(mut bits)
+}
+
+/// Appends `f` packed at `bits` bits a coefficient, low bits first (FIPS 203 Algorithm 5).
+priv fn ky_pack(f: [u16], bits: u32, mut out: std.bytes.Bytes) requires bits >= 1 && bits <= 12 {
+    let held: u32 = 0
+    let have: u32 = 0
+    for c in f {
+        held = held | (c.to_u32() << have)
+        have += bits
+        while have >= 8 {
+            out.push_byte((held & 255).to_u8())
+            held = held >> 8
+            have -= 8
+        }
+    }
+}
+
+/// Reads `out.len` coefficients of `bits` bits each (FIPS 203 Algorithm 6).
+priv fn ky_unpack(src: [u8], bits: u32, mut out: [u16]) requires bits >= 1 && bits <= 12 && src.len * 8 == out.len * bits.to_u64() {
+    let held: u32 = 0
+    let have: u32 = 0
+    let at: u64 = 0
+    for c in mut out {
+        while have < bits {
+            held = held | (src[at].to_u32() << have)
+            have += 8
+            at += 1
+        }
+        c = (held & ((1u32 << bits) - 1)).to_u16()
+        held = held >> bits
+        have -= bits
+    }
+}
+
+/// round(2^bits / q * x) mod 2^bits (FIPS 203 §4.2.1).
+@overflow(wrap)
+priv fn ky_compress(x: u16, bits: u32) -> u16 {
+    (ky_divmod((x.to_u32() << bits) + 1664).0 & ((1u32 << bits) - 1)).to_u16()
+}
+
+/// round(q / 2^bits * y).
+@overflow(wrap)
+priv fn ky_decompress(y: u16, bits: u32) -> u16 {
+    ((y.to_u32() * KY_Q + (1u32 << (bits - 1))) >> bits).to_u16()
+}
+
+/// The key pair `d` and `z` stand for (FIPS 203 Algorithms 13 and 16).
+pub fn KyberKey.from_seed(kind: KyberKind, d: [u8; 32], z: [u8; 32]) -> KyberKey {
+    let input: [u8; 33] = [0; 33]
+    let _ = std.slice.copy_bytes(mut input[0..32], d)
+    input[32] = KY_K.to_u8()
+    let g: [u8; 64] = [0; 64]
+    std.crypto.sha3_512_into(input[0..if kind is .MlKem768 { 33u64 } else { 32u64 }], mut g)
+    let s: [u16; 768] = [0; 768]
+    let t: [u16; 768] = [0; 768]
+    for i in 0u64..KY_K {
+        ky_noise(g[32..64], i.to_u8(), mut s[256 * i..256 * i + 256])
+        ky_ntt(mut s[256 * i..256 * i + 256])
+        ky_noise(g[32..64], (KY_K + i).to_u8(), mut t[256 * i..256 * i + 256])
+        ky_ntt(mut t[256 * i..256 * i + 256])
+    }
+    let entry: [u16; 256] = [0; 256]
+    for row in 0u64..KY_K {
+        for column in 0u64..KY_K {
+            ky_matrix_entry(g[0..32], row, column, mut entry)
+            ky_mul_add(mut t[256 * row..256 * row + 256], entry, s[256 * column..256 * column + 256])
+        }
+    }
+    let public = std.bytes.Bytes.with_capacity(KYBER_PUBLIC_LEN)
+    ky_pack(t, 12, mut public)
+    public.push_bytes(g[0..32])
+    let public_hash = std.crypto.sha3_256(public)
+    std.mem.volatile_zero(mut input)
+    std.mem.volatile_zero(mut g)
+    let key = KyberKey { kind, s, public: public.into_vec(), public_hash, z }
+    std.mem.volatile_zero_slice<u16>(mut s)
+    key
+}
+
+/// The encapsulation key, which goes in the ClientHello.
+pub fn KyberKey.public(k: KyberKey) -> [u8] from { k } { k.public.view_of() }
+
+/// Overwrites the secret half.
+pub fn KyberKey.zeroize(mut k: KyberKey) {
+    std.mem.volatile_zero_slice<u16>(mut k.s)
+    std.mem.volatile_zero(mut k.z)
+}
+
+/// K-PKE.Encrypt (FIPS 203 Algorithm 14): `message` under `public` with the coins `r`.
+priv fn ky_encrypt(public: [u8], message: [u8], r: [u8], mut out: std.bytes.Bytes)
+    requires public.len == KYBER_PUBLIC_LEN && message.len == 32 && r.len == 32 {
+    let t: [u16; 768] = [0; 768]
+    ky_unpack(public[0..1152], 12, mut t)
+    // Only a peer's key can hold a coefficient over q, and this package encrypts to its own.
+    for i in 0u64..768 { t[i] = ky_reduce(t[i].to_u32()) }
+    let y: [u16; 768] = [0; 768]
+    for i in 0u64..KY_K {
+        ky_noise(r, i.to_u8(), mut y[256 * i..256 * i + 256])
+        ky_ntt(mut y[256 * i..256 * i + 256])
+    }
+    let entry: [u16; 256] = [0; 256]
+    let noise: [u16; 256] = [0; 256]
+    let sum: [u16; 256] = [0; 256]
+    for column in 0u64..KY_K {
+        sum = [0; 256]
+        for row in 0u64..KY_K {
+            ky_matrix_entry(public[1152..1184], row, column, mut entry)
+            ky_mul_add(mut sum, entry, y[256 * row..256 * row + 256])
+        }
+        ky_inverse_ntt(mut sum)
+        ky_noise(r, (KY_K + column).to_u8(), mut noise)
+        for i in 0u64..256 { sum[i] = ky_compress(ky_add(sum[i], noise[i]), 10) }
+        ky_pack(sum, 10, mut out)
+    }
+    sum = [0; 256]
+    for i in 0u64..KY_K { ky_mul_add(mut sum, t[256 * i..256 * i + 256], y[256 * i..256 * i + 256]) }
+    ky_inverse_ntt(mut sum)
+    ky_noise(r, (2 * KY_K).to_u8(), mut noise)
+    let bits: [u16; 256] = [0; 256]
+    ky_unpack(message, 1, mut bits)
+    for i in 0u64..256 { sum[i] = ky_compress(ky_add(ky_add(sum[i], noise[i]), ky_decompress(bits[i], 1)), 4) }
+    ky_pack(sum, 4, mut out)
+    std.mem.volatile_zero_slice<u16>(mut y)
+    std.mem.volatile_zero_slice<u16>(mut noise)
+    std.mem.volatile_zero_slice<u16>(mut sum)
+    std.mem.volatile_zero_slice<u16>(mut bits)
+}
+
+/// K-PKE.Decrypt (FIPS 203 Algorithm 15), writing the 32-byte message directly into `out`.
+priv fn ky_decrypt_into(s: [u16; 768], ciphertext: [u8], mut out: [u8]) requires ciphertext.len == KYBER_CIPHERTEXT_LEN && out.len == 32 {
+    let u: [u16; 768] = [0; 768]
+    ky_unpack(ciphertext[0..960], 10, mut u)
+    let product: [u16; 256] = [0; 256]
+    for i in 0u64..KY_K {
+        for j in 0u64..256 { u[256 * i + j] = ky_decompress(u[256 * i + j], 10) }
+        ky_ntt(mut u[256 * i..256 * i + 256])
+        ky_mul_add(mut product, s[256 * i..256 * i + 256], u[256 * i..256 * i + 256])
+    }
+    ky_inverse_ntt(mut product)
+    let v: [u16; 256] = [0; 256]
+    ky_unpack(ciphertext[960..1088], 4, mut v)
+    for i in 0u64..32 { out[i] = 0 }
+    for i in 0u64..256 {
+        let bit = ky_compress(ky_sub(ky_decompress(v[i], 4), product[i]), 1).to_u8()
+        out[i / 8] = out[i / 8] | (bit << (i % 8).to_u8())
+    }
+    std.mem.volatile_zero_slice<u16>(mut product)
+}
+
+/// Writes the 32-byte shared secret in `ciphertext` directly into `out` (FIPS 203 Algorithm 18),
+/// avoiding a by-value return copy on the stack. One that was not made for this key gives a secret
+/// only this key's holder could guess, so the handshake fails at Finished.
+pub fn KyberKey.open_into(k: KyberKey, ciphertext: [u8], mut out: [u8]) requires ciphertext.len == KYBER_CIPHERTEXT_LEN && out.len == 32 {
+    let input: [u8; 64] = [0; 64]
+    ky_decrypt_into(k.s, ciphertext, mut input[0..32])
+    let _ = std.slice.copy_bytes(mut input[32..64], k.public_hash)
+    let g: [u8; 64] = [0; 64]
+    std.crypto.sha3_512_into(input, mut g)
+    let again = std.bytes.Bytes.with_capacity(KYBER_CIPHERTEXT_LEN)
+    ky_encrypt(k.public, input[0..32], g[32..64], mut again)
+    // Branchless equality in both dev and release; wipe `again` because re-encryption of a tampered
+    // ciphertext derives from secret `m'` and `r'`.
+    let diff: u64 = 0
+    for i in 0u64..KYBER_CIPHERTEXT_LEN {
+        diff = (diff | (again.byte(i) ^ ciphertext[i]).to_u64()).black_box()
+    }
+    again.zeroize()
+    let same: u8 = std.crypto.ct_is_zero_u64(diff).to_u8()
+    match k.kind {
+        .MlKem768 => {
+            let refused = std.crypto.Shake256.new()
+            refused.update(k.z)
+            refused.update(ciphertext)
+            refused.finish_into_wipe(mut out)
+            std.crypto.ct_copy_if(same, mut out, g[0..32])
+        }
+        .Round3 => {
+            let last: [u8; 64] = [0; 64]
+            let _ = std.slice.copy_bytes(mut last[0..32], k.z)
+            std.crypto.ct_copy_if(same, mut last[0..32], g[0..32])
+            let _ = std.slice.copy_bytes(mut last[32..64], std.crypto.sha3_256(ciphertext))
+            std.crypto.shake256_into(last, mut out)
+            std.mem.volatile_zero(mut last)
+        }
+    }
+    std.mem.volatile_zero(mut input)
+    std.mem.volatile_zero(mut g)
+}
+
+/// The shared secret in `ciphertext` (FIPS 203 Algorithm 18). Prefer `open_into` when wiping the
+/// caller's stack copy matters.
+pub fn KyberKey.open(k: KyberKey, ciphertext: [u8]) -> [u8; 32] requires ciphertext.len == KYBER_CIPHERTEXT_LEN {
+    let out: [u8; 32] = [0; 32]
+    k.open_into(ciphertext, mut out)
+    out
+}

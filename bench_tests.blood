@@ -1,0 +1,139 @@
+/// Micro-benchmarks for `blood bench`: ClientHello, TLS 1.3 handshake, HPACK, and HTTP/2 data path.
+/// Tests: run with `blood bench`.
+namespace bloody_impersonate
+
+priv fn bench_seed(n: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0u64..32 { out[i] = ((n * 31 + i * 17 + 7) & 0xff).to_u8() }
+    out
+}
+
+pub fn bench_hello_chrome154(mut b: std.perf.Bencher) -> u64 {
+    let spec = Profile.Chrome154.hello()
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let i: u64 = 0
+    let acc: u64 = 0
+    while b.step() {
+        out.clear()
+        spec.write_into("example.com", bench_seed(i), mut out) ?? ()
+        acc = acc.wrapping_add(out.len())
+        i += 1
+    }
+    acc
+}
+
+pub fn bench_hello_firefox160(mut b: std.perf.Bencher) -> u64 {
+    let spec = Profile.Firefox160.hello()
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let i: u64 = 0
+    let acc: u64 = 0
+    while b.step() {
+        out.clear()
+        spec.write_into("example.com", bench_seed(i), mut out) ?? ()
+        acc = acc.wrapping_add(out.len())
+        i += 1
+    }
+    acc
+}
+
+pub fn bench_mlkem768_keygen(mut b: std.perf.Bencher) -> u64 {
+    let i: u64 = 0
+    let acc: u64 = 0
+    while b.step() {
+        let k = KyberKey.from_seed(.MlKem768, bench_seed(i), bench_seed(i + 1))
+        acc = acc.wrapping_add(k.public()[0].to_u64())
+        k.zeroize()
+        i += 1
+    }
+    acc
+}
+
+pub fn bench_hpack_encode_chromium(mut b: std.perf.Bencher) -> u64 {
+    let headers: Vec<Header> = [
+        Header { name: ":method", value: "GET" }
+        Header { name: ":authority", value: "www.example.com" }
+        Header { name: ":scheme", value: "https" }
+        Header { name: ":path", value: "/api/v2/items?page=1&limit=50" }
+        Header { name: "sec-ch-ua", value: r#""Chromium";v="154", "Google Chrome";v="154", "Not A(Brand";v="99""# }
+        Header { name: "sec-ch-ua-mobile", value: "?0" }
+        Header { name: "sec-ch-ua-platform", value: "\"macOS\"" }
+        Header { name: "user-agent", value: Profile.Chrome154.user_agent() }
+        Header { name: "accept", value: ACCEPT_CHROMIUM }
+        Header { name: "sec-fetch-site", value: "same-origin" }
+        Header { name: "sec-fetch-mode", value: "navigate" }
+        Header { name: "sec-fetch-dest", value: "document" }
+        Header { name: "accept-encoding", value: "gzip, deflate, br, zstd" }
+        Header { name: "accept-language", value: "en-US,en;q=0.9" }
+        Header { name: "cookie", value: "session_id=abcdef0123456789abcdef0123456789; theme=dark; pref=compact" }
+        Header { name: "priority", value: "u=0, i" }
+    ]
+    let e = hpack_encoder(.Chromium)
+    let out = std.bytes.Bytes.with_capacity(1024)
+    hpack_block(mut e, headers, mut out)
+    let acc: u64 = 0
+    while b.step() {
+        out.clear()
+        hpack_block(mut e, headers, mut out)
+        acc = acc.wrapping_add(out.len())
+    }
+    acc
+}
+
+pub fn bench_hpack_decode_response(mut b: std.perf.Bencher) -> u64 {
+    let resp: Vec<Header> = [
+        Header { name: ":status", value: "200" }
+        Header { name: "date", value: "Sat, 26 Dec 2026 15:30:00 GMT" }
+        Header { name: "content-type", value: "application/json; charset=utf-8" }
+        Header { name: "content-encoding", value: "br" }
+        Header { name: "cache-control", value: "private, max-age=0, must-revalidate" }
+        Header { name: "etag", value: "W/\"item-1-v42\"" }
+        Header { name: "vary", value: "Accept-Encoding, Cookie" }
+        Header { name: "strict-transport-security", value: "max-age=63072000; includeSubDomains; preload" }
+        Header { name: "x-content-type-options", value: "nosniff" }
+        Header { name: "set-cookie", value: "csrf_token=tok_1_0123456789abcdef; Path=/; Secure; HttpOnly; SameSite=Lax" }
+        Header { name: "server", value: "cloudflare" }
+    ]
+    let enc = hpack_encoder(.Chromium)
+    let first = std.bytes.Bytes.new()
+    hpack_block(mut enc, resp, mut first)
+    let warm = std.bytes.Bytes.new()
+    hpack_block(mut enc, resp, mut warm)
+    let d = hpack_decoder(65536)
+    let _ = read_fields(mut d, first) ?? []
+    let acc: u64 = 0
+    while b.step() {
+        let fs = read_fields(mut d, warm) ?? []
+        acc = acc.wrapping_add(fs.len())
+    }
+    acc
+}
+
+pub fn bench_h2_recv_1mb(mut b: std.perf.Bencher) -> u64 {
+    let frame_size: u64 = 16384
+    let payload = Vec.filled<u8>(frame_size, 0x61)
+    let wire = std.bytes.Bytes.with_capacity(64 * (9 + frame_size) + 80)
+    push_frame_header(mut wire, 0, FRAME_SETTINGS, 0, 0)
+    let enc = hpack_encoder(.Chromium)
+    let hblk = std.bytes.Bytes.new()
+    hpack_block(mut enc, [Header { name: ":status", value: "200" }, Header { name: "content-length", value: "1048576" }], mut hblk)
+    push_frame_header(mut wire, hblk.len(), FRAME_HEADERS, FLAG_END_HEADERS, 1)
+    wire.push_bytes(hblk)
+    for i in 0u64..64 {
+        let fl: u8 = if i == 63 { FLAG_END_STREAM } else { 0 }
+        push_frame_header(mut wire, frame_size, FRAME_DATA, fl, 1)
+        wire.push_bytes(payload)
+    }
+    let rx = std.bytes.Bytes.with_capacity(wire.len())
+    let tx = std.bytes.Bytes.with_capacity(512)
+    let acc: u64 = 0
+    while b.step() {
+        tx.clear()
+        let h2 = H2Client.start(Profile.Chrome154.h2(), 2 * 1024 * 1024, mut tx)
+        h2.send([Header { name: ":method", value: "GET" }, Header { name: ":authority", value: "example.com" }, Header { name: ":scheme", value: "https" }, Header { name: ":path", value: "/1mb" }], .None, [], mut tx)
+        rx.clear()
+        rx.push_bytes(wire)
+        let got = h2.advance(mut rx, mut tx) ?? .None
+        if got is .Some(r) { acc = acc.wrapping_add(r.body.len()) }
+    }
+    acc
+}

@@ -1,0 +1,476 @@
+/// Property and fuzz tests for NIST P-521 field arithmetic, scalar multiplication identities,
+/// group-order boundaries, and hostile point/scalar inputs.
+/// Field and scalar reference vectors were generated independently with Python 3 integers.
+/// Tests: kem/p521.blood, hello/share.blood.
+namespace bloody_impersonate
+
+/// Independent slow byte-wise big-endian reference arithmetic modulo p = 2^521 - 1.
+/// Shares zero representation or code with the 9x58-bit limb arithmetic in kem/p521.blood.
+priv fn ref_p521_canon(a: [u8; 66]) -> [u8; 66] {
+    let out = a
+    out[0] = out[0] & 1u8
+    let all_ones = out[0] == 1u8
+    for i in 1u64..66 { if out[i] != 0xffu8 { all_ones = false } }
+    if all_ones { return [0; 66] }
+    out
+}
+
+priv fn ref_p521_add(a: [u8; 66], b: [u8; 66]) -> [u8; 66] {
+    let out: [u8; 66] = [0; 66]
+    let carry: u64 = 0
+    let i: u64 = 66
+    while i > 0 {
+        i -= 1
+        let sum = a[i].to_u64() + b[i].to_u64() + carry
+        out[i] = (sum & 0xff).to_u8()
+        carry = sum >> 8
+    }
+    // Fold bit 521 (2^521 == 1 mod p): bit 1 of out[0] plus any carry out of out[0].
+    let top_carry = (out[0].to_u64() >> 1) + (carry << 7)
+    out[0] = out[0] & 1u8
+    if top_carry > 0 {
+        let c = top_carry
+        i = 66
+        while i > 0 {
+            i -= 1
+            let sum = out[i].to_u64() + c
+            out[i] = (sum & 0xff).to_u8()
+            c = sum >> 8
+        }
+    }
+    ref_p521_canon(out)
+}
+
+priv fn ref_p521_neg(a: [u8; 66]) -> [u8; 66] {
+    let ca = ref_p521_canon(a)
+    let out: [u8; 66] = [0; 66]
+    out[0] = 1u8 - ca[0]
+    for i in 1u64..66 { out[i] = 0xffu8 - ca[i] }
+    ref_p521_canon(out)
+}
+
+priv fn ref_p521_sub(a: [u8; 66], b: [u8; 66]) -> [u8; 66] {
+    ref_p521_add(a, ref_p521_neg(b))
+}
+
+/// Slow bit-by-bit shift-and-add multiplication mod p = 2^521 - 1.
+priv fn ref_p521_mul(a: [u8; 66], b: [u8; 66]) -> [u8; 66] {
+    let acc: [u8; 66] = [0; 66]
+    let cur = ref_p521_canon(a)
+    let bi: u64 = 66
+    while bi > 0 {
+        bi -= 1
+        let byte = b[bi]
+        let max_bit: u64 = if bi == 0 { 1 } else { 8 }
+        for bit in 0u64..max_bit {
+            if ((byte >> bit.to_u8()) & 1u8) != 0 {
+                acc = ref_p521_add(acc, cur)
+            }
+            cur = ref_p521_add(cur, cur)
+        }
+    }
+    acc
+}
+
+/// 66-byte big-endian comparison: true iff a >= b.
+priv fn be66_ge(a: [u8; 66], b: [u8; 66]) -> bool {
+    for i in 0u64..66 {
+        if a[i] > b[i] { return true }
+        if a[i] < b[i] { return false }
+    }
+    true
+}
+
+priv fn be66_add_raw(a: [u8; 66], b: [u8; 66]) -> ([u8; 66], bool) {
+    let out: [u8; 66] = [0; 66]
+    let carry: u64 = 0
+    let i: u64 = 66
+    while i > 0 {
+        i -= 1
+        let sum = a[i].to_u64() + b[i].to_u64() + carry
+        out[i] = (sum & 0xff).to_u8()
+        carry = sum >> 8
+    }
+    (out, carry != 0)
+}
+
+priv fn be66_sub_raw(a: [u8; 66], b: [u8; 66]) -> [u8; 66] {
+    let out: [u8; 66] = [0; 66]
+    let borrow: i64 = 0
+    let i: u64 = 66
+    while i > 0 {
+        i -= 1
+        let diff = a[i].to_i64() - b[i].to_i64() - borrow
+        if diff < 0 {
+            out[i] = (diff + 256).to_u8()
+            borrow = 1
+        } else {
+            out[i] = diff.to_u8()
+            borrow = 0
+        }
+    }
+    out
+}
+
+priv fn p521_n_bytes() -> [u8; 66] {
+    let out: [u8; 66] = [0; 66]
+    out[0] = 0x01
+    out[1] = 0xff
+    for i in 0u64..8 {
+        std.bytes.store_u64_be_slice(mut out, 58 - 8 * i, P521_N[i])
+    }
+    out
+}
+
+priv fn scalar_add_mod_n(a: [u8; 66], b: [u8; 66]) -> [u8; 66] {
+    let n = p521_n_bytes()
+    let (sum, carry) = be66_add_raw(a, b)
+    if carry || be66_ge(sum, n) { be66_sub_raw(sum, n) } else { sum }
+}
+
+priv fn scalar_from_u64(v: u64) -> [u8; 66] {
+    let out: [u8; 66] = [0; 66]
+    std.bytes.store_u64_be_slice(mut out, 58, v)
+    out
+}
+
+/// Converts a projective `P521Pt` to uncompressed 133-byte affine encoding (`0x04 || X || Y`).
+priv fn p521_pt_to_uncompressed(p: P521Pt) -> Option<[u8; 133]> {
+    if p521_fe_is_zero(p.z) == 1u64 { return .None }
+    let zinv = p521_fe_inv(p.z)
+    let x = p521_fe_mul(p.x, zinv)
+    let y = p521_fe_mul(p.y, zinv)
+    let out: [u8; 133] = [0; 133]
+    out[0] = 0x04
+    p521_fe_to_bytes(x, mut out[1..67])
+    p521_fe_to_bytes(y, mut out[67..133])
+    .Some(out)
+}
+
+priv fn fuzz_fe_bytes(mut s: u64) -> [u8; 66] {
+    let out: [u8; 66] = [0; 66]
+    let mode = fuzz_prng(mut s) % 6
+    if mode == 0 {
+        // Pure random 521-bit element in [0, p-1].
+        for i in 0u64..66 { out[i] = (fuzz_prng(mut s) & 255).to_u8() }
+        ref_p521_canon(out)
+    } else if mode == 1 {
+        // Near p (p - 1 - small).
+        out[0] = 1
+        for i in 1u64..66 { out[i] = 0xff }
+        let dec = 1 + (fuzz_prng(mut s) % 254).to_u8()
+        out[65] = 0xffu8 - dec
+        out
+    } else if mode == 2 {
+        // Small value (0..255).
+        out[65] = (fuzz_prng(mut s) & 255).to_u8()
+        out
+    } else if mode == 3 {
+        // Sparse: 1..3 random bits set across 521 bits (hits 58-bit limb boundaries).
+        let bits = 1 + fuzz_prng(mut s) % 3
+        for _ in 0..bits {
+            let pos = fuzz_prng(mut s) % 521
+            let byte_idx = 65 - (pos / 8)
+            let bit_idx = (pos % 8).to_u8()
+            out[byte_idx] = out[byte_idx] | (1u8 << bit_idx)
+        }
+        ref_p521_canon(out)
+    } else if mode == 4 {
+        // Alternating 0x00 and 0xff bytes.
+        let flip = (fuzz_prng(mut s) & 1) == 1
+        for i in 0u64..66 {
+            out[i] = if ((i & 1) == 0) == flip { 0xffu8 } else { 0x00u8 }
+        }
+        ref_p521_canon(out)
+    } else {
+        // Exact limb-boundary values: 2^58 - 1, 2^58, 2^520.
+        let pick = fuzz_prng(mut s) % 3
+        if pick == 0 {
+            out[58] = 0x03
+            for i in 59u64..66 { out[i] = 0xff }
+        } else if pick == 1 {
+            out[58] = 0x04
+        } else {
+            out[0] = 0x01
+        }
+        out
+    }
+}
+
+priv struct P521FieldVec {
+    priv a: str
+    priv b: str
+    priv add: str
+    priv sub: str
+    priv mul: str
+    priv sq: str
+    priv inv: str
+}
+
+test "P-521 field arithmetic matches independent Python 3 integer vectors" {
+    let vecs: Vec<P521FieldVec> = [
+        // (0, 1)
+        P521FieldVec {
+            a: "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            b: "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+            add: "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+            sub: "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe"
+            mul: "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            sq: "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            inv: "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        }
+        // (p - 1, p - 2)
+        P521FieldVec {
+            a: "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe"
+            b: "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd"
+            add: "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc"
+            sub: "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+            mul: "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002"
+            sq: "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+            inv: "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe"
+        }
+        // (2^58 - 1, 2^58)
+        P521FieldVec {
+            a: "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003ffffffffffffff"
+            b: "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000400000000000000"
+            add: "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007ffffffffffffff"
+            sub: "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe"
+            mul: "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffc00000000000000"
+            sq: "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffff800000000000001"
+            inv: "000000000000000100000000000000400000000000001000000000000004000000000000010000000000000040000000000000100000000000000400000000000001"
+        }
+        // (2^520, p - 1)
+        P521FieldVec {
+            a: "010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            b: "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe"
+            add: "00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            sub: "010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+            mul: "00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            sq: "008000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+            inv: "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002"
+        }
+        // (Gx, Gy)
+        P521FieldVec {
+            a: "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66"
+            b: "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650"
+            add: "01debeb7712f9e40a9d1fac92b1a5012d01c3559c5825cdaf98a0fd86c77928ba3e73939d1114edb7f69c36e7a28e2acb03f6885244827dd04dc823d12a862b723b6"
+            sub: "01ae4c649c3e69c929c941b46bb1f7189869036f3cefada470b9e078f249440ed78e095cebde90f332e838cd08266352a17cfe0c433ae2f7805b70bfe9bb23145715"
+            mul: "01f7f9919049cdd3dd8f7f8e9114d82884ec514def5cdb6c9fcac563b28cfe8e1f8d827db3dede16834c3d8b13751e012a7c9c75360be1cd103e61cc609eab946b5a"
+            sq: "01a0c5f6b208884c559039bfcd9ce1e18654802685c92a22d428bee74ec50b2a6be5b56f5205a9faadebf612dd3ab10c46b0d790b1c6e816ce8ab9157e8f5c861cfb"
+            inv: "0130151207a429aad30a3149f7fae2c6241ce9bf676e318402a29c04f720ee3865ae7cb16ee6c768283718ea0cd9f1bd207f453a90988d7dc56088bafb2751ee4abd"
+        }
+        // (mix1, mix2)
+        P521FieldVec {
+            a: "01deadbeefcafebabe0123456789abcdef00112233445566778899aabbccddeeff0123456789abcdefdeadbeefcafebabe55aa55aa55aa55aaff00ff00ff00ff0012"
+            b: "00fedcba98765432100000000000000001ffffffffffffffff80000000000000007fffffffffffffff0102030405060708090a0b0c0d0e0f10111213141516171819"
+            add: "00dd8a79884152ecce0123456789abcdf100112233445566770899aabbccddeeff8123456789abcdeedfafc1f3d004c1c65eb460b662b864bb10131215141716182c"
+            sub: "00dfd1045754aa88ae0123456789abcded00112233445566780899aabbccddeefe8123456789abcdf0ddabbbebc5f8b3b64ca04a9e489c469aedeeebece9eae7e7f9"
+            mul: "003ab11caf0c51d8bbebd0313cad2b6293f36a15e6495d04eb7a40e0f5671cd515965cfdf65a9bf90fdb5f28ddde4a6ca7771d47d7e2f2862681c9e225b2b4ef9f16"
+            sq: "00d0e13dfa3563bca7e783d58ae8c1fc99fd48da50fa17b3e4a1f00d205de860c787fc127769739222cff65ff17c8ac07a54410cf292937508e416cb2bd558c8ca57"
+            inv: "0025db4eb1f0f24c410b68168f3033a607b494c4681e3cd544c2b38469117e82129d8cc1799b277cac9eff612ecaf6b5dfaffbdb647046b2a16baa6769fe92f823b4"
+        }
+    ]
+    for v in vecs {
+        let ab = hex_array66(v.a)?
+        let bb = hex_array66(v.b)?
+        let a = p521_fe_from_bytes(ab) ?? P521_ZERO
+        let b = p521_fe_from_bytes(bb) ?? P521_ZERO
+        let out: [u8; 66] = [0; 66]
+        p521_fe_to_bytes(p521_fe_add(a, b), mut out); std.test.assert_eq("add", std.enc.hex_str(out), v.add)
+        p521_fe_to_bytes(p521_fe_sub(a, b), mut out); std.test.assert_eq("sub", std.enc.hex_str(out), v.sub)
+        p521_fe_to_bytes(p521_fe_mul(a, b), mut out); std.test.assert_eq("mul", std.enc.hex_str(out), v.mul)
+        p521_fe_to_bytes(p521_fe_sq(a), mut out); std.test.assert_eq("sq", std.enc.hex_str(out), v.sq)
+        p521_fe_to_bytes(p521_fe_inv(a), mut out); std.test.assert_eq("inv", std.enc.hex_str(out), v.inv)
+        // Cross-check our slow byte-wise reference against Python 3 vectors too!
+        std.test.assert_eq("ref_add", std.enc.hex_str(ref_p521_add(ab, bb)), v.add)
+        std.test.assert_eq("ref_sub", std.enc.hex_str(ref_p521_sub(ab, bb)), v.sub)
+        std.test.assert_eq("ref_mul", std.enc.hex_str(ref_p521_mul(ab, bb)), v.mul)
+    }
+}
+
+test "P-521 field arithmetic agrees with slow byte-wise reference across random and boundary elements" (seed: u64) {
+    let s = seed ^ 0x6a09e667f3bcc908
+    if s == 0 { s = 1 }
+    let p_limbs: [u64; 9] = [P521_M58, P521_M58, P521_M58, P521_M58, P521_M58, P521_M58, P521_M58, P521_M58, P521_M57]
+
+    for iter in 0u64..16 {
+        let ab = fuzz_fe_bytes(mut s)
+        let bb = fuzz_fe_bytes(mut s)
+        // Occasionally inject unreduced p (= 0 mod p) directly into limb representation.
+        let a = if iter == 0 { p_limbs } else { p521_fe_from_bytes(ab) ?? P521_ZERO }
+        let b = if iter == 1 { p_limbs } else { p521_fe_from_bytes(bb) ?? P521_ZERO }
+        let ref_a = if iter == 0 { [0u8; 66] } else { ab }
+        let ref_b = if iter == 1 { [0u8; 66] } else { bb }
+
+        let got: [u8; 66] = [0; 66]
+        // add, sub, neg, mul, sq must agree identically with independent byte-wise reference.
+        p521_fe_to_bytes(p521_fe_add(a, b), mut got)
+        assert std.bytes.eq(got, ref_p521_add(ref_a, ref_b))
+
+        p521_fe_to_bytes(p521_fe_sub(a, b), mut got)
+        assert std.bytes.eq(got, ref_p521_sub(ref_a, ref_b))
+
+        p521_fe_to_bytes(p521_fe_neg(a), mut got)
+        assert std.bytes.eq(got, ref_p521_neg(ref_a))
+
+        p521_fe_to_bytes(p521_fe_mul(a, b), mut got)
+        assert std.bytes.eq(got, ref_p521_mul(ref_a, ref_b))
+
+        p521_fe_to_bytes(p521_fe_sq(a), mut got)
+        assert std.bytes.eq(got, ref_p521_mul(ref_a, ref_a))
+
+        // Check multiplicative inverse on a subset (inv takes 520 squarings).
+        if iter < 4 {
+            let inv_a = p521_fe_inv(a)
+            let prod = p521_fe_mul(a, inv_a)
+            if p521_fe_is_zero(a) == 1u64 {
+                assert p521_fe_is_zero(inv_a) == 1u64
+            } else {
+                p521_fe_to_bytes(prod, mut got)
+                assert std.bytes.eq(got, scalar_from_u64(1))
+            }
+        }
+    }
+}
+
+test "P-521 scalar multiplication satisfies (a+b)G = aG + bG, commutativity, doubling, and negation" (seed: u64) {
+    let s = seed ^ 0xbb67ae8584caa73b
+    if s == 0 { s = 1 }
+    let a = p521_scalar_from_seed(test_seed(seed * 2 + 1))
+    let b = p521_scalar_from_seed(test_seed(seed * 2 + 2))
+    let ab = scalar_add_mod_n(a, b)
+
+    let a_pub: [u8; 133] = [0; 133]
+    let b_pub: [u8; 133] = [0; 133]
+    p521_public_into(a, mut a_pub)
+    p521_public_into(b, mut b_pub)
+    assert p521_point_valid(a_pub) && p521_point_valid(b_pub)
+
+    // 1. Homomorphism: (a + b)G == aG + bG through public p521_public_into + projective add.
+    let pa = p521_point_parse(a_pub) ?? p521_pt_inf()
+    let pb = p521_point_parse(b_pub) ?? p521_pt_inf()
+    let sum_pt = p521_pt_add(pa, pb)
+    if p521_scalar_valid(ab) {
+        let ab_pub: [u8; 133] = [0; 133]
+        p521_public_into(ab, mut ab_pub)
+        let got_sum = p521_pt_to_uncompressed(sum_pt) ?? [0u8; 133]
+        assert std.bytes.eq(got_sum, ab_pub)
+    } else {
+        // a + b == n => aG + bG must be infinity.
+        assert p521_pt_to_uncompressed(sum_pt) is .None
+    }
+
+    // 2. ECDH commutativity through public p521_shared_into: a(bG).x == b(aG).x.
+    let s1: [u8; 66] = [0; 66]
+    let s2: [u8; 66] = [0; 66]
+    p521_shared_into(a, b_pub, mut s1)?
+    p521_shared_into(b, a_pub, mut s2)?
+    assert std.bytes.eq(s1, s2)
+
+    // 3. Doubling identity: (2a mod n)G == dbl(aG) == aG + aG, and identity element inf + aG == aG.
+    let two_a = scalar_add_mod_n(a, a)
+    let two_a_pub: [u8; 133] = [0; 133]
+    p521_public_into(two_a, mut two_a_pub)
+    let pa1 = p521_point_parse(a_pub) ?? p521_pt_inf()
+    let pa2 = p521_point_parse(a_pub) ?? p521_pt_inf()
+    let dbl_got = p521_pt_to_uncompressed(p521_pt_dbl(pa1)) ?? [0u8; 133]
+    let add_self = p521_pt_to_uncompressed(p521_pt_add(pa1, pa2)) ?? [0u8; 133]
+    assert std.bytes.eq(dbl_got, two_a_pub)
+    assert std.bytes.eq(add_self, two_a_pub)
+    let with_inf = p521_pt_to_uncompressed(p521_pt_add(p521_pt_inf(), pa1)) ?? [0u8; 133]
+    assert std.bytes.eq(with_inf, a_pub)
+
+    // 4. Negation identity: aG + (n - a)G == infinity.
+    let neg_a = be66_sub_raw(p521_n_bytes(), a)
+    assert p521_scalar_valid(neg_a)
+    let neg_pub: [u8; 133] = [0; 133]
+    p521_public_into(neg_a, mut neg_pub)
+    assert std.bytes.eq(a_pub[1..67], neg_pub[1..67])
+    let p_neg = p521_point_parse(neg_pub) ?? p521_pt_inf()
+    assert p521_pt_to_uncompressed(p521_pt_add(pa1, p_neg)) is .None
+
+    // 5. Mutated / random peer points never trap and are rejected by p521_shared_into and push_shared_secret.
+    let out_s: [u8; 66] = [0; 66]
+    for _ in 0u64..16 {
+        let bad = fuzz_mutate_bytes(b_pub, mut s)
+        let r = try p521_shared_into(a, bad, mut out_s)
+        if r.is_ok() { assert p521_point_valid(bad) }
+        let sh = std.bytes.Bytes.new()
+        let r2 = try push_shared_secret(mut sh, test_seed(seed), GROUP_P521, false, bad)
+        if r2.is_ok() { assert p521_point_valid(bad) }
+    }
+}
+
+test "P-521 scalars near 0, 1, n-1, and n match Python 3 vectors and reject invalid bounds" (seed: u64) {
+    let n = p521_n_bytes()
+    // Fixed Python 3 vectors for 2G, 3G, 16G, (n-2)G, (n-16)G.
+    let exact_vecs: Vec<(str, str)> = [
+        ("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002",
+         "0400433c219024277e7e682fcb288148c282747403279b1ccc06352c6e5505d769be97b3b204da6ef55507aa104a3a35c5af41cf2fa364d60fd967f43e3933ba6d783d00f4bb8cc7f86db26700a7f3eceeeed3f0b5c6b5107c4da97740ab21a29906c42dbbb3e377de9f251f6b93937fa99a3248f4eafcbe95edc0f4f71be356d661f41b02")
+        ("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003",
+         "0401a73d352443de29195dd91d6a64b5959479b52a6e5b123d9ab9e5ad7a112d7a8dd1ad3f164a3a4832051da6bd16b59fe21baeb490862c32ea05a5919d2ede37ad7d013e9b03b97dfa62ddd9979f86c6cab814f2f1557fa82a9d0317d2f8ab1fa355ceec2e2dd4cf8dc575b02d5aced1dec3c70cf105c9bc93a590425f588ca1ee86c0e5")
+        ("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010",
+         "0401d17d10d8a89c8ad05dda97da26ac743b0b2a87f66192fd3f3dd632f8d20b188a52943ff18861ca00a0e5965da7985630df0dbf5c8007dcdc533a6c508f81a8402f007a37343c582d77001fc714b18d3d3e69721335e4c3b800d50ec7ca30c94b6b82c1c182e1398db547aa0b3075ac9d9988529e3004d28d18633352e272f89bc73abe")
+        ("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386407",
+         "0400433c219024277e7e682fcb288148c282747403279b1ccc06352c6e5505d769be97b3b204da6ef55507aa104a3a35c5af41cf2fa364d60fd967f43e3933ba6d783d010b44733807924d98ff580c1311112c0f4a394aef83b25688bf54de5d66f93bd2444c1c882160dae0946c6c805665cdb70b1503416a123f0b08e41ca9299e0be4fd")
+        ("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e913863f9",
+         "0401d17d10d8a89c8ad05dda97da26ac743b0b2a87f66192fd3f3dd632f8d20b188a52943ff18861ca00a0e5965da7985630df0dbf5c8007dcdc533a6c508f81a8402f0185c8cbc3a7d288ffe038eb4e72c2c1968decca1b3c47ff2af13835cf36b4947d3e3e7d1ec6724ab855f4cf8a53626677ad61cffb2d72e79cccad1d8d076438c541")
+    ]
+    let pub_out: [u8; 133] = [0; 133]
+    if seed == 0 {
+        for (k_hex, want_pub) in exact_vecs {
+            let k = hex_array66(k_hex)?
+            assert p521_scalar_valid(k)
+            p521_public_into(k, mut pub_out)
+            std.test.assert_eq("kG", std.enc.hex_str(pub_out), want_pub)
+        }
+    }
+
+    // Check scalar_valid and negation around 0, 1, n-1, n for seeded offsets 1..=32.
+    let g_pub: [u8; 133] = [0; 133]
+    p521_public_into(scalar_from_u64(1), mut g_pub)
+    let sink: [u8; 66] = [0; 66]
+    assert !p521_scalar_valid([0; 66])
+    assert (try p521_shared_into([0; 66], g_pub, mut sink)).is_err()
+    assert !p521_scalar_valid(n)
+    assert (try p521_shared_into(n, g_pub, mut sink)).is_err()
+    // 2^521 - 1 and 2^521 and 0xff..ff are all >= n and must be rejected.
+    let all_ff: [u8; 66] = [0xff; 66]
+    assert !p521_scalar_valid(all_ff)
+    assert (try p521_shared_into(all_ff, g_pub, mut sink)).is_err()
+    let p_bytes = all_ff
+    p_bytes[0] = 0x01
+    assert !p521_scalar_valid(p_bytes)
+    let two_521: [u8; 66] = [0; 66]
+    two_521[0] = 0x02
+    assert !p521_scalar_valid(two_521)
+
+    // Check 4-bit window boundary offsets (1, 2, 3, 4, 7, 15, 16, 17) across 8 seeds.
+    let offsets: Vec<u64> = [1, 2, 3, 4, 7, 15, 16, 17]
+    let nm1 = be66_sub_raw(n, scalar_from_u64(1))
+    let nm1_pub: [u8; 133] = [0; 133]
+    p521_public_into(nm1, mut nm1_pub)
+    let k_u64 = offsets[seed % offsets.len()]
+    let k = scalar_from_u64(k_u64)
+    let n_minus_k = be66_sub_raw(n, k)
+    let (n_plus_k, _) = be66_add_raw(n, k)
+    assert p521_scalar_valid(k)
+    assert p521_scalar_valid(n_minus_k)
+    assert !p521_scalar_valid(n_plus_k)
+    assert (try p521_shared_into(n_plus_k, g_pub, mut sink)).is_err()
+
+    let pk: [u8; 133] = [0; 133]
+    let pnk: [u8; 133] = [0; 133]
+    p521_public_into(k, mut pk)
+    p521_public_into(n_minus_k, mut pnk)
+    assert p521_point_valid(pk) && p521_point_valid(pnk)
+    // k*G and (n - k)*G have identical x and opposite y.
+    assert std.bytes.eq(pk[1..67], pnk[1..67])
+    let y1 = p521_fe_from_bytes(pk[67..133]) ?? P521_ZERO
+    let y2 = p521_fe_from_bytes(pnk[67..133]) ?? P521_ZERO
+    assert p521_fe_is_zero(p521_fe_add(y1, y2)) == 1u64
+    // Public ECDH: k * ((n - 1) * G) == (n - k) * G, whose x equals (k * G).x!
+    let sh_x: [u8; 66] = [0; 66]
+    p521_shared_into(k, nm1_pub, mut sh_x)?
+    assert std.bytes.eq(sh_x, pk[1..67])
+}

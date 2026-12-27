@@ -1,0 +1,976 @@
+/// TLS 1.2 client handshake and AEAD record layer (RFC 5246, 5077, 5288, 7905, 8422, 7627, 5746).
+/// Supports only ECDHE with AES-128-GCM-SHA256, AES-256-GCM-SHA384 and ChaCha20-Poly1305,
+/// refuses renegotiation, and resumes only sessions that negotiated extended_master_secret
+/// (RFC 7627 §5.3). Servers without extended_master_secret or renegotiation_info are still
+/// accepted for full handshakes without caching a ticket, as browsers do.
+/// Tests: client/tls12_tests.blood.
+namespace bloody_impersonate
+
+priv const HS_HELLO_REQUEST: u8 = 0
+priv const HS_SERVER_KEY_EXCHANGE: u8 = 12
+priv const HS_SERVER_HELLO_DONE: u8 = 14
+priv const HS_CLIENT_KEY_EXCHANGE: u8 = 16
+priv const HS_CERTIFICATE_STATUS: u8 = 22
+
+/// Maximum records protected under one TLS 1.2 key before refusing with SeqOverflow: 2^24,
+/// staying under AES-GCM's 2^24.5 full-record limit (RFC 5246 §6.1, matching `pkg/tls`).
+priv const RECORD_LIMIT12: u64 = 16_777_216
+/// AES-GCM explicit nonce length on the wire (RFC 5288 §3).
+priv const GCM_EXPLICIT_LEN: u64 = 8
+priv const AEAD_TAG_LEN12: u64 = 16
+/// TLS 1.2 Finished verify_data length (RFC 5246 §7.4.9).
+priv const TLS12_VERIFY_DATA_LEN: u64 = 12
+
+/// The leaf authentication family of a supported TLS 1.2 ECDHE cipher suite.
+@derive(Copy, Eq, Show)
+priv enum Tls12Auth { Ecdsa, Rsa }
+
+/// Where a TLS 1.2 handshake stands.
+@derive(Copy, Eq, Show)
+priv enum Tls12Phase {
+    Certificate
+    ServerKeyExchange
+    ServerHelloDone
+    NewSessionTicket
+    ChangeCipherSpec
+    Finished
+    Connected
+}
+
+/// One direction of TLS 1.2 AEAD record protection (RFC 5246 §6.2.3.3, RFC 5288 §3, RFC 7905 §2).
+priv struct HalfConn12 {
+    priv alg: tls.AeadAlg
+    priv key: [u8; 32]
+    priv aes: std.crypto.AesGcmKey
+    /// 4-byte implicit salt for AES-GCM (trailing zeros), or 12-byte IV for ChaCha20-Poly1305.
+    priv iv: [u8; 12]
+    priv seq: u64
+    priv live: bool
+}
+
+/// Per-connection TLS 1.2 state held inline on `TlsClient` so keys wipe in place without copies.
+priv struct Tls12State {
+    priv active: bool
+    priv phase: Tls12Phase
+    priv auth: Tls12Auth
+    priv suite_code: u16
+    priv server_random: [u8; 32]
+    priv expect_cert_status: bool
+    priv got_cert_status: bool
+    priv expect_ticket: bool
+    priv ems: bool
+    priv ecdhe_group: u16
+    priv pre_master: [u8; 66]
+    priv pre_master_len: u64
+    priv master: [u8; 48]
+    priv pending_ticket: std.bytes.Bytes
+    priv pending_lifetime: u32
+    priv pending_received: std.time.Timestamp
+    priv read: HalfConn12
+    priv write: HalfConn12
+    priv read_keyed: bool
+    priv write_keyed: bool
+}
+
+priv fn half12_unkeyed() -> HalfConn12 {
+    HalfConn12 {
+        alg: .Aes128Gcm,
+        key: [0; 32],
+        aes: std.crypto.Wipe.wipe_blank(),
+        iv: [0; 12],
+        seq: std.u64.MAX,
+        live: false,
+    }
+}
+
+priv fn tls12_none() -> Tls12State {
+    Tls12State {
+        active: false,
+        phase: .Certificate,
+        auth: .Ecdsa,
+        suite_code: 0,
+        server_random: [0; 32],
+        expect_cert_status: false,
+        got_cert_status: false,
+        expect_ticket: false,
+        ems: false,
+        ecdhe_group: 0,
+        pre_master: [0; 66],
+        pre_master_len: 0,
+        master: [0; 48],
+        pending_ticket: std.bytes.Bytes.new(),
+        pending_lifetime: 0,
+        pending_received: std.time.Timestamp { ns: 0 },
+        read: half12_unkeyed(),
+        write: half12_unkeyed(),
+        read_keyed: false,
+        write_keyed: false,
+    }
+}
+
+priv fn half12_retire(mut h: HalfConn12) {
+    h.live = false
+    std.mem.volatile_zero(mut h.key)
+    h.aes.wipe()
+    std.mem.volatile_zero(mut h.iv)
+    h.seq = std.u64.MAX
+}
+
+priv fn tls12_retire(mut s: Tls12State) {
+    half12_retire(mut s.read)
+    half12_retire(mut s.write)
+    std.mem.volatile_zero(mut s.pre_master)
+    s.pre_master_len = 0
+    std.mem.volatile_zero(mut s.master)
+    s.pending_ticket.zeroize()
+    s.pending_lifetime = 0
+    s.read_keyed = false
+    s.write_keyed = false
+}
+
+priv fn half12_install(mut h: HalfConn12, alg: tls.AeadAlg, key: [u8], iv: [u8])
+    fails { tls.RuleBroken } requires key.len == alg.key_len() && (iv.len == 4 || iv.len == 12) {
+    half12_retire(mut h)
+    h.alg = alg
+    let _ = std.slice.copy_bytes(mut h.key[0..key.len], key)
+    let _ = std.slice.copy_bytes(mut h.iv[0..iv.len], iv)
+    if alg is .Aes128Gcm | .Aes256Gcm {
+        try { h.aes.init_in_place(h.key[0..key.len])? } catch { _ => fail broken(.InternalError) }
+    }
+    h.seq = 0
+    h.live = true
+}
+
+/// TLS 1.2 AEAD additional data: seq_num (8) || type (1) || version (0x0303) || plain_len (2)
+/// (RFC 5246 §6.2.3.3).
+priv fn half12_aad(seq: u64, kind: tls.RecordKind, plain_len: u64) -> [u8; 13] {
+    let aad: [u8; 13] = [0; 13]
+    std.bytes.store_u64_be_slice(mut aad, 0, seq)
+    aad[8] = kind.code()
+    aad[9] = 0x03
+    aad[10] = 0x03
+    aad[11] = (plain_len >> 8).to_u8()
+    aad[12] = (plain_len & 0xff).to_u8()
+    aad
+}
+
+priv fn half12_overhead(alg: tls.AeadAlg) -> u64 {
+    if alg is .ChaCha20Poly1305 { AEAD_TAG_LEN12 } else { GCM_EXPLICIT_LEN + AEAD_TAG_LEN12 }
+}
+
+/// Seals one TLS 1.2 AEAD record into `out` and advances `h.seq`.
+priv fn half12_seal(mut h: HalfConn12, kind: tls.RecordKind, content: [u8], mut out: std.bytes.Bytes)
+    fails { tls.RuleBroken } {
+    if !h.live || h.seq >= RECORD_LIMIT12 { fail broken(.SeqOverflow) }
+    if content.len > PLAIN_MAX { fail broken(.InternalError) }
+    let aad = half12_aad(h.seq, kind, content.len)
+    let body_len = content.len + half12_overhead(h.alg)
+    let mark = out.len()
+    out.reserve(tls.RECORD_HEADER_LEN + body_len)
+    out.push_byte(kind.code())
+    out.push_u16_be(TLS_1_2)
+    out.push_u16_be(body_len.to_u16())
+    if h.alg is .ChaCha20Poly1305 {
+        // RFC 7905 §2: 12-byte IV XORed with big-endian sequence number, no explicit nonce.
+        let nonce: [u8; 12] = h.iv
+        std.bytes.store_u64_be_slice(mut nonce, 4, std.bytes.load_u64_be(h.iv, 4) ^ h.seq)
+        try {
+            std.crypto.chacha20_poly1305_seal(h.key, nonce, aad, content, mut out)?
+        } catch {
+            _ => {
+                std.mem.volatile_zero(mut nonce)
+                out.truncate_zeroize(mark)
+                fail broken(.InternalError)
+            }
+        }
+        std.mem.volatile_zero(mut nonce)
+    } else {
+        // RFC 5288 §3: 4-byte implicit salt || 8-byte explicit nonce (here the sequence number).
+        let nonce: [u8; 12] = [0; 12]
+        for i in 0u64..4 { nonce[i] = h.iv[i] }
+        std.bytes.store_u64_be_slice(mut nonce, 4, h.seq)
+        out.push_bytes(nonce[4..12])
+        try {
+            h.aes.seal(nonce, aad, content, mut out)?
+        } catch {
+            _ => {
+                std.mem.volatile_zero(mut nonce)
+                out.truncate_zeroize(mark)
+                fail broken(.InternalError)
+            }
+        }
+        std.mem.volatile_zero(mut nonce)
+    }
+    h.seq += 1
+}
+
+/// Opens one TLS 1.2 AEAD record, appends plaintext to `plain`, and advances `h.seq`.
+priv fn half12_open(mut h: HalfConn12, record: [u8], mut plain: std.bytes.Bytes) -> tls.RecordKind
+    fails { tls.RuleBroken } {
+    if record.len < tls.RECORD_HEADER_LEN { fail broken(.BadRecord) }
+    let kind = tls.RecordKind.from_code(record[0]) ?? fail broken(.BadRecord)
+    if kind is .ChangeCipherSpec { fail broken(.BadChangeCipherSpec) }
+    if record[1] != 0x03 || record[2] != 0x03 { fail broken(.BadRecord) }
+    if !h.live || h.seq >= RECORD_LIMIT12 { fail broken(.SeqOverflow) }
+    let body = record[tls.RECORD_HEADER_LEN..record.len]
+    if std.bytes.load_u16_be(record, 3).to_u64() != body.len { fail broken(.BadRecord) }
+    let overhead = half12_overhead(h.alg)
+    if body.len > PLAIN_MAX + overhead { fail broken(.RecordOverflow) }
+    if body.len < overhead { fail broken(.BadRecordMac) }
+    let plain_len = body.len - overhead
+    let aad = half12_aad(h.seq, kind, plain_len)
+    let mark = plain.len()
+    if h.alg is .ChaCha20Poly1305 {
+        let nonce: [u8; 12] = h.iv
+        std.bytes.store_u64_be_slice(mut nonce, 4, std.bytes.load_u64_be(h.iv, 4) ^ h.seq)
+        try {
+            std.crypto.chacha20_poly1305_open(h.key, nonce, aad, body, mut plain)?
+        } catch {
+            _ => {
+                std.mem.volatile_zero(mut nonce)
+                plain.truncate_zeroize(mark)
+                fail broken(.BadRecordMac)
+            }
+        }
+        std.mem.volatile_zero(mut nonce)
+    } else {
+        let nonce: [u8; 12] = [0; 12]
+        for i in 0u64..4 { nonce[i] = h.iv[i] }
+        for i in 0u64..GCM_EXPLICIT_LEN { nonce[4 + i] = body[i] }
+        try {
+            h.aes.open(nonce, aad, body[GCM_EXPLICIT_LEN..body.len], mut plain)?
+        } catch {
+            _ => {
+                std.mem.volatile_zero(mut nonce)
+                plain.truncate_zeroize(mark)
+                fail broken(.BadRecordMac)
+            }
+        }
+        std.mem.volatile_zero(mut nonce)
+    }
+    if plain_len == 0 && !(kind is .ApplicationData) {
+        plain.truncate_zeroize(mark)
+        fail broken(.BadRecord)
+    }
+    h.seq += 1
+    kind
+}
+
+/// Frames the next TLS 1.2 record at the front of `rx` (RFC 5246 §6.2.1).
+priv fn record_frame12(rx: [u8], keyed: bool, alg: tls.AeadAlg) -> tls.Frame fails { tls.RuleBroken } {
+    if rx.len < tls.RECORD_HEADER_LEN { return .Partial }
+    let kind = tls.RecordKind.from_code(rx[0]) ?? fail broken(.BadRecord)
+    if rx[1] != 0x03 || rx[2] != 0x03 { fail broken(.BadRecord) }
+    let len = std.bytes.load_u16_be(rx, 3).to_u64()
+    let cap = if keyed && !(kind is .ChangeCipherSpec) { PLAIN_MAX + half12_overhead(alg) } else { PLAIN_MAX }
+    if len > cap { fail broken(.RecordOverflow) }
+    if !keyed && len == 0 && !(kind is .ApplicationData) { fail broken(.BadRecord) }
+    if rx.len < tls.RECORD_HEADER_LEN + len { .Partial } else { .Whole { kind, len } }
+}
+
+/// TLS 1.2 PRF (RFC 5246 §5): P_hash(secret, label || seed).
+priv fn tls12_prf(hash: tls.HashAlg, secret: [u8], label: str, seed: [u8], mut out: [u8]) {
+    if out.len == 0 { return }
+    match hash {
+        .Sha256 => p_hash_sha256(secret, label, seed, mut out)
+        .Sha384 => p_hash_sha384(secret, label, seed, mut out)
+        .Sha512 => p_hash_sha512(secret, label, seed, mut out)
+    }
+}
+
+priv fn p_hash_sha256(secret: [u8], label: str, seed: [u8], mut out: [u8]) {
+    let base = std.crypto.HmacSha256.new(secret)
+    let a: [u8; 32] = [0; 32]
+    let next_a: [u8; 32] = [0; 32]
+    let block: [u8; 32] = [0; 32]
+    let m0 = base.fork()
+    m0.update(label)
+    m0.update(seed)
+    m0.finish_into_wipe(mut a)
+    let off: u64 = 0
+    while off < out.len {
+        let m = base.fork()
+        m.update(a)
+        m.update(label)
+        m.update(seed)
+        m.finish_into_wipe(mut block)
+        let take = std.num.min(32, out.len - off)
+        let _ = std.slice.copy_bytes(mut out[off..off + take], block[0..take])
+        off += take
+        if off < out.len {
+            let ma = base.fork()
+            ma.update(a)
+            ma.finish_into_wipe(mut next_a)
+            let _ = std.slice.copy_bytes(mut a, next_a)
+        }
+    }
+    base.wipe()
+    std.mem.volatile_zero(mut a)
+    std.mem.volatile_zero(mut next_a)
+    std.mem.volatile_zero(mut block)
+}
+
+priv fn p_hash_sha384(secret: [u8], label: str, seed: [u8], mut out: [u8]) {
+    let base = std.crypto.HmacSha384.new(secret)
+    let a: [u8; 48] = [0; 48]
+    let next_a: [u8; 48] = [0; 48]
+    let block: [u8; 48] = [0; 48]
+    let m0 = base.fork()
+    m0.update(label)
+    m0.update(seed)
+    m0.finish_into_wipe(mut a)
+    let off: u64 = 0
+    while off < out.len {
+        let m = base.fork()
+        m.update(a)
+        m.update(label)
+        m.update(seed)
+        m.finish_into_wipe(mut block)
+        let take = std.num.min(48, out.len - off)
+        let _ = std.slice.copy_bytes(mut out[off..off + take], block[0..take])
+        off += take
+        if off < out.len {
+            let ma = base.fork()
+            ma.update(a)
+            ma.finish_into_wipe(mut next_a)
+            let _ = std.slice.copy_bytes(mut a, next_a)
+        }
+    }
+    base.wipe()
+    std.mem.volatile_zero(mut a)
+    std.mem.volatile_zero(mut next_a)
+    std.mem.volatile_zero(mut block)
+}
+
+priv fn p_hash_sha512(secret: [u8], label: str, seed: [u8], mut out: [u8]) {
+    let base = std.crypto.HmacSha512.new(secret)
+    let a: [u8; 64] = [0; 64]
+    let next_a: [u8; 64] = [0; 64]
+    let block: [u8; 64] = [0; 64]
+    let m0 = base.fork()
+    m0.update(label)
+    m0.update(seed)
+    m0.finish_into_wipe(mut a)
+    let off: u64 = 0
+    while off < out.len {
+        let m = base.fork()
+        m.update(a)
+        m.update(label)
+        m.update(seed)
+        m.finish_into_wipe(mut block)
+        let take = std.num.min(64, out.len - off)
+        let _ = std.slice.copy_bytes(mut out[off..off + take], block[0..take])
+        off += take
+        if off < out.len {
+            let ma = base.fork()
+            ma.update(a)
+            ma.finish_into_wipe(mut next_a)
+            let _ = std.slice.copy_bytes(mut a, next_a)
+        }
+    }
+    base.wipe()
+    std.mem.volatile_zero(mut a)
+    std.mem.volatile_zero(mut next_a)
+    std.mem.volatile_zero(mut block)
+}
+
+/// Extended Master Secret (RFC 7627 §4): PRF(pre_master, "extended master secret", Hash(messages))[0..48].
+priv fn tls12_master_secret(hash: tls.HashAlg, pre_master: [u8], messages: [u8], mut out: [u8; 48])
+    requires hash.len() <= 48 {
+    let digest: [u8; 48] = [0; 48]
+    let n = hash.len()
+    tls.hash_into(hash, messages, mut digest[0..n])
+    tls12_prf(hash, pre_master, "extended master secret", digest[0..n], mut out)
+    std.mem.volatile_zero(mut digest)
+}
+
+/// TLS 1.2 Finished verify_data (RFC 5246 §7.4.9): PRF(master, label, Hash(messages))[0..12].
+priv fn tls12_verify_data(hash: tls.HashAlg, master: [u8; 48], label: str, messages: [u8], mut out: [u8; 12])
+    requires hash.len() <= 48 {
+    let digest: [u8; 48] = [0; 48]
+    let n = hash.len()
+    tls.hash_into(hash, messages, mut digest[0..n])
+    tls12_prf(hash, master, label, digest[0..n], mut out)
+    std.mem.volatile_zero(mut digest)
+}
+
+priv fn spec_offers_version(spec: HelloSpec, version: u16) -> bool {
+    for e in spec.extensions {
+        if e is .SupportedVersions { versions } { return versions.contains(version) && !is_grease(version) }
+    }
+    version == TLS_1_2
+}
+
+priv fn tls12_suite(code: u16) -> Option<(tls.CipherSuite, Tls12Auth)> {
+    if code == 0xc02b { .Some((.Aes128GcmSha256, .Ecdsa)) }
+    else if code == 0xc02f { .Some((.Aes128GcmSha256, .Rsa)) }
+    else if code == 0xc02c { .Some((.Aes256GcmSha384, .Ecdsa)) }
+    else if code == 0xc030 { .Some((.Aes256GcmSha384, .Rsa)) }
+    else if code == 0xcca9 { .Some((.ChaCha20Poly1305Sha256, .Ecdsa)) }
+    else if code == 0xcca8 { .Some((.ChaCha20Poly1305Sha256, .Rsa)) }
+    else { .None }
+}
+
+priv fn is_tls13_suite(code: u16) -> bool { code >= 0x1301 && code <= 0x1305 }
+
+/// Enters the TLS 1.2 handshake from a ServerHello that carried no `supported_versions`.
+priv fn tls12_enter(mut c: TlsClient, msg: [u8], roots: tls.TrustStore)
+    fails { BadHello, tls.RuleBroken, tls.CertRejected, Unsupported } {
+    let offered = std.mem.replace(mut c.offered, .None)
+    defer { wipe_opt_ticket(mut offered) }
+    let r = WireReader { at: 4, end: msg.len }
+    let version = wire_u16(mut r, msg)?
+    let random = wire_take(mut r, 32)?
+    let sid = wire_vec(mut r, msg, 1)?
+    if wire_len(sid) > 32 { fail broken(.Decode) }
+    let suite_code = wire_u16(mut r, msg)?
+    let compression = wire_u8(mut r, msg)?
+    let exts = if r.at == r.end { r } else { wire_vec(mut r, msg, 2)? }
+    wire_done(r)?
+    // RFC 8446 §4.1.3: a TLS 1.3-capable client MUST abort on either downgrade sentinel.
+    if std.bytes.eq(msg[random + 24..random + 31], b"DOWNGRD") && msg[random + 31] <= 1 {
+        fail broken(.IllegalParameter)
+    }
+    if std.bytes.eq(msg[random..random + 32], std.crypto.sha256("HelloRetryRequest")) {
+        fail broken(.IllegalParameter)
+    }
+    let offered_v12 = match offered { .Some(t) => t.version == TLS_1_2, .None => false }
+    let offered_v13 = match offered { .Some(t) => t.version == TLS_1_3, .None => false }
+    let echoed = std.bytes.eq(msg[sid.at..sid.end], seed_32(c.seed, "session id"))
+    // RFC 5246 §7.4.1.3, RFC 5077 §3.4: echoing our session_id signals resumption, which is
+    // illegal unless this ClientHello offered a TLS 1.2 ticket.
+    if echoed && !offered_v12 { fail broken(.IllegalParameter) }
+    let resuming = echoed && offered_v12
+    if version > TLS_1_2 { fail broken(.IllegalParameter) }
+    if version != TLS_1_2 {
+        if !spec_offers_version(c.spec, version) { fail broken(.VersionDowngrade) }
+        if resuming { fail broken(.IllegalParameter) }
+        fail Unsupported.Version { version }
+    }
+    if !spec_offers_version(c.spec, TLS_1_2) { fail broken(.VersionDowngrade) }
+    if compression != 0 { fail broken(.IllegalParameter) }
+    if !c.spec.cipher_suites.contains(suite_code) || is_grease(suite_code) || is_tls13_suite(suite_code) {
+        fail broken(.IllegalParameter)
+    }
+    if resuming {
+        let .Some(t) = offered else { fail broken(.InternalError) }
+        // RFC 5246 §7.4.1.3: resumed handshake must keep the original session's cipher suite.
+        if suite_code != t.suite_code { fail broken(.IllegalParameter) }
+    }
+    let (suite, auth) = tls12_suite(suite_code) ?? fail Unsupported.Suite { suite: suite_code }
+    let omitted_ticket = c.spec.omit_ticket_on_psk && offered_v13
+    let seen: Vec<u16> = []
+    let alpn: Option<str> = .None
+    let record_max: u64 = PLAIN_MAX
+    let ems = false
+    let expect_cert_status = false
+    let expect_ticket = false
+    while exts.at < exts.end {
+        let code = wire_u16(mut exts, msg)?
+        let body = wire_vec(mut exts, msg, 2)?
+        if !spec_offers(c.spec, code) || (code == EXT_SESSION_TICKET && omitted_ticket) {
+            fail broken(.UnsupportedExtension)
+        }
+        if seen.contains(code) { fail broken(.IllegalParameter) }
+        seen.push(code)
+        if code == EXT_SERVER_NAME {
+            if !(c.name is .Dns { .. }) { fail broken(.UnsupportedExtension) }
+            wire_done(body)?
+        } else if code == EXT_STATUS_REQUEST {
+            if resuming { fail broken(.IllegalParameter) }
+            wire_done(body)?
+            expect_cert_status = true
+        } else if code == EXT_EC_POINT_FORMATS {
+            let fmts = wire_vec(mut body, msg, 1)?
+            wire_done(body)?
+            let has_uncompressed = false
+            for i in fmts.at..fmts.end { if msg[i] == 0 { has_uncompressed = true } }
+            if !has_uncompressed { fail broken(.IllegalParameter) }
+        } else if code == EXT_ALPN {
+            alpn = .Some(read_alpn(msg, body, c.spec)?)
+        } else if code == EXT_SCT {
+            // RFC 6962 §3.3.1: offered for browser parity; check framing and ignore contents.
+            let list = wire_vec(mut body, msg, 2)?
+            wire_done(body)?
+            if wire_len(list) == 0 { fail broken(.Decode) }
+        } else if code == EXT_EXTENDED_MASTER_SECRET {
+            wire_done(body)?
+            ems = true
+        } else if code == EXT_RECORD_SIZE_LIMIT {
+            // RFC 8449 §4: TLS 1.2 does not add an inner content type byte.
+            let limit = wire_u16(mut body, msg)?.to_u64()
+            wire_done(body)?
+            if limit < 64 { fail broken(.IllegalParameter) }
+            record_max = std.num.min(PLAIN_MAX, limit)
+        } else if code == EXT_SESSION_TICKET {
+            wire_done(body)?
+            expect_ticket = true
+        } else if code == EXT_RENEGOTIATION_INFO {
+            // RFC 5746 §3.4: initial handshake must carry an empty renegotiated_connection.
+            let info = wire_vec(mut body, msg, 1)?
+            wire_done(body)?
+            if wire_len(info) != 0 { fail broken(.IllegalParameter) }
+        } else {
+            fail broken(.IllegalParameter)
+        }
+    }
+    if resuming {
+        // RFC 7627 §5.3: tickets are only kept for EMS sessions, so resumption MUST negotiate EMS.
+        if !ems { fail broken(.MissingExtension) }
+        let .Some(t) = offered else { fail broken(.InternalError) }
+        if t.trust != roots.fingerprint() { fail tls.CertRejected { fault: .UnknownIssuer, depth: 0 } }
+        c.suite = suite
+        c.trust = roots.fingerprint()
+        c.negotiated = Negotiated { alpn, alps: .None, alps_code: 0, record_max }
+        c.resumed = true
+        c.v12.active = true
+        c.v12.auth = auth
+        c.v12.suite_code = suite_code
+        let _ = std.slice.copy_bytes(mut c.v12.server_random, msg[random..random + 32])
+        c.v12.expect_cert_status = false
+        c.v12.got_cert_status = false
+        c.v12.expect_ticket = expect_ticket
+        c.v12.ems = true
+        let _ = std.slice.copy_bytes(mut c.v12.master, t.psk)
+        let client_random = seed_32(c.seed, "client random")
+        std.mem.volatile_zero(mut c.seed)
+        tls12_install_keys(mut c, client_random)?
+        c.messages.push_bytes(msg)
+        c.v12.phase = if expect_ticket { .NewSessionTicket } else { .ChangeCipherSpec }
+        c.phase = .Finished
+        return
+    }
+    c.suite = suite
+    c.negotiated = Negotiated { alpn, alps: .None, alps_code: 0, record_max }
+    c.phase = .Certificate
+    c.v12.active = true
+    c.v12.phase = .Certificate
+    c.v12.auth = auth
+    c.v12.suite_code = suite_code
+    let _ = std.slice.copy_bytes(mut c.v12.server_random, msg[random..random + 32])
+    c.v12.expect_cert_status = expect_cert_status
+    c.v12.got_cert_status = false
+    c.v12.expect_ticket = expect_ticket
+    c.v12.ems = ems
+    c.messages.push_bytes(msg)
+}
+
+/// Processes one TLS 1.2 record at the front of `rx`, returning bytes consumed or 0 if partial.
+priv fn tls12_take_record(
+    mut c: TlsClient, rx: [u8], roots: tls.TrustStore, now: std.time.Timestamp,
+    mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes,
+) -> u64 fails { tls.RuleBroken, tls.CertRejected, BadHello, PeerAlert, Unsupported } {
+    let (kind, total): (tls.RecordKind, u64) = match record_frame12(rx, c.v12.read_keyed, c.suite.aead())? {
+        .Partial => return 0
+        .Whole { kind, len } => (kind, tls.RECORD_HEADER_LEN + len)
+    }
+    if kind is .ChangeCipherSpec {
+        let valid = !c.v12.read_keyed && total == tls.RECORD_HEADER_LEN + 1
+            && rx[tls.RECORD_HEADER_LEN] == 1 && c.v12.phase is .ChangeCipherSpec
+        if !valid { fail broken(.BadChangeCipherSpec) }
+        if !c.inbox.is_empty() { fail broken(.KeyBoundary) }
+        c.v12.read_keyed = true
+        c.v12.phase = .Finished
+        c.phase = .Finished
+        return total
+    }
+    let mark = plain.len()
+    let inner: tls.RecordKind = if c.v12.read_keyed {
+        half12_open(mut c.v12.read, rx[0..total], mut plain)?
+    } else {
+        plain.push_bytes(rx[tls.RECORD_HEADER_LEN..total])
+        kind
+    }
+    if !(inner is .ApplicationData && c.phase is .Connected) {
+        let content = std.slice.to_vec(plain.view_range(mark, plain.len()))
+        plain.truncate_zeroize(mark)
+        if inner is .Handshake {
+            // RFC 5246 §6.2.1: an empty fragment is never sent.
+            if content.is_empty() { fail broken(.UnexpectedMessage) }
+            c.inbox.push_bytes(content)
+            if c.phase is .Connected { count_idle(mut c)? }
+            tls12_take_messages(mut c, roots, now, mut tx)?
+        } else if inner is .Alert {
+            tls12_take_alert(mut c, content)?
+        } else {
+            fail broken(.UnexpectedMessage)
+        }
+        return total
+    }
+    if !c.inbox.is_empty() {
+        plain.truncate_zeroize(mark)
+        fail broken(.UnexpectedMessage)
+    }
+    if plain.len() == mark { count_idle(mut c)? } else { c.idle = 0 }
+    total
+}
+
+priv fn tls12_take_alert(mut c: TlsClient, content: [u8]) fails { tls.RuleBroken, PeerAlert } {
+    if content.len != 2 { fail broken(.Decode) }
+    if content[0] != 1 && content[0] != 2 { fail broken(.IllegalParameter) }
+    if !c.inbox.is_empty() { fail broken(.UnexpectedMessage) }
+    // Unlike in TLS 1.3 the level counts: a fatal close_notify is a failure (RFC 5246 §7.2.2).
+    if c.phase is .Connected && content[1] == tls.Alert.CloseNotify.code() && content[0] == 1 {
+        c.peer_closed = true
+    } else if c.phase is .Connected && content[1] == 90 && content[0] == 1 {
+        count_idle(mut c)?
+    } else {
+        fail PeerAlert { code: content[1] }
+    }
+}
+
+/// Processes every whole TLS 1.2 handshake message currently buffered in `c.inbox`.
+priv fn tls12_take_messages(mut c: TlsClient, roots: tls.TrustStore, now: std.time.Timestamp, mut tx: std.bytes.Bytes)
+    fails { tls.RuleBroken, tls.CertRejected, BadHello, Unsupported } {
+    let inbox = std.mem.replace(mut c.inbox, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while tls.handshake_ready(inbox.view_range(at, inbox.len()))? is .Some(n) {
+        let msg: [u8] = inbox.view_range(at, at + n)
+        at += n
+        let kind = msg[0]
+        // RFC 5746: refuse all renegotiation requests.
+        if kind == HS_HELLO_REQUEST { fail broken(.Renegotiation) }
+        match c.v12.phase {
+            .Certificate if kind == HS_CERTIFICATE => tls12_on_certificate(mut c, msg, roots, now)?
+            .ServerKeyExchange if kind == HS_CERTIFICATE_STATUS && c.v12.expect_cert_status && !c.v12.got_cert_status => {
+                tls12_on_cert_status(mut c, msg)?
+            }
+            .ServerKeyExchange if kind == HS_SERVER_KEY_EXCHANGE => tls12_on_server_key_exchange(mut c, msg)?
+            .ServerHelloDone if kind == HS_CERTIFICATE_REQUEST && !c.cert_requested => {
+                tls12_on_cert_request(mut c, msg)?
+            }
+            .ServerHelloDone if kind == HS_SERVER_HELLO_DONE => {
+                if at < inbox.len() { fail broken(.UnexpectedMessage) }
+                tls12_on_server_hello_done(mut c, msg, mut tx)?
+            }
+            .NewSessionTicket if kind == HS_NEW_SESSION_TICKET => {
+                // ChangeCipherSpec must follow NewSessionTicket; no other handshake message may follow.
+                if at < inbox.len() { fail broken(.KeyBoundary) }
+                tls12_on_new_session_ticket(mut c, msg, now)?
+            }
+            .Finished if kind == HS_FINISHED => {
+                if at < inbox.len() { fail broken(.UnexpectedMessage) }
+                tls12_on_finished(mut c, msg, mut tx)?
+            }
+            _ => fail broken(.UnexpectedMessage)
+        }
+    }
+    inbox.consume(at)
+    c.inbox = move inbox
+}
+
+/// TLS 1.2 Certificate message (RFC 5246 §7.4.2): no context byte and no per-cert extensions.
+priv fn tls12_on_certificate(mut c: TlsClient, msg: [u8], roots: tls.TrustStore, now: std.time.Timestamp)
+    fails { BadHello, tls.RuleBroken, tls.CertRejected } {
+    let body = msg[4..msg.len]
+    let r = WireReader { at: 0, end: body.len }
+    let list = wire_vec(mut r, body, 3)?
+    wire_done(r)?
+    let certs: Vec<std.bytes.Span> = []
+    while list.at < list.end {
+        let cert = wire_vec(mut list, body, 3)?
+        if wire_len(cert) == 0 { fail broken(.Decode) }
+        if certs.len() == CHAIN_MAX { fail broken(.ChainTooLarge) }
+        certs.push(std.bytes.Span { off: cert.at.to_u32(), len: wire_len(cert).to_u32() })
+    }
+    if certs.is_empty() { fail broken(.Decode) }
+    let verified = tls.verify_server_chain(roots, body, certs, c.name, now)?
+    let key_ok = match c.v12.auth {
+        .Ecdsa => verified.leaf.key is tls.PublicKey.P256 | tls.PublicKey.P384 | tls.PublicKey.Ed25519
+        .Rsa => verified.leaf.key is tls.PublicKey.Rsa
+    }
+    if !key_ok { fail broken(.BadSignatureScheme) }
+    let end = certs[0].off.to_u64() + certs[0].len.to_u64()
+    c.leaf = std.slice.to_vec(body[certs[0].off.to_u64()..end])
+    c.trust = roots.fingerprint()
+    c.messages.push_bytes(msg)
+    c.v12.phase = .ServerKeyExchange
+    c.phase = .CertificateVerify
+}
+
+/// Optional OCSP CertificateStatus (RFC 6066 §8): validate framing, add to transcript, ignore body.
+priv fn tls12_on_cert_status(mut c: TlsClient, msg: [u8]) fails { BadHello, tls.RuleBroken } {
+    let r = WireReader { at: 4, end: msg.len }
+    if wire_u8(mut r, msg)? != 1 { fail broken(.IllegalParameter) }
+    let resp = wire_vec(mut r, msg, 3)?
+    wire_done(r)?
+    if wire_len(resp) == 0 { fail broken(.Decode) }
+    c.v12.got_cert_status = true
+    c.messages.push_bytes(msg)
+}
+
+/// Maps a TLS 1.2 SignatureAndHashAlgorithm code point to `tls.SigAlg` when supported and
+/// compatible with `auth` and `key` (RFC 5246 §7.4.1.4.1, RFC 8446 §4.2.3).
+/// Unlike TLS 1.3, ECDSA schemes are not bound to a specific curve and PKCS#1 v1.5 SHA-2 is allowed.
+priv fn tls12_sig_alg(code: u16, auth: Tls12Auth, key: tls.PublicKey) -> tls.SigAlg
+    fails { tls.RuleBroken, Unsupported } {
+    let (alg, want_auth, key_ok): (tls.SigAlg, Tls12Auth, bool) = if code == 0x0403 {
+        (.Ecdsa { hash: .Sha256 }, .Ecdsa, key is tls.PublicKey.P256 | tls.PublicKey.P384)
+    } else if code == 0x0503 {
+        (.Ecdsa { hash: .Sha384 }, .Ecdsa, key is tls.PublicKey.P256 | tls.PublicKey.P384)
+    } else if code == 0x0603 {
+        (.Ecdsa { hash: .Sha512 }, .Ecdsa, key is tls.PublicKey.P256 | tls.PublicKey.P384)
+    } else if code == 0x0807 {
+        (.Ed25519, .Ecdsa, key is tls.PublicKey.Ed25519)
+    } else if code == 0x0401 {
+        (.RsaPkcs1 { hash: .Sha256 }, .Rsa, key is tls.PublicKey.Rsa { form: .Rsae, .. })
+    } else if code == 0x0501 {
+        (.RsaPkcs1 { hash: .Sha384 }, .Rsa, key is tls.PublicKey.Rsa { form: .Rsae, .. })
+    } else if code == 0x0601 {
+        (.RsaPkcs1 { hash: .Sha512 }, .Rsa, key is tls.PublicKey.Rsa { form: .Rsae, .. })
+    } else if code == 0x0804 {
+        (.RsaPss { hash: .Sha256 }, .Rsa, key is tls.PublicKey.Rsa { form: .Rsae, .. })
+    } else if code == 0x0805 {
+        (.RsaPss { hash: .Sha384 }, .Rsa, key is tls.PublicKey.Rsa { form: .Rsae, .. })
+    } else if code == 0x0806 {
+        (.RsaPss { hash: .Sha512 }, .Rsa, key is tls.PublicKey.Rsa { form: .Rsae, .. })
+    } else if code == 0x0809 {
+        (.RsaPss { hash: .Sha256 }, .Rsa, key is tls.PublicKey.Rsa { form: .Pss, .. } || key is tls.PublicKey.Rsa { form: .PssFixed { hash: .Sha256 }, .. })
+    } else if code == 0x080a {
+        (.RsaPss { hash: .Sha384 }, .Rsa, key is tls.PublicKey.Rsa { form: .Pss, .. } || key is tls.PublicKey.Rsa { form: .PssFixed { hash: .Sha384 }, .. })
+    } else if code == 0x080b {
+        (.RsaPss { hash: .Sha512 }, .Rsa, key is tls.PublicKey.Rsa { form: .Pss, .. } || key is tls.PublicKey.Rsa { form: .PssFixed { hash: .Sha512 }, .. })
+    } else {
+        fail Unsupported.SignatureScheme { scheme: code }
+    }
+    if want_auth != auth || !key_ok { fail broken(.BadSignatureScheme) }
+    alg
+}
+
+/// ECDHE ServerKeyExchange (RFC 8422 §5.4): verifies signature and computes the premaster secret.
+priv fn tls12_on_server_key_exchange(mut c: TlsClient, msg: [u8])
+    fails { BadHello, tls.RuleBroken, tls.CertRejected, Unsupported } {
+    let r = WireReader { at: 4, end: msg.len }
+    // Only named_curve (3) is allowed (RFC 8422 §5.4).
+    if wire_u8(mut r, msg)? != 3 { fail broken(.IllegalParameter) }
+    let group = wire_u16(mut r, msg)?
+    let point = wire_vec(mut r, msg, 1)?
+    let params_end = r.at
+    let scheme = wire_u16(mut r, msg)?
+    let sig = wire_vec(mut r, msg, 2)?
+    wire_done(r)?
+    if !spec_offers_group(c.spec, group) { fail broken(.IllegalParameter) }
+    if !(group == GROUP_X25519 || group == GROUP_P256 || group == GROUP_P384 || group == GROUP_P521) { fail broken(.IllegalParameter) }
+    if !spec_offers_scheme(c.spec, scheme) || is_grease(scheme) { fail broken(.BadSignatureScheme) }
+    let key = tls.Cert.parse(c.leaf)?.key
+    let alg = tls12_sig_alg(scheme, c.v12.auth, key)?
+    let signed = std.bytes.Bytes.with_capacity(64 + (params_end - 4))
+    signed.push_bytes(seed_32(c.seed, "client random"))
+    signed.push_bytes(c.v12.server_random)
+    signed.push_bytes(msg[4..params_end])
+    try {
+        tls.verify_signature(alg, key, c.leaf, signed, msg[sig.at..sig.end])?
+    } catch {
+        tls.BadSignature { .. } => fail broken(.BadCertificateVerify)
+    }
+    let shared = std.bytes.Bytes.new()
+    try {
+        push_shared_secret(mut shared, c.seed, group, false, msg[point.at..point.end])?
+    } catch {
+        BadShare { .. } => fail broken(.BadKeyShare)
+    }
+    if shared.len() == 0 || shared.len() > 66 {
+        shared.zeroize()
+        fail broken(.InternalError)
+    }
+    let _ = std.slice.copy_bytes(mut c.v12.pre_master[0..shared.len()], shared)
+    c.v12.pre_master_len = shared.len()
+    shared.zeroize()
+    c.v12.ecdhe_group = group
+    c.messages.push_bytes(msg)
+    c.v12.phase = .ServerHelloDone
+}
+
+/// Optional CertificateRequest (RFC 5246 §7.4.4): validate framing; client answers with empty cert.
+priv fn tls12_on_cert_request(mut c: TlsClient, msg: [u8]) fails { BadHello, tls.RuleBroken } {
+    let r = WireReader { at: 4, end: msg.len }
+    let types = wire_vec(mut r, msg, 1)?
+    if wire_len(types) == 0 { fail broken(.Decode) }
+    let schemes = wire_vec(mut r, msg, 2)?
+    if wire_len(schemes) < 2 || wire_len(schemes) % 2 != 0 { fail broken(.Decode) }
+    let cas = wire_vec(mut r, msg, 2)?
+    wire_done(r)?
+    while cas.at < cas.end {
+        let dn = wire_vec(mut cas, msg, 2)?
+        if wire_len(dn) == 0 { fail broken(.Decode) }
+    }
+    c.cert_requested = true
+    c.messages.push_bytes(msg)
+}
+
+/// Derives the TLS 1.2 key block (RFC 5246 §6.3) from `c.v12.master` and installs both halves.
+priv fn tls12_install_keys(mut c: TlsClient, client_random: [u8; 32]) fails { tls.RuleBroken } {
+    let hash = c.suite.hash()
+    let aead = c.suite.aead()
+    let randoms: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut randoms[0..32], c.v12.server_random)
+    let _ = std.slice.copy_bytes(mut randoms[32..64], client_random)
+    let klen = aead.key_len()
+    let ivlen: u64 = if aead is .ChaCha20Poly1305 { 12 } else { 4 }
+    let block_len = 2 * klen + 2 * ivlen
+    let key_block: [u8; 88] = [0; 88]
+    tls12_prf(hash, c.v12.master, "key expansion", randoms, mut key_block[0..block_len])
+    let c_key = key_block[0..klen]
+    let s_key = key_block[klen..2 * klen]
+    let c_iv = key_block[2 * klen..2 * klen + ivlen]
+    let s_iv = key_block[2 * klen + ivlen..block_len]
+    try {
+        half12_install(mut c.v12.write, aead, c_key, c_iv)?
+        half12_install(mut c.v12.read, aead, s_key, s_iv)?
+    } catch {
+        err => {
+            std.mem.volatile_zero(mut key_block)
+            fail err
+        }
+    }
+    std.mem.volatile_zero(mut key_block)
+}
+
+/// Sends ChangeCipherSpec and encrypted client Finished (RFC 5246 §7.1, §7.4.9).
+priv fn tls12_send_finished(mut c: TlsClient, mut tx: std.bytes.Bytes) fails { tls.RuleBroken } {
+    tls.push_plain_record(.ChangeCipherSpec, TLS_1_2, b"\x01", mut tx)
+    c.v12.write_keyed = true
+    let verify: [u8; 12] = [0; 12]
+    tls12_verify_data(c.suite.hash(), c.v12.master, "client finished", c.messages, mut verify)
+    let out = std.bytes.Bytes.with_capacity(4 + TLS12_VERIFY_DATA_LEN)
+    out.push_byte(HS_FINISHED)
+    out.push_u24_be(TLS12_VERIFY_DATA_LEN.to_u32())
+    out.push_bytes(verify)
+    std.mem.volatile_zero(mut verify)
+    half12_seal(mut c.v12.write, .Handshake, out, mut tx)?
+    c.messages.push_bytes(out)
+}
+
+/// ServerHelloDone (RFC 5246 §7.4.5): sends client flight, derives keys and activates write cipher.
+priv fn tls12_on_server_hello_done(mut c: TlsClient, msg: [u8], mut tx: std.bytes.Bytes)
+    fails { tls.RuleBroken } {
+    if msg.len != 4 { fail broken(.Decode) }
+    c.messages.push_bytes(msg)
+    let out = std.bytes.Bytes.new()
+    if c.cert_requested {
+        // RFC 5246 §7.4.6: empty certificate_list, in one record with what follows, as BoringSSL
+        // sends it.
+        out.push_bytes(b"\x0b\x00\x00\x03\x00\x00\x00")
+    }
+    // ClientKeyExchange (RFC 8422 §5.7): 1-byte length + client ECDHE public point.
+    out.push_byte(HS_CLIENT_KEY_EXCHANGE)
+    let body = open_len(mut out, 3)
+    let pub_len = open_len(mut out, 1)
+    if !push_ecdhe_public(mut out, c.seed, c.v12.ecdhe_group) { fail broken(.InternalError) }
+    close_len(mut out, pub_len, 1)
+    close_len(mut out, body, 3)
+    tls.push_plain_record(.Handshake, TLS_1_2, out, mut tx)
+    c.messages.push_bytes(out)
+    out.clear()
+
+    let hash = c.suite.hash()
+    let client_random = seed_32(c.seed, "client random")
+    std.mem.volatile_zero(mut c.seed)
+    let pre_master = c.v12.pre_master[0..c.v12.pre_master_len]
+    if c.v12.ems {
+        tls12_master_secret(hash, pre_master, c.messages, mut c.v12.master)
+    } else {
+        // RFC 5246 §8.1: the seed is client_random || server_random.
+        let randoms: [u8; 64] = [0; 64]
+        let _ = std.slice.copy_bytes(mut randoms[0..32], client_random)
+        let _ = std.slice.copy_bytes(mut randoms[32..64], c.v12.server_random)
+        tls12_prf(hash, pre_master, "master secret", randoms, mut c.v12.master)
+    }
+    std.mem.volatile_zero(mut c.v12.pre_master)
+    c.v12.pre_master_len = 0
+
+    tls12_install_keys(mut c, client_random)?
+    tls12_send_finished(mut c, mut tx)?
+
+    c.v12.phase = if c.v12.expect_ticket { .NewSessionTicket } else { .ChangeCipherSpec }
+    c.phase = .Finished
+}
+
+/// NewSessionTicket (RFC 5077 §3.3): validate framing, add to transcript, and stage the ticket
+/// until the server's Finished verifies (EMS sessions only, RFC 7627 §5.3).
+priv fn tls12_on_new_session_ticket(mut c: TlsClient, msg: [u8], now: std.time.Timestamp) fails { BadHello } {
+    let r = WireReader { at: 4, end: msg.len }
+    let hint = wire_u32(mut r, msg)?
+    let ticket = wire_vec(mut r, msg, 2)?
+    wire_done(r)?
+    c.messages.push_bytes(msg)
+    if c.v12.ems && wire_len(ticket) > 0 && wire_len(ticket) <= TICKET_MAX_LEN {
+        c.v12.pending_ticket.zeroize()
+        c.v12.pending_ticket.push_bytes(msg[ticket.at..ticket.end])
+        c.v12.pending_lifetime = if hint == 0 { TICKET12_DEFAULT_LIFETIME } else { std.num.min(hint, TICKET_MAX_LIFETIME) }
+        c.v12.pending_received = now
+    }
+    c.v12.phase = .ChangeCipherSpec
+}
+
+/// Server Finished (RFC 5246 §7.4.9): verify 12-byte verify_data in constant time, finish an
+/// abbreviated handshake if resumed, commit any staged EMS ticket, wipe master_secret, and open.
+priv fn tls12_on_finished(mut c: TlsClient, msg: [u8], mut tx: std.bytes.Bytes) fails { tls.RuleBroken } {
+    if msg.len != 4 + TLS12_VERIFY_DATA_LEN { fail broken(.Decode) }
+    let want: [u8; 12] = [0; 12]
+    tls12_verify_data(c.suite.hash(), c.v12.master, "server finished", c.messages, mut want)
+    let ok = std.crypto.ct_eq(want, msg[4..msg.len])
+    std.mem.volatile_zero(mut want)
+    if !ok { fail broken(.BadFinished) }
+    if c.resumed {
+        // RFC 5246 §7.3, §7.4.9: client Finished follows server Finished in an abbreviated handshake.
+        c.messages.push_bytes(msg)
+        tls12_send_finished(mut c, mut tx)?
+    }
+    if !c.v12.pending_ticket.is_empty() {
+        let host: str = match c.name {
+            tls.ServerName.Dns { name } => name.clone()
+            _ => c.host.clone()
+        }
+        let ticket = Ticket {
+            host, suite: c.suite, alpn: c.negotiated.alpn.clone(),
+            lifetime: c.v12.pending_lifetime, received: c.v12.pending_received,
+            version: TLS_1_2, name: c.name.clone(), trust: c.trust,
+            suite_code: c.v12.suite_code, age_add: 0,
+            bytes: std.mem.replace(mut c.v12.pending_ticket, std.bytes.Bytes.new()),
+            psk: psk_bytes(c.v12.master),
+        }
+        if c.tickets.len() >= TICKETS_MAX {
+            if (try c.tickets.remove(0)) is .Ok(old) { old.wipe() }
+        }
+        c.tickets.push(move ticket)
+    }
+    std.mem.volatile_zero(mut c.v12.master)
+    c.v12.pending_ticket.zeroize()
+    c.v12.pending_lifetime = 0
+    c.messages.clear()
+    c.idle = 0
+    c.v12.phase = .Connected
+    c.phase = .Connected
+}
+
+/// Seals TLS 1.2 application data records.
+priv fn tls12_seal(mut c: TlsClient, data: [u8], mut tx: std.bytes.Bytes) fails { TlsError } {
+    let at: u64 = 0
+    while at < data.len {
+        let n = std.num.min(c.negotiated.record_max, data.len - at)
+        try {
+            half12_seal(mut c.v12.write, .ApplicationData, data[at..at + n], mut tx)?
+        } catch {
+            tls.RuleBroken { rule } => {
+                retire(mut c)
+                fail .Tls { error: .Protocol { rule, at: .Connected } }
+            }
+        }
+        at += n
+    }
+}
+
+/// Appends a TLS 1.2 alert record, encrypted once the write cipher is active.
+priv fn tls12_push_alert(mut c: TlsClient, level: u8, alert: tls.Alert, mut tx: std.bytes.Bytes) {
+    let content: [u8; 2] = [level, alert.code()]
+    if c.v12.write_keyed {
+        try {
+            half12_seal(mut c.v12.write, .Alert, content, mut tx)?
+        } catch {
+            tls.RuleBroken { .. } => half12_retire(mut c.v12.write)
+        }
+    } else {
+        tls.push_plain_record(.Alert, TLS_1_2, content, mut tx)
+    }
+}

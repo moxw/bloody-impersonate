@@ -1,0 +1,345 @@
+/// Which headers a browser sends with a request, and in what order. The orders of Chromium and
+/// Firefox come from captures of Brave 158 (Chromium 158) and Firefox 161 across page loads,
+/// form posts, `fetch`, empty-body `POST`/`PUT` and CORS preflight `OPTIONS`. Safari's page loads
+/// (plus Referer and Cookie in Safari 27) come from curl-impersonate's signatures; Origin, POST
+/// and `fetch` order for Safari remain guesses.
+/// Tests: session/headers_tests.blood.
+namespace bloody_impersonate
+
+/// What the request is to a browser. It decides the headers and the HTTP/2 priority.
+@derive(Copy, Eq, Show)
+pub enum RequestMode {
+    /// A page load: an address typed, a link followed, or a form sent.
+    Navigate
+    /// A script's `fetch`.
+    Fetch
+}
+
+/// How far a request goes from the page that made it, nearest first.
+@derive(Copy, Eq)
+priv enum Site { None, SameOrigin, SameSite, CrossSite }
+
+/// Everything about one request that its headers depend on.
+priv struct HeaderFacts {
+    priv profile: Profile
+    priv mode: RequestMode
+    priv method: str
+    priv url: http.Url
+    /// The page the request comes from. An address typed has none.
+    priv page: Option<http.Url>
+    /// The farthest the request has been from its page, over all redirects.
+    priv site: Site
+    /// It was redirected away from an origin that was not its page's: `Origin` is `null` now.
+    priv tainted: bool
+    priv cookie: Option<str>
+    priv body_len: u64
+    priv http2: bool
+    /// A redirect led here. Browsers put back what they change then, which moves it.
+    priv redirected: bool = false
+    /// It began as a form's POST, whatever the method is now.
+    priv posted: bool = false
+}
+
+/// `*` is where headers go that a browser has no place for. Each slot holds `(wire, lower)`.
+priv const CHROMIUM_NAVIGATE: [(str, str); 22] = [
+    ("Host", "host"), ("Connection", "connection"), ("Content-Length", "content-length"),
+    ("Cache-Control", "cache-control"), ("sec-ch-ua", "sec-ch-ua"), ("sec-ch-ua-mobile", "sec-ch-ua-mobile"),
+    ("sec-ch-ua-platform", "sec-ch-ua-platform"), ("Upgrade-Insecure-Requests", "upgrade-insecure-requests"),
+    ("Content-Type", "content-type"), ("*", "*"), ("User-Agent", "user-agent"), ("Origin", "origin"),
+    ("Accept", "accept"), ("Sec-Fetch-Site", "sec-fetch-site"), ("Sec-Fetch-Mode", "sec-fetch-mode"),
+    ("Sec-Fetch-User", "sec-fetch-user"), ("Sec-Fetch-Dest", "sec-fetch-dest"), ("Referer", "referer"),
+    ("Accept-Encoding", "accept-encoding"), ("Accept-Language", "accept-language"), ("Cookie", "cookie"),
+    ("Priority", "priority"),
+]
+priv const CHROMIUM_NAVIGATE_REDIRECTED: [(str, str); 22] = [
+    ("Host", "host"), ("Connection", "connection"), ("Content-Length", "content-length"),
+    ("Cache-Control", "cache-control"), ("Upgrade-Insecure-Requests", "upgrade-insecure-requests"),
+    ("Content-Type", "content-type"), ("*", "*"), ("User-Agent", "user-agent"), ("Origin", "origin"),
+    ("Accept", "accept"), ("Sec-Fetch-Site", "sec-fetch-site"), ("Sec-Fetch-Mode", "sec-fetch-mode"),
+    ("Sec-Fetch-User", "sec-fetch-user"), ("Sec-Fetch-Dest", "sec-fetch-dest"), ("sec-ch-ua", "sec-ch-ua"),
+    ("sec-ch-ua-mobile", "sec-ch-ua-mobile"), ("sec-ch-ua-platform", "sec-ch-ua-platform"),
+    ("Referer", "referer"), ("Accept-Encoding", "accept-encoding"), ("Accept-Language", "accept-language"),
+    ("Cookie", "cookie"), ("Priority", "priority"),
+]
+priv const CHROMIUM_FETCH: [(str, str); 21] = [
+    ("Host", "host"), ("Connection", "connection"), ("Content-Length", "content-length"),
+    ("Cache-Control", "cache-control"), ("*", "*"),
+    ("sec-ch-ua-platform", "sec-ch-ua-platform"), ("Authorization", "authorization"),
+    ("User-Agent", "user-agent"), ("sec-ch-ua", "sec-ch-ua"), ("Content-Type", "content-type"),
+    ("sec-ch-ua-mobile", "sec-ch-ua-mobile"), ("Accept", "accept"), ("Origin", "origin"),
+    ("Sec-Fetch-Site", "sec-fetch-site"), ("Sec-Fetch-Mode", "sec-fetch-mode"),
+    ("Sec-Fetch-Dest", "sec-fetch-dest"), ("Referer", "referer"), ("Accept-Encoding", "accept-encoding"),
+    ("Accept-Language", "accept-language"), ("Cookie", "cookie"), ("Priority", "priority"),
+]
+/// A `fetch` that reads gets its Origin only once a redirect takes it to another one.
+priv const CHROMIUM_FETCH_REDIRECTED: [(str, str); 21] = [
+    ("Host", "host"), ("Connection", "connection"), ("Content-Length", "content-length"),
+    ("Cache-Control", "cache-control"), ("*", "*"),
+    ("sec-ch-ua-platform", "sec-ch-ua-platform"), ("Authorization", "authorization"),
+    ("User-Agent", "user-agent"), ("sec-ch-ua", "sec-ch-ua"), ("Content-Type", "content-type"),
+    ("sec-ch-ua-mobile", "sec-ch-ua-mobile"), ("Accept", "accept"),
+    ("Sec-Fetch-Site", "sec-fetch-site"), ("Sec-Fetch-Mode", "sec-fetch-mode"),
+    ("Sec-Fetch-Dest", "sec-fetch-dest"), ("Origin", "origin"), ("Referer", "referer"),
+    ("Accept-Encoding", "accept-encoding"), ("Accept-Language", "accept-language"), ("Cookie", "cookie"),
+    ("Priority", "priority"),
+]
+/// Chromium omits Client Hints and Cookie on CORS preflight OPTIONS, puts Accept/Origin ahead of
+/// User-Agent, and orders Sec-Fetch-Mode before Sec-Fetch-Site.
+priv const CHROMIUM_PREFLIGHT: [(str, str); 15] = [
+    ("Host", "host"), ("Connection", "connection"), ("Accept", "accept"),
+    ("Access-Control-Request-Method", "access-control-request-method"),
+    ("Access-Control-Request-Headers", "access-control-request-headers"),
+    ("Origin", "origin"), ("User-Agent", "user-agent"), ("*", "*"),
+    ("Sec-Fetch-Mode", "sec-fetch-mode"), ("Sec-Fetch-Site", "sec-fetch-site"),
+    ("Sec-Fetch-Dest", "sec-fetch-dest"), ("Referer", "referer"),
+    ("Accept-Encoding", "accept-encoding"), ("Accept-Language", "accept-language"),
+    ("Priority", "priority"),
+]
+priv const FIREFOX_NAVIGATE: [(str, str); 20] = [
+    ("Host", "host"), ("User-Agent", "user-agent"), ("Accept", "accept"), ("Accept-Language", "accept-language"),
+    ("Accept-Encoding", "accept-encoding"), ("Content-Type", "content-type"), ("*", "*"),
+    ("Content-Length", "content-length"), ("Origin", "origin"), ("Connection", "connection"),
+    ("Referer", "referer"), ("Cookie", "cookie"), ("Sec-GPC", "sec-gpc"),
+    ("Upgrade-Insecure-Requests", "upgrade-insecure-requests"), ("Sec-Fetch-Dest", "sec-fetch-dest"),
+    ("Sec-Fetch-Mode", "sec-fetch-mode"), ("Sec-Fetch-Site", "sec-fetch-site"),
+    ("Sec-Fetch-User", "sec-fetch-user"), ("Priority", "priority"), ("TE", "te"),
+]
+priv const FIREFOX_NAVIGATE_REDIRECTED: [(str, str); 20] = [
+    ("Host", "host"), ("User-Agent", "user-agent"), ("Accept", "accept"), ("Accept-Language", "accept-language"),
+    ("Accept-Encoding", "accept-encoding"), ("Content-Type", "content-type"), ("*", "*"),
+    ("Content-Length", "content-length"), ("Referer", "referer"), ("Origin", "origin"),
+    ("Connection", "connection"), ("Cookie", "cookie"), ("Sec-GPC", "sec-gpc"),
+    ("Upgrade-Insecure-Requests", "upgrade-insecure-requests"), ("Sec-Fetch-Dest", "sec-fetch-dest"),
+    ("Sec-Fetch-Mode", "sec-fetch-mode"), ("Sec-Fetch-Site", "sec-fetch-site"),
+    ("Sec-Fetch-User", "sec-fetch-user"), ("Priority", "priority"), ("TE", "te"),
+]
+/// Firefox `fetch` keeps all caller-added headers (including Content-Type and Authorization) in
+/// insertion order between Referer and Content-Length.
+priv const FIREFOX_FETCH: [(str, str); 17] = [
+    ("Host", "host"), ("User-Agent", "user-agent"), ("Accept", "accept"), ("Accept-Language", "accept-language"),
+    ("Accept-Encoding", "accept-encoding"), ("Referer", "referer"), ("*", "*"),
+    ("Content-Length", "content-length"), ("Origin", "origin"),
+    ("Connection", "connection"), ("Cookie", "cookie"), ("Sec-GPC", "sec-gpc"),
+    ("Sec-Fetch-Dest", "sec-fetch-dest"), ("Sec-Fetch-Mode", "sec-fetch-mode"),
+    ("Sec-Fetch-Site", "sec-fetch-site"), ("Priority", "priority"), ("TE", "te"),
+]
+/// After a redirect within one origin; where `*` goes then is a guess.
+priv const FIREFOX_FETCH_REDIRECTED: [(str, str); 18] = [
+    ("Host", "host"), ("User-Agent", "user-agent"), ("Accept", "accept"), ("Accept-Language", "accept-language"),
+    ("Accept-Encoding", "accept-encoding"), ("Content-Type", "content-type"),
+    ("Content-Length", "content-length"), ("*", "*"), ("Referer", "referer"), ("Origin", "origin"),
+    ("Connection", "connection"), ("Cookie", "cookie"), ("Sec-GPC", "sec-gpc"),
+    ("Sec-Fetch-Dest", "sec-fetch-dest"), ("Sec-Fetch-Mode", "sec-fetch-mode"),
+    ("Sec-Fetch-Site", "sec-fetch-site"), ("Priority", "priority"), ("TE", "te"),
+]
+priv const FIREFOX_FETCH_REDIRECTED_AWAY: [(str, str); 18] = [
+    ("Host", "host"), ("User-Agent", "user-agent"), ("Accept", "accept"), ("Accept-Language", "accept-language"),
+    ("Accept-Encoding", "accept-encoding"), ("Content-Type", "content-type"),
+    ("Content-Length", "content-length"), ("Origin", "origin"), ("*", "*"), ("Referer", "referer"),
+    ("Connection", "connection"), ("Cookie", "cookie"), ("Sec-GPC", "sec-gpc"),
+    ("Sec-Fetch-Dest", "sec-fetch-dest"), ("Sec-Fetch-Mode", "sec-fetch-mode"),
+    ("Sec-Fetch-Site", "sec-fetch-site"), ("Priority", "priority"), ("TE", "te"),
+]
+/// On empty-body POST/PUT without Content-Type, Firefox appends `Content-Length: 0` after Priority.
+priv const FIREFOX_FETCH_EMPTY_BODY: [(str, str); 17] = [
+    ("Host", "host"), ("User-Agent", "user-agent"), ("Accept", "accept"), ("Accept-Language", "accept-language"),
+    ("Accept-Encoding", "accept-encoding"), ("Referer", "referer"), ("*", "*"),
+    ("Origin", "origin"), ("Connection", "connection"), ("Cookie", "cookie"), ("Sec-GPC", "sec-gpc"),
+    ("Sec-Fetch-Dest", "sec-fetch-dest"), ("Sec-Fetch-Mode", "sec-fetch-mode"),
+    ("Sec-Fetch-Site", "sec-fetch-site"), ("Priority", "priority"), ("Content-Length", "content-length"),
+    ("TE", "te"),
+]
+/// Firefox CORS preflight OPTIONS puts Access-Control-Request-* ahead of Referer and omits Cookie.
+priv const FIREFOX_PREFLIGHT: [(str, str); 16] = [
+    ("Host", "host"), ("User-Agent", "user-agent"), ("Accept", "accept"), ("Accept-Language", "accept-language"),
+    ("Accept-Encoding", "accept-encoding"), ("Access-Control-Request-Method", "access-control-request-method"),
+    ("Access-Control-Request-Headers", "access-control-request-headers"), ("*", "*"),
+    ("Referer", "referer"), ("Origin", "origin"), ("Connection", "connection"),
+    ("Sec-Fetch-Dest", "sec-fetch-dest"), ("Sec-Fetch-Mode", "sec-fetch-mode"),
+    ("Sec-Fetch-Site", "sec-fetch-site"), ("Priority", "priority"), ("TE", "te"),
+]
+priv const SAFARI17_ORDER: [(str, str); 15] = [
+    ("Host", "host"), ("Accept", "accept"), ("Origin", "origin"), ("Sec-Fetch-Site", "sec-fetch-site"),
+    ("Accept-Encoding", "accept-encoding"), ("Sec-Fetch-Mode", "sec-fetch-mode"),
+    ("Content-Type", "content-type"), ("*", "*"), ("Content-Length", "content-length"),
+    ("User-Agent", "user-agent"), ("Accept-Language", "accept-language"), ("Sec-Fetch-Dest", "sec-fetch-dest"),
+    ("Referer", "referer"), ("Cookie", "cookie"), ("Connection", "connection"),
+]
+// Referer after Accept and Cookie after Accept-Encoding come from curl-impersonate's safari270 capture;
+// Origin, Content-Type and Content-Length positions are still guesses.
+priv const SAFARI_ORDER: [(str, str); 17] = [
+    ("Host", "host"), ("Sec-Fetch-Dest", "sec-fetch-dest"), ("User-Agent", "user-agent"), ("Accept", "accept"),
+    ("Referer", "referer"), ("Origin", "origin"), ("Sec-Fetch-Site", "sec-fetch-site"),
+    ("Sec-Fetch-Mode", "sec-fetch-mode"), ("Content-Type", "content-type"), ("*", "*"),
+    ("Content-Length", "content-length"), ("Accept-Language", "accept-language"), ("Priority", "priority"),
+    ("Accept-Encoding", "accept-encoding"), ("Upgrade-Insecure-Requests", "upgrade-insecure-requests"),
+    ("Cookie", "cookie"), ("Connection", "connection"),
+]
+
+/// Headers the client works out itself: a second one would let a request be read two ways. The
+/// proxy's password goes in `Proxy`, never to a site.
+priv const OWN_HEADERS: [str; 10] = [
+    "host", "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "upgrade", "http2-settings", "te",
+    "proxy-authorization",
+]
+
+priv const ACCEPT_OTHERS: str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+
+/// The `User-Agent` the profile sends.
+pub fn Profile.user_agent(p: Profile) -> str { profile_headers(p).user_agent }
+
+/// Where a request to `url` stands towards the page it comes from (schemeful same-site, RFC 6265bis).
+priv fn site_between(page: Option<http.Url>, url: http.Url) -> Site {
+    let .Some(from) = page else { return .None }
+    if http.same_origin(from, url) { return .SameOrigin }
+    if from.scheme == url.scheme && site_of(from.host) == site_of(url.host) { .SameSite } else { .CrossSite }
+}
+
+priv fn site_rank(s: Site) -> u64 { match s { .None => 0, .SameOrigin => 1, .SameSite => 2, .CrossSite => 3 } }
+
+priv fn site_name(s: Site) -> str {
+    match s { .None => "none", .SameOrigin => "same-origin", .SameSite => "same-site", .CrossSite => "cross-site" }
+}
+
+/// `host`, or `host:port` when the port is not the scheme's default (443 for https, 80 for http).
+priv fn authority_of(url: http.Url) -> str {
+    let default_port: u16 = if url.scheme is .Https { 443 } else { 80 }
+    if url.port == default_port { url.host.clone() } else { "${url.host}:${url.port}" }
+}
+
+/// What the browser itself puts in the header `name` (lowercase), if it sends it.
+priv fn own_header(f: HeaderFacts, ph: ProfileHeaders, name: str) -> Option<str> {
+    let navigate = f.mode is .Navigate
+    let reads = f.method == "GET" || f.method == "HEAD"
+    let value: str = match name {
+        "host" => if f.http2 { "" } else { authority_of(f.url) }
+        "connection" => if f.http2 { "" } else { "keep-alive" }
+        "content-length" => if f.body_len > 0 || f.method == "POST" || f.method == "PUT" { "${f.body_len}" } else { "" }
+        "cache-control" => if navigate && (f.method == "POST" || f.posted) { "max-age=0" } else { "" }
+        "sec-ch-ua" => ph.brands.clone()
+        "sec-ch-ua-mobile" => ph.mobile.clone()
+        "sec-ch-ua-platform" => ph.platform.clone()
+        "sec-gpc" => if ph.gpc { "1" } else { "" }
+        "upgrade-insecure-requests" => if navigate && ph.upgrade_insecure { "1" } else { "" }
+        "user-agent" => ph.user_agent.clone()
+        "origin" => {
+            if reads && !(f.site is .CrossSite | .SameSite && !navigate) { return .None }
+            let .Some(page) = f.page else { return .None }
+            if f.tainted || (navigate && page.scheme is .Https && !(f.url.scheme is .Https)) { "null" } else { http.origin(page) }
+        }
+        "accept" => if !navigate { "*/*" } else { ph.accept.clone() }
+        "accept-encoding" => ph.accept_encoding.clone()
+        "accept-language" => ph.accept_language.clone()
+        "sec-fetch-site" => site_name(f.site)
+        "sec-fetch-mode" => if navigate { "navigate" } else { "cors" }
+        "sec-fetch-user" => "?1"
+        "sec-fetch-dest" => if navigate { "document" } else { "empty" }
+        "referer" => {
+            let .Some(page) = f.page else { return .None }
+            // strict-origin-when-cross-origin (W3C Referrer Policy §8.3): omit on https -> http
+            // downgrade, and keep origin-only cross-origin or after a cross-origin redirect hop.
+            if page.scheme is .Https && !(f.url.scheme is .Https) { return .None }
+            if http.same_origin(page, f.url) && f.site is .SameOrigin { http.url_text(page) } else { "${http.origin(page)}/" }
+        }
+        "cookie" => return f.cookie.clone()
+        "priority" => {
+            // Chromium says this in HTTP/2 only; older releases (Chrome <=123, Edge 101, Safari 17) omit it.
+            if !ph.priority || (ph.family is .Chromium && !f.http2) { return .None }
+            if navigate { "u=0, i" } else { match ph.family { .Chromium => "u=1, i", .Firefox => "u=4", .Safari17 | .Safari18 => "u=3, i" } }
+        }
+        "te" => if f.http2 { "trailers" } else { "" }
+        _ => ""
+    }
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+priv fn slots_have(slots: [(str, str)], lower: str) -> bool {
+    for (_, k) in slots { if k == lower { return true } }
+    false
+}
+
+priv fn list_has(names: Vec<str>, target: str) -> bool {
+    for n in names { if n == target { return true } }
+    false
+}
+
+/// The request's headers, in the profile's order. A header in `extra` takes the place of the
+/// browser's own with that name, or drops it when its value is empty. Referer and Cookie are not
+/// looked for in `extra`: they are part of the facts.
+priv fn request_headers(f: HeaderFacts, extra: Vec<Header>) -> Vec<Header> {
+    let ph = profile_headers(f.profile)
+    let extra_lower: Vec<str> = if extra.is_empty() { [] } else { [std.text.lower(h.name) for h in extra] }
+    let preflight = f.mode is .Fetch && f.method == "OPTIONS" && list_has(extra_lower, "access-control-request-method")
+    let slots: [(str, str)] = match (ph.family, f.mode) {
+        (.Chromium, .Navigate) => if f.redirected { CHROMIUM_NAVIGATE_REDIRECTED } else { CHROMIUM_NAVIGATE }
+        (.Chromium, .Fetch) => if preflight {
+            CHROMIUM_PREFLIGHT
+        } else if f.redirected && (f.method == "GET" || f.method == "HEAD") {
+            CHROMIUM_FETCH_REDIRECTED
+        } else {
+            CHROMIUM_FETCH
+        }
+        (.Firefox, .Navigate) => if f.redirected { FIREFOX_NAVIGATE_REDIRECTED } else { FIREFOX_NAVIGATE }
+        (.Firefox, .Fetch) => if preflight {
+            FIREFOX_PREFLIGHT
+        } else if f.redirected {
+            if f.site is .SameOrigin { FIREFOX_FETCH_REDIRECTED } else { FIREFOX_FETCH_REDIRECTED_AWAY }
+        } else if f.body_len == 0 && (f.method == "POST" || f.method == "PUT") && !list_has(extra_lower, "content-type") {
+            FIREFOX_FETCH_EMPTY_BODY
+        } else {
+            FIREFOX_FETCH
+        }
+        (.Safari17, _) => SAFARI17_ORDER
+        (.Safari18, _) => SAFARI_ORDER
+    }
+    let out: Vec<Header> = Vec.with_capacity<Header>(slots.len + extra.len())
+    if extra.is_empty() {
+        for (wire, lower) in slots {
+            if lower == "*" { continue }
+            if own_header(f, ph, lower) is .Some(value) {
+                out.push(Header { name: if f.http2 { lower.clone() } else { wire.clone() }, value })
+            }
+        }
+        return out
+    }
+    for (wire, lower) in slots {
+        let given = false
+        for j in 0u64..extra.len() {
+            if extra_lower[j] == "referer" || extra_lower[j] == "cookie" { continue }
+            if if lower == "*" { slots_have(slots, extra_lower[j]) } else { extra_lower[j] != lower } { continue }
+            given = true
+            let h: view Header = extra[j]
+            if !h.value.is_empty() {
+                // On HTTP/1.1, Firefox preserves its built-in header casing when a default header
+                // is overridden, and both browsers emit canonical casing on CORS preflight headers.
+                let name = if f.http2 {
+                    extra_lower[j].clone()
+                } else if lower is "access-control-request-method" | "access-control-request-headers"
+                    || (ph.family is .Firefox && lower != "*" && own_header(f, ph, lower).is_some())
+                {
+                    wire.clone()
+                } else {
+                    h.name.clone()
+                }
+                out.push(Header { name, value: h.value.clone() })
+            }
+        }
+        if given { continue }
+        if own_header(f, ph, lower) is .Some(value) {
+            out.push(Header { name: if f.http2 { lower.clone() } else { wire.clone() }, value })
+        }
+    }
+    out
+}
+
+/// The first of `extra` that can't be sent: a malformed one, or one the client writes itself.
+priv fn unsendable(extra: Vec<Header>) -> Option<str> {
+    for h in extra {
+        let name: [u8] = h.name
+        let value: [u8] = h.value
+        let ok = name.len > 0 && http.token_end(name, 0, name.len) == name.len && http.field_value_end(value, 0, value.len) == value.len
+        if !ok { return .Some(h.name.clone()) }
+        for own in OWN_HEADERS { if h.name.eq_ignore_ascii_case(own) { return .Some(h.name.clone()) } }
+    }
+    .None
+}

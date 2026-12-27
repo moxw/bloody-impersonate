@@ -1,0 +1,473 @@
+/// Tests for RFC 9345 delegated credentials:
+/// - Independent fixtures generated with OpenSSL 3.5 CLI (P-256 leaf -> P-384 DC and Ed25519 DC).
+/// - In-Blood fixtures built over `pkg/tls` (`cert_ca_p256`, `ecdsa_p256_sign`, `ecdsa_p384_sign`).
+/// - Hostile tests breaking every RFC 9345 rule once, plus an end-to-end `TlsClient.advance` test.
+namespace bloody_impersonate
+
+// Independent OpenSSL 3.5 fixture: P-256 CA + P-256 leaf (example.com, DelegationUsage=NULL,
+// keyUsage=digitalSignature, notBefore=1798299367) + P-384 DC + Ed25519 DC + CertificateVerify
+// over transcript "openssl-dc-transcript".
+priv const OSSL_DC_NB: i64 = 1798299367
+priv const OSSL_DC_CA: str = "308201a130820147a0030201020214533aa7274255323a524c758b38878befb9bca018300a06082a8648ce3d040302301e311c301a06035504030c13444320496e646570656e64656e7420526f6f74301e170d3236313232363135333630375a170d3336313232333135333630375a301e311c301a06035504030c13444320496e646570656e64656e7420526f6f743059301306072a8648ce3d020106082a8648ce3d03010703420004690e59221aa2bfe54eb2758a4fbac19ccf28e595defdfb18b6a76661676bd098789f5fd355ef8d41792fab0b61fca8fb5556d3b88ac64b857e5f905793c4f18ba3633061301f0603551d2304183016801403a916d94047d87886ec9886e002cbfc5541b866300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106301d0603551d0e0416041403a916d94047d87886ec9886e002cbfc5541b866300a06082a8648ce3d04030203480030450220295d087e3cb940bee65bd63cbe51c80fbcf949a5f345430373b2c664cee26823022100ce873e5f40ccec748758c404aa5e085ee30f77759f4091880864a437d3ebff39"
+priv const OSSL_DC_LEAF: str = "308201d53082017ca0030201020214578e8c373bec72d0f959ca90b75b8a6954e98743300a06082a8648ce3d040302301e311c301a06035504030c13444320496e646570656e64656e7420526f6f74301e170d3236313232363135333630375a170d3237313232363135333630375a30163114301206035504030c0b6578616d706c652e636f6d3059301306072a8648ce3d020106082a8648ce3d03010703420004569b0c195783df044fffa69c99366e999d4327a780bef5e379af4696247a54212f5ea8c4478fa0bb1412403259819f6b70046b927679f0c4e20a8e9b3a12357da3819f30819c300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b0601050507030130160603551d11040f300d820b6578616d706c652e636f6d301f0603551d2304183016801403a916d94047d87886ec9886e002cbfc5541b866300f06092b0601040182da4b2c04020500301d0603551d0e04160414138ae21384856f64138bf1376ae35b683d947a02300a06082a8648ce3d0403020347003044022038c117940ecf8460b15242ea7fcd6e83a8b225ad2dbac2e262b47c9891435c6b0220699aa3066b436cd9be74507f10f3d2f761d0818ee718733c9fa5637c44826687"
+priv const OSSL_DC_P384: str = "0003f48005030000783076301006072a8648ce3d020106052b81040022036200041cc85d182ff82961418a0c9380e4ea6143ec005c831be2dfc06e4f8ae65fde5287f8f176bc435ba896bc03b65eb248638163215a8bd04bb9049a9a8640499aff26b7c3926ad1fa2c0b9d6f20d90801dd5a37bd1dcf3128fce4c79cbee839a9fb040300483046022100b56468ebb228a0d0d493c26fcb3a8b23e6d8a942122b213516768677d09e02e0022100b524d1ef04d006009e0acde25f4f5270510a4c81caee7ae99539edb65208df24"
+priv const OSSL_CV_P384: str = "0f00006b050300673065023033e7cc573e2a713893a51fe4d9317a309a59726f63e63c1bb8531b9b2a6684f4aa730ecddf04cbfd86c66a4d79088d83023100df0f4b2051cdbabbfd19bf5554b08e1dc44c288cd18d636b67a6f22c815443d7b7f529ba9a1091383495eb9e8dbca3ec"
+priv const OSSL_DC_ED25519: str = "0003f480080700002c302a300506032b6570032100ea68a6e9084a7518890e5d0cca9f6e1b461a1041f7867eee3a375938e73cca7d04030047304502203ed947a8bbd56db40f380c585614756fa3b206fc2f571197abdd3bf5ba6fc3f9022100c387a864ee9b7d5836906d0e463a74a11cb0fede262776dd9be83fc8dd9dafd6"
+priv const OSSL_CV_ED25519: str = "0f00004408070040b1519f9910befaa0eb20ee1c59293f80627f2c5a93a2ec2ba8e99ad37e06867a6052b9ac28167d8fc5b6ba0788f7c87c9ebb23796cf1b9e7c0da28cf2b171102"
+priv const OSSL_RSA_SPKI: str = "30820122300d06092a864886f70d01010105000382010f003082010a0282010100a9567302d087cb5b515b050d127a0dfb2a9872a17b344607df36b88fc4ec0a678058b65c704049f1422ead7817248b0b34ea3811d1f04fd8fb4ff2ffbd4fc3f3b80e396875a2c602d37995b1e4022e5f44276e5dea44ad54b81aa7557638a9931d6ab2cbe771e5181215dbad72f0c5f5d2743d2b96015b5407167e39b4538e44c5303c66950c3757682e3bc02e0fb857c23805e56d1f706b63605a7a0b9864e73689a488f0e1429d25c51f55e9899970fcff407ad215908f62d4c8501dc34ce8469cf94fb6d036c18e7f3305214ada1ee40e8a4e5ca271fc7332e3dd77d0d84719fee4ef91135fd855c7ecb68511137252c7fb38fb55e3160f069bf32f4ae6030203010001"
+priv const OSSL_PSS_SPKI: str = "30820156304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a2030201200382010f003082010a0282010100a343ea954ebcc376a50faaa4ff4841424f264ef81c7a0f2d32b70ea4baabef42dce20ffbd1a8f4a3bb880a177b841160a43d0f74a3fcc18bb95cb4a5e466c37e835cc41d580b44d58d2d594d757f9f93d9c648f79f4916ecf77cb78ecd2661333234c3d9285fe6543b7fa59207fdc52cf235784cb6e30311ef1b90777545318f7d881b2d1e6f56b964b16246f5bb920bed15ca0344442956d14ea6f4283489c3c21daaadfe87ba1029d5bdc6c5bbd90878f1976b8eb52dd3a825228fcb550311804421f28495fee427a1305243fe86c362e326790700aeffe27b9babc5362f654cf1345bf9088055f2fc0e271bc7172ed04180ee12250337e088929a3790c5bd0203010001"
+priv const OSSL_PSS_UNRES_SPKI: str = "30820120300b06092a864886f70d01010a0382010f003082010a0282010100be83787b234dfa0b47c0d445c2717a8615f9bb6b12f37d918dc1a7188516f1e27e134b8000a6ba159a0082907800a92b9e9a266bca09914d7a7a0fa9aa851a679faf417eea5aabe15d85b380f73316f2659e32a00abdad52840cf4f808de498f04f2debb16d4afa610c09dfb7b83bb9da2f21e97d871846f7ec0573b7a662bf7518288bd0dca7d638828d3c88e944158401fddb200bea313e14c083ac1c9818cbe47fed0e50db9cb5fd5c04d47eac94ec7abbc7709ace26aa8bb5e1e33af3d071474882bbd523c67f44e516198cdb113253b77e3852bae9739bfa8cf5d712c6f0a3159e6fc3240e6cf652e47ffea3166844bf6fa9045457d9fed1dc7785378ff0203010001"
+priv const OSSL_CV_PSS: str = "0f0001040809010003cd5a5854c0cd855794b4024edb05cae78b5cd36c4fab1aa184fca0463f06ac4f841e5a290133d37bdfd8fda407e8a6d2e7752b397e466e6a4dcea4d63b9e0da22b4da9a8e782358e0ba7176a768ca1eb5dcd1c61350b8f4af556a1bd4f38c391d9888e4d098388cea229344284259ba94b66ad01316cd8e47e3a74023880bb9deb9fbe4583447ea2f36b3dd041a23238e5a9b22a281249830c6c3ae0d59e9ac951179f2eee5607700bcebd5b50e19c4d2a02a83c33d3b3426699bcbe88c006bdcd28c6a33611e9078eb549c42bfc8d351cce2acd55e439de8c851650eff2b52b2ae1257805e0ffd109771598b7a69b6bb10447b9124ff7ff9eb955791accda"
+
+priv const DC_KEY_P256: [u8; 32] = [13; 32]
+priv const DC_KEY_P384: [u8; 48] = [17; 48]
+
+/// Minimal DER TLV builder for test certificates and SPKIs.
+priv fn dc_der_tlv(tag: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(tag)
+    let n = body.len
+    if n < 128 {
+        out.push_byte(n.to_u8())
+    } else if n <= 0xff {
+        out.push_byte(0x81)
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(0x82)
+        out.push_u16_be(n.to_u16())
+    }
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv fn dc_p256_spki(d: [u8; 32]) -> Vec<u8> {
+    let pt: [u8; 65] = [0; 65]
+    tls.p256_public_into(d, mut pt)
+    let body = std.bytes.Bytes.new()
+    // SEQUENCE { id-ecPublicKey, prime256v1 }
+    body.push_bytes([0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07])
+    body.push_bytes([0x03, 66, 0])
+    body.push_bytes(pt)
+    dc_der_tlv(0x30, body)
+}
+
+priv fn dc_p384_spki(d: [u8; 48]) -> Vec<u8> {
+    let pt: [u8; 97] = [0; 97]
+    tls.p384_public_into(d, mut pt)
+    let body = std.bytes.Bytes.new()
+    // SEQUENCE { id-ecPublicKey, secp384r1 }
+    body.push_bytes([0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22])
+    body.push_bytes([0x03, 98, 0])
+    body.push_bytes(pt)
+    dc_der_tlv(0x30, body)
+}
+
+/// Builds a P-256 leaf certificate signed by `ROOT_KEY` with controllable KeyUsage and
+/// DelegationUsage extensions so each RFC 9345 §4.2 requirement can be broken individually.
+priv fn dc_make_leaf(
+    ca_der: [u8], not_before_str: str, not_after_str: str,
+    ku_mode: u8, du_mode: u8,
+) -> Vec<u8> fails { tls.CertRejected } {
+    // ku_mode: 0 = absent, 1 = digitalSignature, 2 = keyEncipherment only
+    // du_mode: 0 = absent, 1 = non-critical NULL, 2 = critical NULL, 3 = non-critical non-NULL
+    let ca = tls.Cert.parse(ca_der)?
+    let tbs = std.bytes.Bytes.new()
+    // version v3, serial 0x03, sig alg ecdsa-with-SHA256
+    tbs.push_bytes([0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, 0x03])
+    tbs.push_bytes([0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])
+    tbs.push_bytes(dc_span_bytes(ca_der, ca.subject))
+    // validity (UTCTime)
+    let val = std.bytes.Bytes.new()
+    val.push_bytes(dc_der_tlv(0x17, not_before_str))
+    val.push_bytes(dc_der_tlv(0x17, not_after_str))
+    tbs.push_bytes(dc_der_tlv(0x30, val))
+    // empty subject + leaf P-256 SPKI
+    tbs.push_bytes([0x30, 0x00])
+    tbs.push_bytes(dc_p256_spki(LEAF_KEY))
+    // extensions
+    let exts = std.bytes.Bytes.new()
+    // basicConstraints critical CA:FALSE
+    exts.push_bytes([0x30, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00])
+    if ku_mode == 1 {
+        // keyUsage critical digitalSignature (bit 0 = 0x80, 7 unused bits)
+        exts.push_bytes([0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80])
+    } else if ku_mode == 2 {
+        // keyUsage critical keyEncipherment (bit 2 = 0x20, 5 unused bits)
+        exts.push_bytes([0x30, 0x0e, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x01, 0x01, 0xff, 0x04, 0x04, 0x03, 0x02, 0x05, 0x20])
+    }
+    // EKU serverAuth
+    exts.push_bytes([0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01])
+    // critical SAN DNS:www.example.com (HOST)
+    let san_body = dc_der_tlv(0x30, dc_der_tlv(0x82, HOST))
+    let san_ext = std.bytes.Bytes.new()
+    san_ext.push_bytes([0x06, 0x03, 0x55, 0x1d, 0x11, 0x01, 0x01, 0xff])
+    san_ext.push_bytes(dc_der_tlv(0x04, san_body))
+    exts.push_bytes(dc_der_tlv(0x30, san_ext))
+    if du_mode == 1 {
+        // non-critical DelegationUsage ::= NULL
+        exts.push_bytes([0x30, 0x0f, 0x06, 0x09, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0xda, 0x4b, 0x2c, 0x04, 0x02, 0x05, 0x00])
+    } else if du_mode == 2 {
+        // critical DelegationUsage ::= NULL (forbidden by RFC 9345 §4.2)
+        exts.push_bytes([0x30, 0x12, 0x06, 0x09, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0xda, 0x4b, 0x2c, 0x01, 0x01, 0xff, 0x04, 0x02, 0x05, 0x00])
+    } else if du_mode == 3 {
+        // non-critical DelegationUsage with OCTET STRING empty instead of DER NULL
+        exts.push_bytes([0x30, 0x0f, 0x06, 0x09, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0xda, 0x4b, 0x2c, 0x04, 0x02, 0x04, 0x00])
+    }
+    tbs.push_bytes(dc_der_tlv(0xa3, dc_der_tlv(0x30, exts)))
+    let tbs_der = dc_der_tlv(0x30, tbs)
+    let digest: [u8; 32] = [0; 32]
+    tls.hash_into(.Sha256, tbs_der, mut digest)
+    let sig = tls.ecdsa_p256_sign(ROOT_KEY, digest)
+    let cert_body = std.bytes.Bytes.new()
+    cert_body.push_bytes(tbs_der)
+    cert_body.push_bytes([0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02])
+    let bs = std.bytes.Bytes.new()
+    bs.push_byte(0)
+    bs.push_bytes(sig)
+    cert_body.push_bytes(dc_der_tlv(0x03, bs))
+    dc_der_tlv(0x30, cert_body)
+}
+
+/// Builds a wire `DelegatedCredential` signed with `signer_key` (P-256) over `context`.
+priv fn dc_build(
+    leaf: [u8], valid_time: u32, dc_alg: u16, spki: [u8],
+    alg: u16, signer_key: [u8; 32], context: str,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(valid_time)
+    out.push_u16_be(dc_alg)
+    let sp = open_len(mut out, 3)
+    out.push_bytes(spki)
+    close_len(mut out, sp, 3)
+    out.push_u16_be(alg)
+    let signed = std.bytes.Bytes.new()
+    for _ in 0u64..64 { signed.push_byte(0x20) }
+    signed.push_str(context)
+    signed.push_byte(0)
+    signed.push_bytes(leaf)
+    signed.push_bytes(out)
+    let digest: [u8; 32] = [0; 32]
+    tls.hash_into(.Sha256, signed, mut digest)
+    let sig = tls.ecdsa_p256_sign(signer_key, digest)
+    let sl = open_len(mut out, 2)
+    out.push_bytes(sig)
+    close_len(mut out, sl, 2)
+    out.into_vec()
+}
+
+/// Wraps `dc_wire` as a single extension 34 block.
+priv fn dc_ext_block(dc_wire: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(EXT_DELEGATED_CREDENTIALS)
+    let body = open_len(mut out, 2)
+    out.push_bytes(dc_wire)
+    close_len(mut out, body, 2)
+    out.into_vec()
+}
+
+/// Builds a CertificateVerify signed by P-256 key `key` under `scheme_code`.
+priv fn dc_sign_cv_p256(key: [u8; 32], scheme_code: u16, messages: [u8]) -> Vec<u8> {
+    let digest: [u8; 32] = [0; 32]
+    tls.hash_into(.Sha256, messages, mut digest)
+    let signed = std.bytes.Bytes.new()
+    for _ in 0u64..64 { signed.push_byte(0x20) }
+    signed.push_str("TLS 1.3, server CertificateVerify")
+    signed.push_byte(0)
+    signed.push_bytes(digest)
+    tls.hash_into(.Sha256, signed, mut digest)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HS_CERTIFICATE_VERIFY)
+    let message = open_len(mut out, 3)
+    out.push_u16_be(scheme_code)
+    let sig = open_len(mut out, 2)
+    out.push_bytes(tls.ecdsa_p256_sign(key, digest))
+    close_len(mut out, sig, 2)
+    close_len(mut out, message, 3)
+    out.into_vec()
+}
+
+priv fn dc_verify_err(dc: [u8], leaf: [u8], spec: HelloSpec, now: std.time.Timestamp) -> Option<DelegatedError>
+    fails { tls.CertRejected, Unsupported } {
+    try { let _ = verify_delegated_credential(dc, leaf, spec, now)?; Option.None } catch {
+        DelegatedRejected { error } => .Some(error)
+        _ => ?
+    }
+}
+
+test "independent OpenSSL 3.5 P-384 and Ed25519 delegated credentials verify" {
+    let ca = std.enc.hex_decode_vec(OSSL_DC_CA)?
+    let leaf = std.enc.hex_decode_vec(OSSL_DC_LEAF)?
+    let dc_p384 = std.enc.hex_decode_vec(OSSL_DC_P384)?
+    let cv_p384 = std.enc.hex_decode_vec(OSSL_CV_P384)?
+    let dc_ed = std.enc.hex_decode_vec(OSSL_DC_ED25519)?
+    let cv_ed = std.enc.hex_decode_vec(OSSL_CV_ED25519)?
+
+    let roots = tls.TrustStore.new()
+    roots.insert_der(ca)?
+    let name = tls.ServerName.parse("example.com")?
+    let now = std.time.Timestamp { ns: (OSSL_DC_NB + 3600) * 1_000_000_000 }
+
+    // 1. P-384 DC under Firefox160 (offers 0x0503 in delegated_credentials).
+    let fx = Profile.Firefox160.hello()
+    let cert_p384 = read_certificate(certificate_body(leaf, dc_ext_block(dc_p384)), fx, name, roots, now)?
+    assert cert_p384.delegated is .Some(_)
+    read_certificate_verify(cv_p384, fx, cert_p384.leaf, cert_p384.delegated, .Sha256, "openssl-dc-transcript")?
+
+    // 2. Ed25519 DC where 0x0807 is ONLY in delegated_credentials and NOT in signature_algorithms (RFC 9345 §3.1).
+    let ed_spec = HelloSpec {
+        cipher_suites: [0x1301]
+        extensions: [
+            .SignatureAlgorithms { schemes: [0x0403] }
+            .DelegatedCredentials { schemes: [0x0807] }
+        ]
+    }
+    let cert_ed = read_certificate(certificate_body(leaf, dc_ext_block(dc_ed)), ed_spec, name, roots, now)?
+    assert cert_ed.delegated is .Some(_)
+    read_certificate_verify(cv_ed, ed_spec, cert_ed.leaf, cert_ed.delegated, .Sha256, "openssl-dc-transcript")?
+
+    // 3. CertificateVerify algorithm mismatch with dc_cert_verify_algorithm fails VerifySchemeMismatch.
+    let mismatch = try {
+        read_certificate_verify(cv_p384, ed_spec, cert_ed.leaf, cert_ed.delegated, .Sha256, "openssl-dc-transcript")?
+        false
+    } catch {
+        DelegatedRejected { error: .VerifySchemeMismatch } => true
+        _ => ?
+    }
+    assert mismatch
+}
+
+test "hostile RFC 9345 rules: each rule broken once" {
+    let pki = test_pki()?
+    // Leaf valid 2026-01-01 to 2027-01-01; test_now() is 2027-01-15 -> use 2027-01-01 to 2027-06-01.
+    // 2027-01-01T00:00:00Z = 1798761600; 2027-02-01T00:00:00Z = 1801440000; 2027-02-05T00:00:00Z = 1801785600
+    let nb_sec: i64 = 1798761600
+    let now_sec: i64 = 1801440000 // 31 days after notBefore
+    let now = std.time.Timestamp { ns: now_sec * 1_000_000_000 }
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: (nb_sec - 86400) * 1_000_000_000 }
+        not_after: std.time.Timestamp { ns: (nb_sec + 365 * 86400) * 1_000_000_000 }
+    }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "DC Test Root", key: ROOT_KEY, validity, serial: [1; 16] })?
+    let roots = tls.TrustStore.new()
+    roots.insert_der(ca)?
+    let name = tls.ServerName.parse(HOST)?
+
+    // Good leaf: notBefore 2027-01-01, notAfter 2027-02-05 (4 days after now_sec).
+    let leaf = dc_make_leaf(ca, "270101000000Z", "270205000000Z", 1, 1)?
+    let spki = dc_p256_spki(DC_KEY_P256)
+    let fx = Profile.Firefox160.hello()
+    let ctx = "TLS, server delegated credentials"
+    // valid_time = 33 days from notBefore -> expiry = now + 2 days (within 7 days AND <= notAfter).
+    let good_vt: u32 = 33u32 * 86400u32
+    let good_dc = dc_build(leaf, good_vt, 0x0403, spki, 0x0403, LEAF_KEY, ctx)
+
+    // Baseline valid case passes!
+    let verified = read_certificate(certificate_body(leaf, dc_ext_block(good_dc)), fx, name, roots, now)?
+    assert verified.delegated is .Some(_)
+    // CertificateVerify with delegated key succeeds; with leaf key fails BadCertificateVerify!
+    let good_cv = dc_sign_cv_p256(DC_KEY_P256, 0x0403, "transcript")
+    read_certificate_verify(good_cv, fx, verified.leaf, verified.delegated, .Sha256, "transcript")?
+    let leaf_signed_cv = dc_sign_cv_p256(LEAF_KEY, 0x0403, "transcript")
+    let wrong_key = try {
+        read_certificate_verify(leaf_signed_cv, fx, verified.leaf, verified.delegated, .Sha256, "transcript")?
+        false
+    } catch { tls.RuleBroken { rule: .BadCertificateVerify } => true, _ => ? }
+    assert wrong_key
+
+    // 1. Not offered in ClientHello (Chrome154) -> NotOffered.
+    let not_offered = try {
+        let _ = read_certificate(certificate_body(leaf, dc_ext_block(good_dc)), Profile.Chrome154.hello(), name, roots, now)?
+        false
+    } catch { DelegatedRejected { error: .NotOffered } => true, _ => ? }
+    assert not_offered
+
+    // 2. Sent on non-leaf CertificateEntry -> NotOnLeaf.
+    let two_certs = std.bytes.Bytes.new()
+    two_certs.push_byte(0)
+    let list = open_len(mut two_certs, 3)
+    let c0 = open_len(mut two_certs, 3); two_certs.push_bytes(leaf); close_len(mut two_certs, c0, 3)
+    two_certs.push_u16_be(0)
+    let c1 = open_len(mut two_certs, 3); two_certs.push_bytes(ca); close_len(mut two_certs, c1, 3)
+    let e1 = open_len(mut two_certs, 2); two_certs.push_bytes(dc_ext_block(good_dc)); close_len(mut two_certs, e1, 2)
+    close_len(mut two_certs, list, 3)
+    let not_leaf = try { let _ = read_certificate(two_certs, fx, name, roots, now)?; false } catch {
+        DelegatedRejected { error: .NotOnLeaf } => true, _ => ?
+    }
+    assert not_leaf
+
+    // 3. Duplicate delegated_credentials extension on leaf -> Duplicate.
+    let dup_exts = std.bytes.Bytes.new()
+    dup_exts.push_bytes(dc_ext_block(good_dc))
+    dup_exts.push_bytes(dc_ext_block(good_dc))
+    let dup = try { let _ = read_certificate(certificate_body(leaf, dup_exts), fx, name, roots, now)?; false } catch {
+        DelegatedRejected { error: .Duplicate } => true, _ => ?
+    }
+    assert dup
+
+    // 4. Wire format errors: truncated, empty SPKI, empty signature, trailing byte -> Malformed.
+    assert dc_verify_err(good_dc.view_of()[0..good_dc.len() - 1], leaf, fx, now)? == .Some(.Malformed)
+    let extra = good_dc.clone(); extra.push(0)
+    assert dc_verify_err(extra, leaf, fx, now)? == .Some(.Malformed)
+    assert dc_verify_err(b"\x00\x00\x00\x01\x04\x03\x00\x00\x00\x04\x03\x00\x01\x00", leaf, fx, now)? == .Some(.Malformed)
+    let empty_sig = std.bytes.Bytes.new()
+    empty_sig.push_u32_be(good_vt); empty_sig.push_u16_be(0x0403)
+    let sp = open_len(mut empty_sig, 3); empty_sig.push_bytes(spki); close_len(mut empty_sig, sp, 3)
+    empty_sig.push_u16_be(0x0403); empty_sig.push_u16_be(0)
+    assert dc_verify_err(empty_sig, leaf, fx, now)? == .Some(.Malformed)
+
+    // 5. Leaf missing DelegationUsage / critical / non-NULL -> MissingDelegationUsage.
+    let leaf_no_du = dc_make_leaf(ca, "270101000000Z", "270205000000Z", 1, 0)?
+    assert dc_verify_err(dc_build(leaf_no_du, good_vt, 0x0403, spki, 0x0403, LEAF_KEY, ctx), leaf_no_du, fx, now)? == .Some(.MissingDelegationUsage)
+    let leaf_non_null_du = dc_make_leaf(ca, "270101000000Z", "270205000000Z", 1, 3)?
+    assert dc_verify_err(dc_build(leaf_non_null_du, good_vt, 0x0403, spki, 0x0403, LEAF_KEY, ctx), leaf_non_null_du, fx, now)? == .Some(.MissingDelegationUsage)
+    // Critical DelegationUsage is rejected at X.509 parsing (UnknownCriticalExtension).
+    let leaf_crit_du = dc_make_leaf(ca, "270101000000Z", "270205000000Z", 1, 2)?
+    let crit_rejected = try { let _ = tls.Cert.parse(leaf_crit_du)?; false } catch {
+        tls.CertRejected { fault: .UnknownCriticalExtension, .. } => true, _ => ?
+    }
+    assert crit_rejected
+
+    // 6. Leaf missing digitalSignature KeyUsage (absent or keyEncipherment-only) -> MissingDigitalSignature.
+    let leaf_no_ku = dc_make_leaf(ca, "270101000000Z", "270205000000Z", 0, 1)?
+    assert dc_verify_err(dc_build(leaf_no_ku, good_vt, 0x0403, spki, 0x0403, LEAF_KEY, ctx), leaf_no_ku, fx, now)? == .Some(.MissingDigitalSignature)
+    let leaf_ke_ku = dc_make_leaf(ca, "270101000000Z", "270205000000Z", 2, 1)?
+    assert dc_verify_err(dc_build(leaf_ke_ku, good_vt, 0x0403, spki, 0x0403, LEAF_KEY, ctx), leaf_ke_ku, fx, now)? == .Some(.MissingDigitalSignature)
+
+    // 7. valid_time checks: expired, > 7 days remaining, and > leaf notAfter.
+    let expired_vt: u32 = 31u32 * 86400u32 - 1u32 // expiry = now - 1s
+    assert dc_verify_err(dc_build(leaf, expired_vt, 0x0403, spki, 0x0403, LEAF_KEY, ctx), leaf, fx, now)? == .Some(.Expired)
+    // Leaf valid 100 days so we can test 7-day cap cleanly.
+    let long_leaf = dc_make_leaf(ca, "270101000000Z", "270601000000Z", 1, 1)?
+    let exact_7d: u32 = (31u32 + 7u32) * 86400u32
+    assert dc_verify_err(dc_build(long_leaf, exact_7d, 0x0403, spki, 0x0403, LEAF_KEY, ctx), long_leaf, fx, now)? is .None
+    let over_7d: u32 = exact_7d + 1u32
+    assert dc_verify_err(dc_build(long_leaf, over_7d, 0x0403, spki, 0x0403, LEAF_KEY, ctx), long_leaf, fx, now)? == .Some(.ValidityTooLong)
+    // `leaf` expires 4 days after now_sec (35 days after notBefore): 35d+1s is <= 7d remaining, but > notAfter!
+    let past_na: u32 = 35u32 * 86400u32 + 1u32
+    assert dc_verify_err(dc_build(leaf, past_na, 0x0403, spki, 0x0403, LEAF_KEY, ctx), leaf, fx, now)? == .Some(.ValidityTooLong)
+
+    // 8. dc_cert_verify_algorithm rules: unoffered, rsa_pss_rsae_*, SHA-1, offered P-521.
+    assert dc_verify_err(dc_build(leaf, good_vt, 0x0807, spki, 0x0403, LEAF_KEY, ctx), leaf, fx, now)? == .Some(.SchemeNotOffered)
+    assert dc_verify_err(dc_build(leaf, good_vt, 0x0203, spki, 0x0403, LEAF_KEY, ctx), leaf, fx, now)? == .Some(.SchemeDisallowed)
+    let rsae_spec = HelloSpec {
+        cipher_suites: [0x1301]
+        extensions: [.SignatureAlgorithms { schemes: [0x0403] }, .DelegatedCredentials { schemes: [0x0804, 0x0809] }]
+    }
+    assert dc_verify_err(dc_build(leaf, good_vt, 0x0804, spki, 0x0403, LEAF_KEY, ctx), leaf, rsae_spec, now)? == .Some(.SchemeDisallowed)
+    let p521_dc = try {
+        let _ = verify_delegated_credential(dc_build(leaf, good_vt, 0x0603, spki, 0x0403, LEAF_KEY, ctx), leaf, fx, now)?
+        false
+    } catch { Unsupported.SignatureScheme { scheme: 0x0603 } => true, _ => ? }
+    assert p521_dc
+
+    // 9. SPKI rules: malformed DER, rsaEncryption SPKI (forbidden by §4), curve mismatch, and valid id-RSASSA-PSS.
+    assert dc_verify_err(dc_build(leaf, good_vt, 0x0403, b"\x30\x01\x00", 0x0403, LEAF_KEY, ctx), leaf, fx, now)? == .Some(.BadPublicKey)
+    let rsa_spki = std.enc.hex_decode_vec(OSSL_RSA_SPKI)?
+    assert dc_verify_err(dc_build(leaf, good_vt, 0x0809, rsa_spki, 0x0403, LEAF_KEY, ctx), leaf, rsae_spec, now)? == .Some(.BadPublicKey)
+    assert dc_verify_err(dc_build(leaf, good_vt, 0x0503, spki, 0x0403, LEAF_KEY, ctx), leaf, fx, now)? == .Some(.BadPublicKey)
+    // Matching P-384 SPKI with 0x0503 succeeds!
+    assert dc_verify_err(dc_build(leaf, good_vt, 0x0503, dc_p384_spki(DC_KEY_P384), 0x0403, LEAF_KEY, ctx), leaf, fx, now)? is .None
+    // Parameterized and unrestricted id-RSASSA-PSS SPKIs with 0x0809 succeed and verify CertificateVerify!
+    let pss_spki = std.enc.hex_decode_vec(OSSL_PSS_SPKI)?
+    let pss_unres = std.enc.hex_decode_vec(OSSL_PSS_UNRES_SPKI)?
+    let cv_pss = std.enc.hex_decode_vec(OSSL_CV_PSS)?
+    let dc_pss = verify_delegated_credential(dc_build(leaf, good_vt, 0x0809, pss_spki, 0x0403, LEAF_KEY, ctx), leaf, rsae_spec, now)?
+    read_certificate_verify(cv_pss, rsae_spec, leaf, .Some(dc_pss), .Sha256, "openssl-dc-transcript")?
+    assert dc_verify_err(dc_build(leaf, good_vt, 0x0809, pss_unres, 0x0403, LEAF_KEY, ctx), leaf, rsae_spec, now)? is .None
+
+    // 10. DelegatedCredential.algorithm and signature rules.
+    let no_p256_sig = HelloSpec {
+        cipher_suites: [0x1301]
+        extensions: [.SignatureAlgorithms { schemes: [0x0503] }, .DelegatedCredentials { schemes: [0x0403] }]
+    }
+    assert dc_verify_err(good_dc, leaf, no_p256_sig, now)? == .Some(.SchemeNotOffered)
+    assert dc_verify_err(dc_build(leaf, good_vt, 0x0403, spki, 0x0401, LEAF_KEY, ctx), leaf, fx, now)? == .Some(.SchemeDisallowed)
+    assert dc_verify_err(dc_build(leaf, good_vt, 0x0403, spki, 0x0503, LEAF_KEY, ctx), leaf, fx, now)? == .Some(.SchemeDisallowed)
+    let bad_sig = good_dc.clone(); bad_sig[bad_sig.len() - 1] ^= 1
+    assert dc_verify_err(bad_sig, leaf, fx, now)? == .Some(.BadSignature)
+    let wrong_ctx = dc_build(leaf, good_vt, 0x0403, spki, 0x0403, LEAF_KEY, "TLS, client delegated credentials")
+    assert dc_verify_err(wrong_ctx, leaf, fx, now)? == .Some(.BadSignature)
+    let wrong_signer = dc_build(leaf, good_vt, 0x0403, spki, 0x0403, ROOT_KEY, ctx)
+    assert dc_verify_err(wrong_signer, leaf, fx, now)? == .Some(.BadSignature)
+    let _ = pki
+}
+
+test "TlsClient.advance completes a delegated-credential flight and sends RFC 9345 alerts on failure" {
+    let ca = std.enc.hex_decode_vec(OSSL_DC_CA)?
+    let leaf = std.enc.hex_decode_vec(OSSL_DC_LEAF)?
+    let dc_p384 = std.enc.hex_decode_vec(OSSL_DC_P384)?
+    let roots = tls.TrustStore.new()
+    roots.insert_der(ca)?
+    let now = std.time.Timestamp { ns: (OSSL_DC_NB + 3600) * 1_000_000_000 }
+
+    // Case A: valid DC + valid CertificateVerify + valid Finished -> Open.
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: (1798761600 - 86400) * 1_000_000_000 }
+        not_after: std.time.Timestamp { ns: (1798761600 + 365 * 86400) * 1_000_000_000 }
+    }
+    let b_ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "DC Flow Root", key: ROOT_KEY, validity, serial: [1; 16] })?
+    let b_roots = tls.TrustStore.new(); b_roots.insert_der(b_ca)?
+    let b_leaf = dc_make_leaf(b_ca, "270101000000Z", "270205000000Z", 1, 1)?
+    let b_now = std.time.Timestamp { ns: 1801440000 * 1_000_000_000 }
+    let b_dc = dc_build(b_leaf, 33u32 * 86400u32, 0x0403, dc_p256_spki(DC_KEY_P256), 0x0403, LEAF_KEY, "TLS, server delegated credentials")
+
+    let tx = std.bytes.Bytes.new()
+    let c = TlsClient.start(Profile.Firefox160.hello(), HOST, test_seed(7), mut tx)?
+    c.phase = .Certificate
+    c.keyed = true
+    c.secrets.server = [5; 48]
+    c.secrets.client = [6; 48]
+    install(mut c.read, c.suite, c.secrets.server)
+    install(mut c.write, c.suite, c.secrets.client)
+    let server = tls.HalfConn.from_secret(.Aes128GcmSha256, c.secrets.server[0..32])
+    let transcript = std.bytes.Bytes.new()
+    transcript.push_bytes(c.messages)
+    let cert_body = certificate_body(b_leaf, dc_ext_block(b_dc))
+    let cert_msg = std.bytes.Bytes.new()
+    cert_msg.push_byte(HS_CERTIFICATE)
+    let cl = open_len(mut cert_msg, 3); cert_msg.push_bytes(cert_body); close_len(mut cert_msg, cl, 3)
+    transcript.push_bytes(cert_msg)
+    let cv_msg = dc_sign_cv_p256(DC_KEY_P256, 0x0403, transcript)
+    transcript.push_bytes(cv_msg)
+    let mac: [u8; 32] = [0; 32]
+    finished_into(c.secrets.server, .Sha256, transcript, mut mac)
+    let fin_msg = std.bytes.Bytes.new()
+    fin_msg.push_bytes(b"\x14\x00\x00\x20"); fin_msg.push_bytes(mac)
+    let rx = std.bytes.Bytes.new()
+    server.seal(.Handshake, cert_msg, mut rx)
+    server.seal(.Handshake, cv_msg, mut rx)
+    server.seal(.Handshake, fin_msg, mut rx)
+    server.wipe()
+    let end = try c.advance(b_roots, b_now, mut rx, mut std.bytes.Bytes.new(), mut tx)
+    c.close(mut tx)
+    assert end is .Ok(.Open)
+
+    // Case B: unoffered DC on Chrome154 fails with TlsError.Delegated { error: .NotOffered }
+    // and seals an unexpected_message (10) fatal alert.
+    let tx2 = std.bytes.Bytes.new()
+    let c2 = TlsClient.start(Profile.Chrome154.hello(), "example.com", test_seed(8), mut tx2)?
+    c2.phase = .Certificate
+    c2.keyed = true
+    c2.secrets.server = [5; 48]
+    c2.secrets.client = [6; 48]
+    install(mut c2.read, c2.suite, c2.secrets.server)
+    install(mut c2.write, c2.suite, c2.secrets.client)
+    let srv_w = tls.HalfConn.from_secret(.Aes128GcmSha256, c2.secrets.server[0..32])
+    let srv_r = tls.HalfConn.from_secret(.Aes128GcmSha256, c2.secrets.client[0..32])
+    let cm2_body = certificate_body(leaf, dc_ext_block(dc_p384))
+    let cm2 = std.bytes.Bytes.new()
+    cm2.push_byte(HS_CERTIFICATE)
+    let cl2 = open_len(mut cm2, 3); cm2.push_bytes(cm2_body); close_len(mut cm2, cl2, 3)
+    let rx2 = std.bytes.Bytes.new()
+    srv_w.seal(.Handshake, cm2, mut rx2)
+    srv_w.wipe()
+    tx2.clear()
+    let end2 = try c2.advance(roots, now, mut rx2, mut std.bytes.Bytes.new(), mut tx2)
+    c2.close(mut std.bytes.Bytes.new())
+    assert end2 == .Err(TlsError.Delegated { error: .NotOffered })
+    // Skip dummy CCS record (6 bytes), decrypt the fatal alert record and check code == 10 (unexpected_message).
+    let alert_plain = std.bytes.Bytes.new()
+    let kind = try srv_r.open(tx2.view_range(6, tx2.len()), mut alert_plain)
+    srv_r.wipe()
+    assert kind? is .Alert && std.bytes.eq(alert_plain, b"\x02\x0a")
+}

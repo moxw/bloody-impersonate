@@ -1,0 +1,214 @@
+/// Real servers' answers, recorded with `tools/record.blood` and decrypted again here.
+namespace bloody_impersonate
+
+/// One recording: the hello it answers, and what the client must make of it.
+priv struct Recording {
+    priv profile: Profile
+    /// Every byte of the seed.
+    priv seed: u8
+    priv host: str
+    /// Unix seconds.
+    priv at: i64
+    priv root: str
+    priv bytes: str
+}
+
+/// Where a replay ended, and what the connection had learned.
+priv struct Replayed {
+    priv end: Result<TlsStatus, TlsError>
+    priv suite: tls.CipherSuite
+    priv retry_group: Option<u16>
+    priv retried: bool
+    priv delegated: bool
+    priv cert_requested: bool
+    priv resumed: bool
+    priv tickets: Vec<Ticket>
+    priv negotiated: Negotiated
+    priv plain: std.bytes.Bytes
+}
+
+priv fn replay_with(r: Recording, bytes: [u8], now: std.time.Timestamp, move ticket: Option<Ticket>) -> Replayed fails { HelloError } {
+    let roots = tls.TrustStore.new()
+    roots.insert_der(std.text.from_hex(r.root) ?? []) ?? ()
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(bytes)
+    let tx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let c = match move ticket {
+        .Some(t) => TlsClient.resume(r.profile.hello(), r.host, [r.seed; 32], move t, roots, now, mut tx)?
+        .None => TlsClient.start(r.profile.hello(), r.host, [r.seed; 32], mut tx)?
+    }
+    let end = try c.advance(roots, now, mut rx, mut plain, mut tx)
+    let out = Replayed {
+        end, suite: c.suite, retry_group: c.retry_group, retried: c.retried, delegated: c.delegated.is_some(),
+        cert_requested: c.cert_requested, resumed: c.resumed(), tickets: c.take_tickets(), plain,
+        negotiated: Negotiated { alpn: c.negotiated.alpn.clone(), alps: c.negotiated.alps.clone(), alps_code: c.negotiated.alps_code, record_max: c.negotiated.record_max },
+    }
+    c.close(mut tx)
+    out
+}
+
+priv fn replay(r: Recording, bytes: [u8], now: std.time.Timestamp) -> Replayed fails { HelloError } {
+    replay_with(r, bytes, now, .None)?
+}
+
+priv fn replay_whole(r: Recording) -> Replayed fails { HelloError } {
+    replay(r, std.text.from_hex(r.bytes) ?? [], std.time.Timestamp { ns: r.at * 1_000_000_000 })?
+}
+
+test "OpenSSL takes the ML-KEM share" {
+    let r = replay_whole(recording_openssl_mlkem())?
+    assert r.end is .Ok(.Open)
+    assert r.negotiated.alpn == .Some("h2")
+    assert !r.resumed && !r.tickets.is_empty()
+}
+
+test "OpenSSL resumes with a ticket directly and across HelloRetryRequest" {
+    for (first_rec, second_rec, want_suite, want_retry) in [
+        (recording_openssl_resume_first(), recording_openssl_resume_second(), tls.CipherSuite.Aes128GcmSha256, Option.None<u16>),
+        (recording_openssl_resume_hrr_first(), recording_openssl_resume_hrr_second(), tls.CipherSuite.ChaCha20Poly1305Sha256, Option.Some(GROUP_P256)),
+    ] {
+        let r1 = replay_whole(first_rec)?
+        assert r1.end is .Ok(.Open) && !r1.resumed && r1.tickets.len() == 2
+        let t = r1.tickets.remove(0)?
+        for rest in mut r1.tickets { rest.wipe() }
+        assert t.host == "example.com" && t.suite == want_suite && t.alpn == .Some("h2")
+        let at2 = std.time.Timestamp { ns: second_rec.at * 1_000_000_000 + 10_000_000 }
+        let r2 = replay_with(second_rec, std.text.from_hex(second_rec.bytes) ?? [], at2, .Some(move t))?
+        assert r2.end is .Ok(.Open) && r2.resumed
+        assert r2.suite == want_suite && r2.retry_group == want_retry
+        assert r2.negotiated.alpn == .Some("h2") && !r2.tickets.is_empty()
+        for rest in mut r2.tickets { rest.wipe() }
+    }
+}
+
+test "a request for a client certificate is declined" {
+    let r = replay_whole(recording_openssl_cert_request())?
+    assert r.end is .Ok(.Open) && r.cert_requested
+}
+
+test "OpenSSL's retries for P-256, P-384 and P-521 complete" {
+    let a = replay_whole(recording_openssl_retry_p256())?
+    assert a.end is .Ok(.Open)
+    assert a.retry_group == .Some(GROUP_P256) && a.suite == .ChaCha20Poly1305Sha256
+    let b = replay_whole(recording_openssl_retry_p384())?
+    assert b.end is .Ok(.Open)
+    assert b.retry_group == .Some(GROUP_P384)
+    let c = replay_whole(recording_openssl_retry_p521())?
+    assert c.end is .Ok(.Open)
+    assert c.retry_group == .Some(GROUP_P521)
+}
+
+test "a TLS 1.2 first flight advances to awaiting the server's Finished" {
+    let r = replay_whole(recording_openssl_tls12())?
+    assert r.end is .Ok(.Handshaking) && r.suite == .Aes128GcmSha256 && r.negotiated.alpn == .Some("h2")
+}
+
+test "Google's ALPS settings arrive" {
+    let r = replay_whole(recording_google())?
+    assert r.end is .Ok(.Open)
+    assert r.negotiated.alps_code == EXT_ALPS_NEW
+    // An ACCEPT_CH frame: its type is 0x89.
+    let settings = r.negotiated.alps ?? []
+    assert settings.len() > 9 && settings[3] == 0x89
+}
+
+test "BoringSSL ALPS (new and old codepoints) with Brotli compressed certificate" {
+    let want_settings: [u8; 15] = [0x00, 0x00, 0x06, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x80]
+    for (rec, want_code) in [
+        (recording_boringssl_alps_new(), EXT_ALPS_NEW),
+        (recording_boringssl_alps_old(), EXT_ALPS_OLD),
+    ] {
+        let r = replay_whole(rec)?
+        assert r.end is .Ok(.PeerClosed)
+        assert r.plain.len() == 60
+        assert r.negotiated.alpn == .Some("h2")
+        assert r.negotiated.alps_code == want_code
+        let alps = r.negotiated.alps ?? []
+        assert std.bytes.eq(alps, want_settings)
+        let out = std.bytes.Bytes.new()
+        let h2 = H2Client.start(rec.profile.h2(), 65536, mut out)
+        h2.apply_alps(alps)?
+        for t in mut r.tickets { t.wipe() }
+    }
+}
+
+test "NSS delegated credential (RFC 9345) verifies end to end" {
+    let rec = recording_nss_delegated_credential()
+    let r = replay_whole(rec)?
+    assert r.end is .Ok(.PeerClosed)
+    assert r.plain.len() == 60
+    assert r.delegated
+    assert r.negotiated.alpn == .Some("h2")
+    for t in mut r.tickets { t.wipe() }
+    // Past the 3600s delegated credential TTL (still within the 1-year leaf cert), it is refused.
+    let expired_at = std.time.Timestamp { ns: (rec.at + 7200) * 1_000_000_000 }
+    let r_exp = replay(rec, std.text.from_hex(rec.bytes) ?? [], expired_at)?
+    assert r_exp.end is .Err(TlsError.Delegated { error: .Expired })
+}
+
+test "OpenSSL HelloRetryRequest with a cookie completes, with and without a group change" {
+    for (rec, want_group) in [
+        (recording_openssl_hrr_cookie_p256(), Option.Some(GROUP_P256)),
+        (recording_openssl_hrr_cookie_only(), Option.None<u16>),
+    ] {
+        let raw = std.text.from_hex(rec.bytes)?
+        // First record is the HelloRetryRequest; confirm it actually carries extension 0x002c (cookie).
+        let rlen = std.bytes.load_u16_be(raw, 3).to_u64()
+        let hrr = raw.view_of()[5..5 + rlen]
+        let parsed = read_server_hello(hrr, rec.profile.hello(), seed_32([rec.seed; 32], "session id"))?
+        let .Some(sh) = parsed else { assert false; return }
+        assert sh.retry && sh.cookie is .Some(_)
+        let r = replay_whole(rec)?
+        assert r.end is .Ok(.PeerClosed)
+        assert r.plain.len() == 60
+        assert r.retried && r.retry_group == want_group
+        assert r.negotiated.alpn == .Some("h2")
+        for t in mut r.tickets { t.wipe() }
+    }
+}
+
+test "a certificate counts only for its host, its time and a root that is trusted" {
+    let r = recording_openssl_mlkem()
+    let bytes = std.text.from_hex(r.bytes)?
+    let year_2060 = std.time.Timestamp { ns: 2_840_140_800_000_000_000 }
+    assert replay(r, bytes, year_2060)?.end is .Err(TlsError.Tls { error: tls.Error.Cert { fault: .Expired, .. } })
+    r.root = recording_google().root
+    assert replay_whole(r)?.end is .Err(TlsError.Tls { error: tls.Error.Cert { fault: .UnknownIssuer, .. } })
+}
+
+/// Changes one bit of every eighth byte from `first`, one at a time. Only a byte nothing checks may
+/// still lead to an open connection. Eight tests share the bytes so that they run side by side.
+priv fn flip_every_eighth(first: u64) -> bool fails { HelloError, std.Malformed } {
+    let r = recording_openssl_retry_p256()
+    let whole = std.text.from_hex(r.bytes)?
+    let now = std.time.Timestamp { ns: r.at * 1_000_000_000 }
+    // The version in a plain record's header is the one thing nothing checks (§5.1).
+    let free: Vec<u64> = []
+    let end: u64 = 0
+    while !(replay(r, whole.view_of()[0..end], now)?.end is .Ok(.Open)) {
+        if whole[end] != 23 {
+            free.push(end + 1)
+            free.push(end + 2)
+        }
+        end += 5 + std.bytes.load_u16_be(whole, end + 3).to_u64()
+    }
+    let i = first
+    while i < end {
+        whole[i] ^= 0x04
+        let opened = replay(r, whole.view_of()[0..end], now)?.end is .Ok(.Open)
+        if opened != free.contains(i) { return false }
+        whole[i] ^= 0x04
+        i += 8
+    }
+    end > 1000
+}
+
+test "no changed byte gets past the handshake, 1 of 8" { assert flip_every_eighth(0)? }
+test "no changed byte gets past the handshake, 2 of 8" { assert flip_every_eighth(1)? }
+test "no changed byte gets past the handshake, 3 of 8" { assert flip_every_eighth(2)? }
+test "no changed byte gets past the handshake, 4 of 8" { assert flip_every_eighth(3)? }
+test "no changed byte gets past the handshake, 5 of 8" { assert flip_every_eighth(4)? }
+test "no changed byte gets past the handshake, 6 of 8" { assert flip_every_eighth(5)? }
+test "no changed byte gets past the handshake, 7 of 8" { assert flip_every_eighth(6)? }
+test "no changed byte gets past the handshake, 8 of 8" { assert flip_every_eighth(7)? }

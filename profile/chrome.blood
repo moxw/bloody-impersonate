@@ -1,0 +1,188 @@
+/// Chromium's (Chrome and Edge) ClientHello, HTTP/2 opening and headers. Sources: curl-impersonate's
+/// chrome_* and edge_101 signatures and wrapper scripts, uTLS's HelloChrome_100/106/131/133/155,
+/// and hellos captured from Brave 158 (Chromium 158), whose bytes are in fixtures/.
+namespace bloody_impersonate
+
+priv const ACCEPT_CHROMIUM: str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+priv const ACCEPT_CHROME_100: str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"
+priv const ACCEPT_EDGE_101: str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"
+
+/// What has changed in Chromium's hello across releases.
+@derive(Copy)
+priv struct ChromeEra {
+    /// Post-quantum group: 0 when none (<=123, Android 131, Edge 101), Kyber in 124, ML-KEM since 131.
+    priv hybrid: u16 = 0
+    /// The code point of ALPS: 17513 until 131, 17613 since 133.
+    priv alps: u16 = EXT_ALPS_NEW
+    /// Chrome 110 and later permute extensions.
+    priv permute: bool = true
+    /// Chrome 119 and later send GREASE ECH.
+    priv ech: bool = true
+    /// Pre-ECH hellos (<=118) pad 256..511 bytes up to 512.
+    priv padding: bool = false
+    /// Chrome 150 and later offer ML-DSA in signature_algorithms.
+    priv ml_dsa: bool = false
+    /// Chrome 152 and later lead signature_algorithms with GREASE.
+    priv grease_sigalgs: bool = false
+    /// Chrome 152 and later send trust_anchors.
+    priv trust_anchors: bool = false
+}
+
+priv fn chrome_hello(era: ChromeEra) -> HelloSpec {
+    let schemes: Vec<u16> = []
+    if era.grease_sigalgs { schemes.push(GREASE) }
+    if era.ml_dsa { schemes.append_copy([0x0904, 0x0905, 0x0906]) }
+    schemes.append_copy([0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601])
+    let groups: Vec<u16> = [GREASE]
+    let shares: Vec<u16> = [GREASE]
+    if era.hybrid != 0 {
+        groups.push(era.hybrid)
+        shares.push(era.hybrid)
+    }
+    groups.append_copy([GROUP_X25519, GROUP_P256, GROUP_P384])
+    shares.push(GROUP_X25519)
+    let extensions: Vec<HelloExt> = [
+        .Grease
+        .ServerName
+        .ExtendedMasterSecret
+        .RenegotiationInfo
+        .SupportedGroups { groups }
+        .EcPointFormats
+        .SessionTicket
+        .Alpn { protocols: web_protocols() }
+        .StatusRequest
+        .SignatureAlgorithms { schemes }
+        .SignedCertificateTimestamp
+        .KeyShare { groups: shares, reuse_x25519: false }
+        .PskKeyExchangeModes
+        .SupportedVersions { versions: [GREASE, TLS_1_3, TLS_1_2] }
+        .CompressCertificate { algorithms: [CERT_BROTLI] }
+        .ApplicationSettings { code: era.alps, protocols: ["h2"] }
+    ]
+    if era.ech { extensions.push(.EncryptedClientHello { aeads: [1], payload: .Fixed { lens: [144, 176, 208, 240] } }) }
+    if era.trust_anchors { extensions.push(.TrustAnchors { ids: chrome_trust_anchors() }) }
+    extensions.push(.Grease)
+    if era.padding { extensions.push(.Padding) }
+    HelloSpec {
+        cipher_suites: [
+            GREASE, 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8,
+            0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,
+        ]
+        extensions
+        permute: era.permute
+        defer_key_update: true
+        omit_close_notify: true
+    }
+}
+
+/// The Chrome Root Store's anchor IDs as Chrome 154 and 155 list them.
+priv fn chrome_trust_anchors() -> Vec<Vec<u8>> {
+    let ids: Vec<Vec<u8>> = []
+    for last in b"\x01\x06\x0d\x0e\x0f\x12\x13\x14" { ids.push([0x82, 0xdf, 0x13, 0x02, last]) }
+    for last in b"\x07\x08\x09\x0a\x0b\x0c\x0d\x12\x13" { ids.push([0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, last]) }
+    for last in b"\x01\x04\x05\x06\x07\x08\x0a\x0b\x0c\x0d\x0f" { ids.push([0xd6, 0x79, 0x09, last]) }
+    ids
+}
+
+/// Checked against a capture of Brave 158; older Chromium eras also send `3:1000` and pre-107 omit `2:0`.
+priv fn chrome_h2(enable_push_zero: bool, max_streams: u32) -> H2Spec {
+    let settings: Vec<Setting> = [Setting { id: SETTINGS_HEADER_TABLE_SIZE, value: 65536 }]
+    if enable_push_zero { settings.push(Setting { id: SETTINGS_ENABLE_PUSH, value: 0 }) }
+    if max_streams > 0 { settings.push(Setting { id: SETTINGS_MAX_CONCURRENT_STREAMS, value: max_streams }) }
+    settings.append_copy([
+        Setting { id: SETTINGS_INITIAL_WINDOW_SIZE, value: 6291456 }
+        Setting { id: SETTINGS_MAX_HEADER_LIST_SIZE, value: 262144 }
+    ])
+    H2Spec {
+        settings
+        window_update: 15663105
+        pseudo_order: "masp"
+        priority: .Some(StreamPriority { depends_on: 0, exclusive: true, weight: 256 })
+        fetch_priority: .Some(StreamPriority { depends_on: 0, exclusive: true, weight: 220 })
+        max_data_frame: 16375
+        hpack: .Chromium
+    }
+}
+
+priv fn chrome_headers(p: Profile) -> ProfileHeaders {
+    let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/"
+    let win = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/"
+    let android = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/"
+    let h = ProfileHeaders {
+        family: .Chromium
+        user_agent: ""
+        mobile: "?0"
+        platform: "\"macOS\""
+        accept: ACCEPT_CHROMIUM
+        accept_encoding: "gzip, deflate, br, zstd"
+        accept_language: "en-US,en;q=0.9"
+        priority: true
+        upgrade_insecure: true
+    }
+    match p {
+        .Chrome100 => {
+            h.user_agent = "${win}100.0.4896.75 Safari/537.36"
+            h.brands = r#"" Not A;Brand";v="99", "Chromium";v="100", "Google Chrome";v="100""#
+            h.platform = "\"Windows\""
+            h.accept = ACCEPT_CHROME_100
+            h.accept_encoding = "gzip, deflate, br"
+            h.priority = false
+        }
+        .Chrome110 => {
+            h.user_agent = "${win}110.0.0.0 Safari/537.36"
+            h.brands = r#""Chromium";v="110", "Not A(Brand";v="24", "Google Chrome";v="110""#
+            h.platform = "\"Windows\""
+            h.accept_encoding = "gzip, deflate, br"
+            h.priority = false
+        }
+        .Chrome123 => {
+            h.user_agent = "${mac}123.0.0.0 Safari/537.36"
+            h.brands = r#""Google Chrome";v="123", "Not:A-Brand";v="8", "Chromium";v="123""#
+            h.priority = false
+        }
+        .Chrome124 => {
+            h.user_agent = "${mac}124.0.0.0 Safari/537.36"
+            h.brands = r#""Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99""#
+        }
+        .Chrome131 => {
+            h.user_agent = "${mac}131.0.0.0 Safari/537.36"
+            h.brands = r#""Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24""#
+        }
+        .Chrome131Android => {
+            h.user_agent = "${android}131.0.0.0 Mobile Safari/537.36"
+            h.brands = r#""Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24""#
+            // curl-impersonate's chrome_131_android has `?0` by copy-paste from desktop; real Mobile Android Chrome sends `?1`.
+            h.mobile = "?1"
+            h.platform = "\"Android\""
+        }
+        .Chrome133a => {
+            h.user_agent = "${mac}133.0.0.0 Safari/537.36"
+            h.brands = r#""Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133""#
+        }
+        .Chrome136 => {
+            h.user_agent = "${mac}136.0.0.0 Safari/537.36"
+            h.brands = r#""Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99""#
+        }
+        .Chrome142 => {
+            h.user_agent = "${mac}142.0.0.0 Safari/537.36"
+            h.brands = r#""Chromium";v="142", "Google Chrome";v="142", "Not_A Brand";v="99""#
+        }
+        .Chrome150 => {
+            h.user_agent = "${mac}150.0.0.0 Safari/537.36"
+            h.brands = r#""Not;A=Brand";v="8", "Chromium";v="150", "Google Chrome";v="150""#
+        }
+        .Edge101 => {
+            h.user_agent = "${win}101.0.4951.64 Safari/537.36 Edg/101.0.1210.47"
+            h.brands = r#"" Not A;Brand";v="99", "Chromium";v="101", "Microsoft Edge";v="101""#
+            h.platform = "\"Windows\""
+            h.accept = ACCEPT_EDGE_101
+            h.accept_encoding = "gzip, deflate, br"
+            h.priority = false
+        }
+        _ => {
+            h.user_agent = "${mac}154.0.0.0 Safari/537.36"
+            h.brands = r#""Chromium";v="154", "Google Chrome";v="154", "Not A(Brand";v="99""#
+        }
+    }
+    h
+}

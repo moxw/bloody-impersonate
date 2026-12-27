@@ -1,0 +1,78 @@
+namespace bloody_impersonate
+
+/// Plays the server for `group`: answers the share a hello carries and returns both sides' secrets.
+priv fn agree(group: u16, reuse: bool) -> (Vec<u8>, Vec<u8>) fails { HelloError, BadShare } {
+    let seed = test_seed(9)
+    let entry = std.bytes.Bytes.new()
+    push_share(mut entry, seed, group, reuse)?
+    let theirs = entry.view_range(4, entry.len())
+    let k = seed_32(test_seed(10), "server")
+    let answer = std.bytes.Bytes.new()
+    let want = std.bytes.Bytes.new()
+    if group == GROUP_X25519 {
+        answer.push_bytes(std.crypto.x25519_public(k))
+        want.push_bytes(std.crypto.x25519(k, tls.array32(theirs)))
+    } else if group == GROUP_P256 {
+        let point: [u8; 65] = [0; 65]
+        tls.p256_public_into(k, mut point)
+        answer.push_bytes(point)
+        let s = try { tls.p256_shared(k, theirs)? } catch { tls.BadKeyShare { .. } => fail BadShare { group } }
+        want.push_bytes(s.expose())
+        s.wipe()
+    } else if group == GROUP_P521 {
+        let sk = p521_scalar_from_seed(test_seed(10))
+        let point: [u8; 133] = [0; 133]
+        p521_public_into(sk, mut point)
+        answer.push_bytes(point)
+        let s: [u8; 66] = [0; 66]
+        try { p521_shared_into(sk, theirs, mut s)? } catch { BadP521Point { .. } => fail BadShare { group } }
+        want.push_bytes(s)
+    } else {
+        // Encapsulate as FIPS 203 Algorithm 17 does.
+        let kyber = theirs[0..KYBER_PUBLIC_LEN]
+        let input = std.bytes.Bytes.new()
+        input.push_bytes(k)
+        input.push_bytes(std.crypto.sha3_256(kyber))
+        let g = std.crypto.sha3_512(input)
+        ky_encrypt(kyber, k, g[32..64], mut answer)
+        answer.push_bytes(std.crypto.x25519_public(k))
+        want.push_bytes(g[0..32])
+        want.push_bytes(std.crypto.x25519(k, tls.array32(theirs[KYBER_PUBLIC_LEN..1216])))
+    }
+    let got = std.bytes.Bytes.new()
+    push_shared_secret(mut got, seed, group, reuse, answer)?
+    (got.into_vec(), want.into_vec())
+}
+
+test "both sides of every key exchange agree" {
+    for group in [GROUP_X25519, GROUP_P256, GROUP_P521, GROUP_X25519_MLKEM768] {
+        for reuse in [false, true] {
+            let (got, want) = agree(group, reuse)?
+            let expected: u64 = if group == GROUP_X25519_MLKEM768 { 64 } else if group == GROUP_P521 { 66 } else { 32 }
+            assert got.len() == expected
+            assert std.bytes.eq(got, want)
+        }
+    }
+}
+
+test "refuses a server share of the wrong length, off the curve or of low order" {
+    let out = std.bytes.Bytes.new()
+    let zeros: Vec<u8> = Vec.filled<u8>(1120, 0)
+    for (group, len) in [(GROUP_X25519, 31u64), (GROUP_X25519, 32u64), (GROUP_P256, 65u64), (GROUP_X25519_MLKEM768, 1119u64), (GROUP_X25519_MLKEM768, 1120u64), (GROUP_P384, 97u64), (GROUP_P521, 132u64), (GROUP_P521, 133u64)] {
+        assert (try push_shared_secret(mut out, test_seed(1), group, false, zeros.view_of()[0..len])).is_err()
+    }
+}
+
+test "only Firefox's hybrid share repeats its X25519 key" {
+    for p in PROFILES {
+        let shares = hello_of(p, HOST, 4)?.key_shares()?
+        let plain: Vec<u8> = []
+        for s in shares { if s.group == GROUP_X25519 { plain = s.key.clone() } }
+        assert plain.len() == 32
+        for s in shares {
+            if s.key.len() != 1216 { continue }
+            let x25519 = if s.group == GROUP_X25519_KYBER768 { s.key.view_of()[0..32] } else { s.key.view_of()[KYBER_PUBLIC_LEN..1216] }
+            assert std.bytes.eq(x25519, plain) == p.name().starts_with("firefox")
+        }
+    }
+}

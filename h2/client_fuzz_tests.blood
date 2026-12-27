@@ -1,0 +1,192 @@
+/// Structure-aware fuzz and property tests for H2Client.advance and H2Client.apply_alps.
+/// Tests: h2/client.blood.
+namespace bloody_impersonate
+
+/// Builds a structure-aware hostile H2 frame for stream `stream_id` (or connection 0).
+priv fn fuzz_h2_frame(mut s: u64, active_stream: u32) -> std.bytes.Bytes {
+    let kind: u8 = match fuzz_prng(mut s) % 13 {
+        0 => FRAME_DATA
+        1 => FRAME_HEADERS
+        2 => FRAME_PRIORITY
+        3 => FRAME_RST_STREAM
+        4 => FRAME_SETTINGS
+        5 => FRAME_PUSH_PROMISE
+        6 => FRAME_PING
+        7 => FRAME_GOAWAY
+        8 => FRAME_WINDOW_UPDATE
+        9 => FRAME_CONTINUATION
+        10 => 0x89
+        11 => 0xff
+        _ => (fuzz_prng(mut s) & 255).to_u8()
+    }
+    let flags: u8 = match fuzz_prng(mut s) % 8 {
+        0 => 0
+        1 => FLAG_END_STREAM
+        2 => FLAG_END_HEADERS
+        3 => FLAG_END_STREAM | FLAG_END_HEADERS
+        4 => FLAG_PADDED
+        5 => FLAG_PRIORITY | FLAG_END_HEADERS
+        6 => FLAG_PADDED | FLAG_PRIORITY | FLAG_END_HEADERS
+        _ => (fuzz_prng(mut s) & 255).to_u8()
+    }
+    let stream: u32 = match fuzz_prng(mut s) % 6 {
+        0 => 0
+        1 => active_stream
+        2 => active_stream + 2
+        3 => 2
+        4 => active_stream | 0x80000000
+        _ => (fuzz_prng(mut s) & 0xffffffff).to_u32()
+    }
+    let body = std.bytes.Bytes.new()
+    if kind == FRAME_HEADERS || kind == FRAME_CONTINUATION {
+        let pick = fuzz_prng(mut s) % 6
+        if pick == 0 {
+            body.push_bytes(b"\x88")
+        } else if pick == 1 {
+            body.push_bytes(b"\x08\x03103")
+        } else if pick == 2 {
+            body.push_bytes(b"\x88\x00\x01x\x01y")
+        } else if pick == 3 {
+            // Priority prefix + status 200
+            body.push_bytes(b"\x00\x00\x00\x00\x10\x88")
+        } else if pick == 4 {
+            // Padded status 200
+            body.push_bytes(b"\x02\x88\x00\x00")
+        } else {
+            let n = fuzz_prng(mut s) % 32
+            for _ in 0..n { body.push_byte((fuzz_prng(mut s) & 255).to_u8()) }
+        }
+    } else if kind == FRAME_SETTINGS {
+        let count = fuzz_prng(mut s) % 5
+        for _ in 0..count {
+            let id: u16 = match fuzz_prng(mut s) % 7 {
+                0 => SETTINGS_HEADER_TABLE_SIZE
+                1 => SETTINGS_ENABLE_PUSH
+                2 => SETTINGS_MAX_CONCURRENT_STREAMS
+                3 => SETTINGS_INITIAL_WINDOW_SIZE
+                4 => SETTINGS_MAX_FRAME_SIZE
+                5 => SETTINGS_MAX_HEADER_LIST_SIZE
+                _ => (fuzz_prng(mut s) & 0xffff).to_u16()
+            }
+            let val: u32 = match fuzz_prng(mut s) % 6 {
+                0 => 0
+                1 => 1
+                2 => 2
+                3 => 16384
+                4 => 0x7fffffff
+                _ => (fuzz_prng(mut s) & 0xffffffff).to_u32()
+            }
+            body.push_u16_be(id)
+            body.push_u32_be(val)
+        }
+        if fuzz_prng(mut s) % 8 == 0 { body.push_byte(0) }
+    } else if kind == FRAME_WINDOW_UPDATE || kind == FRAME_RST_STREAM {
+        let val: u32 = match fuzz_prng(mut s) % 5 {
+            0 => 0
+            1 => 1
+            2 => 65535
+            3 => 0x7fffffff
+            _ => (fuzz_prng(mut s) & 0xffffffff).to_u32()
+        }
+        body.push_u32_be(val)
+        if fuzz_prng(mut s) % 8 == 0 { body.push_byte(0) }
+    } else if kind == FRAME_PING {
+        let n: u64 = if fuzz_prng(mut s) % 4 == 0 { fuzz_prng(mut s) % 12 } else { 8 }
+        for _ in 0..n { body.push_byte((fuzz_prng(mut s) & 255).to_u8()) }
+    } else if kind == FRAME_GOAWAY {
+        let n: u64 = if fuzz_prng(mut s) % 4 == 0 { fuzz_prng(mut s) % 12 } else { 8 }
+        for _ in 0..n { body.push_byte((fuzz_prng(mut s) & 255).to_u8()) }
+    } else {
+        let n = fuzz_prng(mut s) % 64
+        for _ in 0..n { body.push_byte((fuzz_prng(mut s) & 255).to_u8()) }
+    }
+    let out = std.bytes.Bytes.new()
+    push_frame_header(mut out, body.len(), kind, flags, stream)
+    out.push_bytes(body)
+    out
+}
+
+test "H2Client.apply_alps never traps on mutated or random frames" (seed: u64) {
+    let s = seed ^ 0x6a09e667f3bcc908
+    if s == 0 { s = 1 }
+    for _ in 0u64..40 {
+        let p = PROFILES[fuzz_prng(mut s) % PROFILES.len()]
+        let out = std.bytes.Bytes.new()
+        let c = H2Client.start(p.h2(), 1024, mut out)
+        let frames = std.bytes.Bytes.new()
+        let count = fuzz_prng(mut s) % 6
+        for _ in 0..count { frames.push_bytes(fuzz_h2_frame(mut s, 1)) }
+        let input = if fuzz_prng(mut s) % 2 == 0 {
+            fuzz_mutate_bytes(frames.view_of(), mut s)
+        } else {
+            frames.into_vec()
+        }
+        let _ = try c.apply_alps(input)
+    }
+    assert true
+}
+
+test "H2Client.advance never traps, bounds body and frame floods, on arbitrary mutated frame streams" (seed: u64) {
+    let s = seed ^ 0xbb67ae8584caa73b
+    if s == 0 { s = 1 }
+    for _ in 0u64..25 {
+        let p = PROFILES[fuzz_prng(mut s) % PROFILES.len()]
+        let out = std.bytes.Bytes.new()
+        let max_body: u64 = 128 + fuzz_prng(mut s) % 256
+        let c = H2Client.start(p.h2(), max_body, mut out)
+        let stream_id = p.h2().first_stream
+        let req_body: Vec<u8> = Vec.filled<u8>(fuzz_prng(mut s) % 128, 0x41)
+        c.send(request_fields(p.h2().pseudo_order, "POST", HOST, "/fuzz", []), p.h2().priority, move req_body, mut out)
+        let wire = std.bytes.Bytes.new()
+        let nframes = 1 + fuzz_prng(mut s) % 12
+        for _ in 0..nframes { wire.push_bytes(fuzz_h2_frame(mut s, stream_id)) }
+        let bytes = if fuzz_prng(mut s) % 3 == 0 {
+            fuzz_mutate_bytes(wire.view_of(), mut s)
+        } else {
+            wire.into_vec()
+        }
+        // Feed in random chunk sizes to test partial frame boundaries too.
+        let rx = std.bytes.Bytes.new()
+        let at: u64 = 0
+        while at < bytes.len() {
+            let left = bytes.len() - at
+            let step = 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 37)
+            rx.push_bytes(bytes.view_of()[at..at + step])
+            at += step
+            let res = try c.advance(mut rx, mut out)
+            match res {
+                .Ok(.Some(resp)) => {
+                    assert resp.body.len() <= max_body
+                    assert resp.status >= 200 && resp.status <= 999
+                    break
+                }
+                .Ok(.None) => ()
+                .Err(_) => break
+            }
+        }
+    }
+    assert true
+}
+
+test "H2Client agrees with http.H2Conn server across random requests, bodies and chunking" (seed: u64) {
+    let s = seed ^ 0x3c6ef372fe94f82b
+    if s == 0 { s = 1 }
+    let p = PROFILES[fuzz_prng(mut s) % PROFILES.len()]
+    let up = std.bytes.Bytes.new()
+    let down = std.bytes.Bytes.new()
+    let server = http.H2Conn.open(.Server, http.H2Config { max_body: 200_000, max_send_body: 200_000, max_send_buffered: 200_000 }, mut down)
+    let c = H2Client.start(p.h2(), 200_000, mut up)
+    assert c.advance(mut down, mut up)? is .None
+    for _ in 0u64..4 {
+        let method = if fuzz_prng(mut s) % 2 == 0 { "GET" } else { "POST" }
+        let req_len = if method == "GET" { 0u64 } else { fuzz_prng(mut s) % 70_000 }
+        let resp_len = fuzz_prng(mut s) % 70_000
+        let req_body: Vec<u8> = [(i % 251).to_u8() for i in 0..req_len]
+        let r = converse(mut c, mut server, mut up, method, move req_body, resp_len)? ?? fail H2Error.TooLarge
+        assert r.status == 200
+        let prefix = "$method/p?q=1a=1b=2$req_len"
+        assert r.body.len() == prefix.len() + resp_len
+        assert std.bytes.eq(r.body.view_of()[0..prefix.len()], prefix)
+        assert c.ready()
+    }
+}

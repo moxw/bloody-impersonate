@@ -1,0 +1,166 @@
+/// Key shares (RFC 8446 §4.2.8): the public half each group puts in the ClientHello, and the
+/// secret the server's answer leads to. Private keys are derived from the seed both times, and wiped
+/// after each.
+/// Tests: hello/share_tests.blood.
+namespace bloody_impersonate
+
+/// The server's key share cannot be used: wrong length, off its curve, or an all-zero result.
+@derive(Copy, Eq, Show)
+pub struct BadShare { pub group: u16 }
+
+priv fn p256_private(seed: [u8; 32]) -> [u8; 32] {
+    loop (i: u64 = 0) {
+        let k: [u8; 32] = [0; 32]
+        seed_into(seed, "p256 $i", mut k)
+        if tls.p256_scalar_valid(k) { break k }
+        std.mem.volatile_zero(mut k)
+        continue(i + 1)
+    }
+}
+
+priv fn p384_private(seed: [u8; 32]) -> [u8; 48] {
+    loop (i: u64 = 0) {
+        let k: [u8; 48] = [0; 48]
+        seed_into(seed, "p384 $i", mut k)
+        if tls.p384_scalar_valid(k) { break k }
+        std.mem.volatile_zero(mut k)
+        continue(i + 1)
+    }
+}
+
+/// The seed label of a hybrid share's X25519 key: its own, or the plain share's.
+priv fn hybrid_x25519(reuse: bool) -> str { if reuse { "x25519" } else { "hybrid x25519" } }
+
+priv fn hybrid_kyber(seed: [u8; 32], kind: KyberKind) -> KyberKey {
+    let d: [u8; 32] = [0; 32]
+    let z: [u8; 32] = [0; 32]
+    seed_into(seed, "kyber d", mut d)
+    seed_into(seed, "kyber z", mut z)
+    defer {
+        std.mem.volatile_zero(mut d)
+        std.mem.volatile_zero(mut z)
+    }
+    KyberKey.from_seed(kind, d, z)
+}
+
+priv fn push_x25519_public(mut out: std.bytes.Bytes, seed: [u8; 32], label: str) {
+    let k: [u8; 32] = [0; 32]
+    seed_into(seed, label, mut k)
+    out.push_bytes(std.crypto.x25519_public(k))
+    std.mem.volatile_zero(mut k)
+}
+
+/// Appends the public key of a group that is not a hybrid: what TLS 1.3 puts in a KeyShareEntry and
+/// TLS 1.2 in ClientKeyExchange. Answers whether there is a key exchange for `group`.
+priv fn push_ecdhe_public(mut out: std.bytes.Bytes, seed: [u8; 32], group: u16) -> bool {
+    if group == GROUP_X25519 {
+        push_x25519_public(mut out, seed, "x25519")
+    } else if group == GROUP_P256 {
+        let d = p256_private(seed)
+        let point: [u8; 65] = [0; 65]
+        tls.p256_public_into(d, mut point)
+        std.mem.volatile_zero(mut d)
+        out.push_bytes(point)
+    } else if group == GROUP_P384 {
+        let d = p384_private(seed)
+        let point: [u8; 97] = [0; 97]
+        tls.p384_public_into(d, mut point)
+        std.mem.volatile_zero(mut d)
+        out.push_bytes(point)
+    } else if group == GROUP_P521 {
+        let d = p521_scalar_from_seed(seed)
+        let point: [u8; 133] = [0; 133]
+        p521_public_into(d, mut point)
+        std.mem.volatile_zero(mut d)
+        out.push_bytes(point)
+    } else {
+        return false
+    }
+    true
+}
+
+/// Appends a KeyShareEntry for `group`.
+priv fn push_share(mut out: std.bytes.Bytes, seed: [u8; 32], group: u16, reuse_x25519: bool) fails { HelloError } {
+    let mark = out.len()
+    out.push_u16_be(group)
+    let body = open_len(mut out, 2)
+    if group == GROUP_X25519_MLKEM768 {
+        let k = hybrid_kyber(seed, .MlKem768)
+        out.push_bytes(k.public())
+        k.zeroize()
+        push_x25519_public(mut out, seed, hybrid_x25519(reuse_x25519))
+    } else if group == GROUP_X25519_KYBER768 {
+        push_x25519_public(mut out, seed, hybrid_x25519(reuse_x25519))
+        let k = hybrid_kyber(seed, .Round3)
+        out.push_bytes(k.public())
+        k.zeroize()
+    } else if !push_ecdhe_public(mut out, seed, group) {
+        out.truncate(mark)
+        fail .UnsupportedGroup { group }
+    }
+    close_len(mut out, body, 2)
+}
+
+/// Appends the (EC)DHE secret the server's share `peer` gives with the private key `push_share`
+/// used. A hybrid's two secrets are joined in the order of its shares.
+priv fn push_shared_secret(mut out: std.bytes.Bytes, seed: [u8; 32], group: u16, reuse_x25519: bool, peer: [u8]) fails { BadShare } {
+    let hybrid = 32 + KYBER_CIPHERTEXT_LEN
+    if group == GROUP_X25519 && peer.len == 32 {
+        push_x25519_secret(mut out, seed, "x25519", peer, group)?
+    } else if group == GROUP_P256 && peer.len == 65 {
+        let d = p256_private(seed)
+        defer { std.mem.volatile_zero(mut d) }
+        let secret = try { tls.p256_shared(d, peer)? } catch { tls.BadKeyShare { .. } => fail BadShare { group } }
+        out.push_bytes(secret.expose())
+        secret.wipe()
+    } else if group == GROUP_P384 && peer.len == 97 {
+        let d = p384_private(seed)
+        defer { std.mem.volatile_zero(mut d) }
+        let secret = try { tls.p384_shared(d, peer)? } catch { tls.BadKeyShare { .. } => fail BadShare { group } }
+        out.push_bytes(secret.expose())
+        secret.wipe()
+    } else if group == GROUP_P521 && peer.len == P521_PUBLIC_LEN {
+        let d = p521_scalar_from_seed(seed)
+        let secret: [u8; 66] = [0; 66]
+        defer {
+            std.mem.volatile_zero(mut d)
+            std.mem.volatile_zero(mut secret)
+        }
+        try {
+            p521_shared_into(d, peer, mut secret)?
+        } catch { BadP521Point { .. } => fail BadShare { group } }
+        out.push_bytes(secret)
+    } else if group == GROUP_X25519_MLKEM768 && peer.len == hybrid {
+        let k = hybrid_kyber(seed, .MlKem768)
+        let ss: [u8; 32] = [0; 32]
+        k.open_into(peer[0..KYBER_CIPHERTEXT_LEN], mut ss)
+        k.zeroize()
+        out.push_bytes(ss)
+        std.mem.volatile_zero(mut ss)
+        push_x25519_secret(mut out, seed, hybrid_x25519(reuse_x25519), peer[KYBER_CIPHERTEXT_LEN..hybrid], group)?
+    } else if group == GROUP_X25519_KYBER768 && peer.len == hybrid {
+        push_x25519_secret(mut out, seed, hybrid_x25519(reuse_x25519), peer[0..32], group)?
+        let k = hybrid_kyber(seed, .Round3)
+        let ss: [u8; 32] = [0; 32]
+        k.open_into(peer[32..hybrid], mut ss)
+        k.zeroize()
+        out.push_bytes(ss)
+        std.mem.volatile_zero(mut ss)
+    } else {
+        fail BadShare { group }
+    }
+}
+
+priv fn push_x25519_secret(mut out: std.bytes.Bytes, seed: [u8; 32], label: str, peer: [u8], group: u16) fails { BadShare } requires peer.len == 32 {
+    let k: [u8; 32] = [0; 32]
+    let secret: [u8; 32] = [0; 32]
+    defer {
+        std.mem.volatile_zero(mut k)
+        std.mem.volatile_zero(mut secret)
+    }
+    seed_into(seed, label, mut k)
+    try {
+        std.crypto.x25519_shared_into(k, tls.array32(peer), mut secret)?
+    } catch { std.crypto.X25519Error.LowOrderPoint => fail BadShare { group } }
+    out.push_bytes(secret)
+}

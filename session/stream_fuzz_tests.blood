@@ -1,0 +1,712 @@
+/// Seeded property and fuzz tests for HTTP/1.1 and HTTP/2 streaming reads vs whole-body paths,
+/// incremental Content-Encoding decoding, and early-close / permanent-failure invariants.
+/// Tests: session/session.blood, session/link.blood, session/decode.blood, h1/client.blood, h2/client.blood.
+namespace bloody_impersonate
+
+/// Generates a deterministic pseudo-random payload of `n` bytes (mixing compressible runs and noise).
+priv fn fuzz_body_bytes(n: u64, mut s: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if fuzz_prng(mut s) % 3 == 0 {
+            let b = (fuzz_prng(mut s) & 255).to_u8()
+            let run = std.num.min(1 + fuzz_prng(mut s) % 24, n - i)
+            for _ in 0..run { out.push(b) }
+            i += run
+        } else {
+            out.push((fuzz_prng(mut s) & 255).to_u8())
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    let digits = b"0123456789abcdef"
+    let buf: [u8; 16] = [0; 16]
+    let n: u64 = 0
+    let x = v
+    loop {
+        buf[n] = digits[x & 15]
+        n += 1
+        x = x >> 4
+        if x == 0 { break }
+    }
+    while n > 0 {
+        n -= 1
+        out.push_byte(buf[n])
+    }
+}
+
+/// Encodes `body` as an HTTP/1.1 chunked body with random chunk sizes (1..max_chunk) and optional extensions/trailers.
+priv fn encode_h1_chunked(body: [u8], mut s: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < body.len {
+        let left = body.len - at
+        let take = 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 1024)
+        push_hex_u64(mut out, take)
+        if fuzz_prng(mut s) % 4 == 0 { out.push_str(";ext=1") }
+        out.push_str("\r\n")
+        out.push_bytes(body[at..at + take])
+        out.push_str("\r\n")
+        at += take
+    }
+    out.push_str("0\r\n")
+    if fuzz_prng(mut s) % 3 == 0 { out.push_str("X-Trailer: done\r\n") }
+    out.push_str("\r\n")
+    out.into_vec()
+}
+
+test "HTTP/1.1 streaming reads with random chunk and read sizes match whole-body h1_advance" (seed: u64) {
+    let s = seed ^ 0x123456789abcdef1
+    if s == 0 { s = 1 }
+
+    for _ in 0u64..16 {
+        let mode = fuzz_prng(mut s) % 4
+        let body_len: u64 = if mode == 3 {
+            0
+        } else if fuzz_prng(mut s) % 5 == 0 {
+            0
+        } else {
+            1 + fuzz_prng(mut s) % 12000
+        }
+        let body = fuzz_body_bytes(body_len, mut s)
+        let wire = std.bytes.Bytes.new()
+        let close_end = false
+        let head_only = false
+        if fuzz_prng(mut s) % 4 == 0 {
+            wire.push_str("HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n")
+        }
+        if mode == 0 {
+            // Content-Length framed.
+            wire.push_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nX-Mode: cl\r\n\r\n")
+            wire.push_bytes(body)
+        } else if mode == 1 {
+            // Transfer-Encoding: chunked.
+            wire.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Mode: chunked\r\n\r\n")
+            wire.push_bytes(encode_h1_chunked(body.view_of(), mut s))
+        } else if mode == 2 {
+            // Close-delimited (UntilClose).
+            wire.push_str("HTTP/1.1 200 OK\r\nX-Mode: eof\r\n\r\n")
+            wire.push_bytes(body)
+            close_end = true
+        } else {
+            // Empty (204 or HEAD).
+            if fuzz_prng(mut s) % 2 == 0 {
+                wire.push_str("HTTP/1.1 204 No Content\r\nX-Mode: empty\r\n\r\n")
+            } else {
+                head_only = true
+                wire.push_str("HTTP/1.1 200 OK\r\nContent-Length: 99999\r\nX-Mode: head\r\n\r\n")
+            }
+        }
+
+        // Whole-body reference via h1_advance.
+        let r_whole = new_h1_reply(head_only, std.u64.MAX)
+        let rx_whole = std.bytes.Bytes.new()
+        rx_whole.push_bytes(wire)
+        let whole_resp = h1_advance(mut r_whole, mut rx_whole, close_end)? ?? fail H1Error.Truncated
+        let whole_keep = h1_keeps_open(r_whole, rx_whole)
+
+        // Streaming path: random TCP arrival chunks + random max_take read sizes!
+        let r_stream = new_h1_reply(head_only, std.u64.MAX)
+        let rx_stream = std.bytes.Bytes.new()
+        let at: u64 = 0
+        let got_status: u16 = 0
+        let got_headers: Vec<Header> = []
+        while got_status == 0 {
+            if at < wire.len() {
+                let left = wire.len() - at
+                let step = 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 128)
+                rx_stream.push_bytes(wire.view_range(at, at + step))
+                at += step
+            }
+            let eof_now = close_end && at == wire.len()
+            if h1_advance_head(mut r_stream, mut rx_stream, eof_now)? is .Some((st, hdrs)) {
+                got_status = st
+                got_headers = hdrs
+            }
+        }
+        let stream_body = std.bytes.Bytes.new()
+        let done = h1_is_done(r_stream)
+        let guard_iters: u64 = 0
+        while !done {
+            guard_iters += 1
+            assert guard_iters < 50_000
+            if rx_stream.is_empty() || (at < wire.len() && fuzz_prng(mut s) % 2 == 0) {
+                if at < wire.len() {
+                    let left = wire.len() - at
+                    let step = 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 256)
+                    rx_stream.push_bytes(wire.view_range(at, at + step))
+                    at += step
+                }
+            }
+            let max_take: u64 = match fuzz_prng(mut s) % 5 {
+                0 => 0
+                1 => 1
+                2 => 1 + fuzz_prng(mut s) % 17
+                3 => 1 + fuzz_prng(mut s) % 257
+                _ => 1 + fuzz_prng(mut s) % 2048
+            }
+            let eof_now = close_end && at == wire.len()
+            done = h1_advance_body(mut r_stream, mut rx_stream, eof_now, max_take, mut stream_body)?
+        }
+        assert got_status == whole_resp.status
+        assert got_headers == whole_resp.headers
+        assert std.bytes.eq(stream_body, whole_resp.body)
+        assert h1_keeps_open(r_stream, rx_stream) == whole_keep
+    }
+
+    // Hostile/mutated HTTP/1.1 replies fed in random chunks never trap or loop endlessly.
+    let sample_h1 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    for _ in 0u64..30 {
+        let mutated = fuzz_mutate_bytes(sample_h1, mut s)
+        let r = new_h1_reply(false, 4096)
+        let rx = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let at: u64 = 0
+        let have_head = false
+        let iters: u64 = 0
+        while iters < 2000 {
+            iters += 1
+            if at < mutated.len() {
+                let step = 1 + fuzz_prng(mut s) % std.num.min<u64>(mutated.len() - at, 32)
+                rx.push_bytes(mutated.view_of()[at..at + step])
+                at += step
+            }
+            let eof = at == mutated.len()
+            if !have_head {
+                match (try h1_advance_head(mut r, mut rx, eof)) {
+                    .Ok(.Some(_)) => {
+                        have_head = true
+                        if h1_is_done(r) { break }
+                    }
+                    .Ok(.None) => if eof { break }
+                    .Err(_) => break
+                }
+            } else {
+                let max_take = 1 + fuzz_prng(mut s) % 64
+                match (try h1_advance_body(mut r, mut rx, eof, max_take, mut out)) {
+                    .Ok(true) => break
+                    .Ok(false) => if eof && rx.is_empty() { break }
+                    .Err(_) => break
+                }
+            }
+        }
+        assert out.len() <= 4096
+    }
+}
+
+test "HTTP/2 streaming with random read sizes matches whole-body advance and early h2_cancel keeps conn usable" (seed: u64) {
+    let s = seed ^ 0xfeedfacecafebeef
+    if s == 0 { s = 1 }
+    // Use a small 65535-byte window so bodies > 65535 B exercise flow-control WINDOW_UPDATE credit release!
+    let spec = H2Spec {
+        settings: [Setting { id: SETTINGS_INITIAL_WINDOW_SIZE, value: 65535 }]
+        window_update: 0
+        pseudo_order: "masp"
+        priority: .None
+        fetch_priority: .None
+        hpack: Profile.Chrome154.h2().hpack
+    }
+
+    // 1. Streaming vs whole-body equivalence across random body sizes (0..90 KiB) and random read sizes.
+    for _ in 0u64..4 {
+        let body_len: u64 = match fuzz_prng(mut s) % 4 {
+            0 => 0
+            1 => 1 + fuzz_prng(mut s) % 512
+            2 => 1024 + fuzz_prng(mut s) % 16384
+            _ => 70_000 + fuzz_prng(mut s) % 25_000
+        }
+        let body = fuzz_body_bytes(body_len, mut s)
+
+        // Whole-body run against http.H2Conn server.
+        let up_w = std.bytes.Bytes.new()
+        let down_w = std.bytes.Bytes.new()
+        let srv_w = http.H2Conn.open(.Server, http.H2Config { max_body: 200_000, max_send_body: 200_000, max_send_buffered: 200_000 }, mut down_w)
+        let c_w = H2Client.start(spec.clone(), 200_000, mut up_w)
+        assert c_w.advance(mut down_w, mut up_w)? is .None
+        c_w.send(request_fields("masp", "GET", HOST, "/eq", []), .None, [], mut up_w)
+        let whole_resp: Option<Response> = .None
+        let responded_w = false
+        for _ in 0u64..200 {
+            let at: u64 = 0
+            while (srv_w.receive(up_w, mut at, mut down_w)?) is .Some(ev) {
+                if ev is http.H2Event.Message { stream, .. } && !responded_w {
+                    responded_w = true
+                    srv_w.respond_head(stream, h2_head(200, [("x-size", "${body.len()}")]), body.is_empty(), mut down_w)?
+                    if !body.is_empty() { srv_w.respond_data(stream, body.view_of(), true, mut down_w)? }
+                }
+            }
+            up_w.consume(at)
+            if c_w.advance(mut down_w, mut up_w)? is .Some(resp) {
+                whole_resp = .Some(resp)
+                break
+            }
+        }
+        let want = whole_resp ?? fail H2Error.TooLarge
+
+        // Streaming run with random TCP chunk cuts and random `max_take` sizes!
+        let up_s = std.bytes.Bytes.new()
+        let down_s = std.bytes.Bytes.new()
+        let wire_s = std.bytes.Bytes.new()
+        let srv_s = http.H2Conn.open(.Server, http.H2Config { max_body: 200_000, max_send_body: 200_000, max_send_buffered: 200_000 }, mut down_s)
+        let c_s = H2Client.start(spec.clone(), std.u64.MAX, mut up_s)
+        h2_step(mut c_s, mut down_s, mut up_s, false)?
+        c_s.send(request_fields("masp", "GET", HOST, "/eq", []), .None, [], mut up_s)
+        let got_status: u16 = 0
+        let got_headers: Vec<Header> = []
+        let got_body = std.bytes.Bytes.new()
+        let responded_s = false
+        let iters: u64 = 0
+        loop {
+            iters += 1
+            assert iters < 20_000
+            if !up_s.is_empty() {
+                let at: u64 = 0
+                while (srv_s.receive(up_s, mut at, mut down_s)?) is .Some(ev) {
+                    if ev is http.H2Event.Message { stream, .. } && !responded_s {
+                        responded_s = true
+                        srv_s.respond_head(stream, h2_head(200, [("x-size", "${body.len()}")]), body.is_empty(), mut down_s)?
+                        if !body.is_empty() { srv_s.respond_data(stream, body.view_of(), true, mut down_s)? }
+                    }
+                }
+                up_s.consume(at)
+            }
+            if !down_s.is_empty() {
+                let step = 1 + fuzz_prng(mut s) % std.num.min<u64>(down_s.len(), 512)
+                wire_s.push_bytes(down_s.view_range(0, step))
+                down_s.consume(step)
+            }
+            if got_status == 0 {
+                h2_step(mut c_s, mut wire_s, mut up_s, true)?
+                if h2_take_head(mut c_s) is .Some((st, hdrs)) {
+                    got_status = st
+                    got_headers = hdrs
+                    if h2_stream_done(c_s) {
+                        h2_finish_stream(mut c_s, mut up_s)
+                        break
+                    }
+                }
+            } else {
+                if h2_buffered_len(c_s) > 0 {
+                    let max_take: u64 = match fuzz_prng(mut s) % 5 {
+                        0 => 0
+                        1 => 1
+                        2 => 1 + fuzz_prng(mut s) % 31
+                        3 => 1 + fuzz_prng(mut s) % 1024
+                        _ => 1 + fuzz_prng(mut s) % 16384
+                    }
+                    let _ = h2_take_data(mut c_s, max_take, mut got_body, mut up_s)
+                }
+                if h2_stream_done(c_s) {
+                    h2_finish_stream(mut c_s, mut up_s)
+                    break
+                }
+                if !wire_s.is_empty() {
+                    h2_step(mut c_s, mut wire_s, mut up_s, false)?
+                }
+            }
+        }
+        assert got_status == want.status
+        assert got_headers == want.headers
+        assert std.bytes.eq(got_body, want.body)
+        assert c_s.ready()
+    }
+
+    // 2. Early h2_cancel at random points (before head, after head, mid-body) keeps connection reusable!
+    let up = std.bytes.Bytes.new()
+    let down = std.bytes.Bytes.new()
+    let srv = http.H2Conn.open(.Server, http.H2Config { max_body: 200_000, max_send_body: 200_000, max_send_buffered: 200_000 }, mut down)
+    let c = H2Client.start(spec.clone(), std.u64.MAX, mut up)
+    h2_step(mut c, mut down, mut up, false)?
+    let big_body = fuzz_body_bytes(40_000, mut s)
+    for cancel_mode in 0u64..3 {
+        c.send(request_fields("masp", "GET", HOST, "/cancel", []), .None, [], mut up)
+        let at: u64 = 0
+        let sid: u32 = 0
+        while (srv.receive(up, mut at, mut down)?) is .Some(ev) {
+            if ev is http.H2Event.Message { stream, .. } { sid = stream }
+        }
+        up.consume(at)
+        assert sid > 0
+        if cancel_mode == 0 {
+            // Cancel before any response frame arrives.
+            h2_cancel(mut c, mut up)
+        } else {
+            srv.respond_head(sid, h2_head(200, []), false, mut down)?
+            srv.respond_data(sid, big_body.view_of(), true, mut down)?
+            h2_step(mut c, mut down, mut up, true)?
+            let _ = h2_take_head(mut c)
+            if cancel_mode == 2 {
+                // Step some DATA, read a random slice, then cancel with buffered bytes still held.
+                h2_step(mut c, mut down, mut up, false)?
+                let take = 1 + fuzz_prng(mut s) % 4096
+                let sink = std.bytes.Bytes.new()
+                let _ = h2_take_data(mut c, take, mut sink, mut up)
+            }
+            h2_cancel(mut c, mut up)
+            // Drain any remaining frames belonging to the cancelled stream (they must be ignored cleanly).
+            h2_step(mut c, mut down, mut up, false)?
+        }
+        assert c.ready()
+        // Flush RST_STREAM + WINDOW_UPDATE to server.
+        let at2: u64 = 0
+        while (srv.receive(up, mut at2, mut down)?) is .Some(_) {}
+        up.consume(at2)
+        h2_step(mut c, mut down, mut up, false)?
+    }
+    // Follow-up normal request on the SAME H2Client must succeed!
+    c.send(request_fields("masp", "GET", HOST, "/ok", []), .None, [], mut up)
+    let at3: u64 = 0
+    while (srv.receive(up, mut at3, mut down)?) is .Some(ev) {
+        if ev is http.H2Event.Message { stream, .. } {
+            srv.respond(stream, http.H2Message.response(200, "still-alive"), mut down)?
+        }
+    }
+    up.consume(at3)
+    let after = c.advance(mut down, mut up)? ?? fail H2Error.TooLarge
+    assert after.status == 200 && std.bytes.eq(after.body, "still-alive") && c.ready()
+}
+
+test "StreamDecoder matches decode_body across random chunk sizes and encodings, and rejects corrupt streams" (seed: u64) {
+    let s = seed ^ 0xa0761d6478bd642f
+    if s == 0 { s = 1 }
+
+    // 1. Equivalence for gzip, zstd, deflate (zlib + raw), and stacked codings across random wire chunk sizes.
+    let enc_modes: Vec<str> = ["gzip", "zstd", "deflate-zlib", "deflate-raw", "gzip, zstd", "deflate-zlib, gzip"]
+    for _ in 0u64..8 {
+        let mode = enc_modes[fuzz_prng(mut s) % enc_modes.len()]
+        let raw_len: u64 = match fuzz_prng(mut s) % 4 {
+            0 => 0
+            1 => 1 + fuzz_prng(mut s) % 128
+            2 => 256 + fuzz_prng(mut s) % 8192
+            _ => 70_000 + fuzz_prng(mut s) % 10_000
+        }
+        let plain = fuzz_body_bytes(raw_len, mut s)
+        let (enc, wire): (str, Vec<u8>) = if mode == "gzip" {
+            ("gzip", std.compress.gzip.compress(plain.view_of()))
+        } else if mode == "zstd" {
+            ("zstd", std.compress.zstd.compress(plain.view_of()))
+        } else if mode == "deflate-zlib" {
+            ("deflate", std.compress.deflate.deflate_zlib(plain.view_of()))
+        } else if mode == "deflate-raw" {
+            ("deflate", std.compress.deflate.deflate(plain.view_of()))
+        } else if mode == "gzip, zstd" {
+            let mid = std.compress.gzip.compress(plain.view_of())
+            ("gzip, zstd", std.compress.zstd.compress(mid.view_of()))
+        } else {
+            let mid = std.compress.deflate.deflate_zlib(plain.view_of())
+            ("deflate, gzip", std.compress.gzip.compress(mid.view_of()))
+        }
+
+        let want = decode_body(enc, wire.clone(), std.u64.MAX)?
+        assert std.bytes.eq(want, plain)
+
+        let sd = new_stream_decoder(enc)
+        let got = std.bytes.Bytes.new()
+        let at: u64 = 0
+        let saw_wire = false
+        let iters: u64 = 0
+        loop {
+            iters += 1
+            assert iters < 50_000
+            let before = got.len()
+            let step = stream_decoder_pull(mut sd, at == wire.len(), saw_wire, mut got)?
+            match step {
+                .Produced => {
+                    let produced = got.len() - before
+                    assert produced > 0 && produced <= STREAM_DECODE_STEP
+                }
+                .Done => break
+                .NeedWire => {
+                    assert at < wire.len()
+                    let left = wire.len() - at
+                    let take = 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 2048)
+                    stream_decoder_feed(mut sd, wire.view_of()[at..at + take])
+                    at += take
+                    saw_wire = true
+                }
+            }
+        }
+        assert std.bytes.eq(got, want)
+    }
+
+    // 2. Hostile / corrupted compressed streams (gzip, zstd, deflate, br) never trap or loop endlessly.
+    let valid_gz = std.compress.gzip.compress("hello world streaming fuzz test payload")
+    let valid_zst = std.compress.zstd.compress("hello world streaming fuzz test payload")
+    let valid_def = std.compress.deflate.deflate_zlib("hello world streaming fuzz test payload")
+    let valid_br = std.text.from_hex(VEC_BR_MSG)?
+    for _ in 0u64..28 {
+        let pick = fuzz_prng(mut s) % 4
+        let enc = if pick == 0 { "gzip" } else if pick == 1 { "zstd" } else if pick == 2 { "deflate" } else { "br" }
+        let base: view Vec<u8> = if pick == 0 { valid_gz } else if pick == 1 { valid_zst } else if pick == 2 { valid_def } else { valid_br }
+        let bad = fuzz_mutate_bytes(base.view_of(), mut s)
+        let sd = new_stream_decoder(enc)
+        let got = std.bytes.Bytes.new()
+        let at: u64 = 0
+        let saw_wire = false
+        let failed = false
+        let iters: u64 = 0
+        while iters < 2000 {
+            iters += 1
+            match (try stream_decoder_pull(mut sd, at == bad.len(), saw_wire, mut got)) {
+                .Ok(.Produced) => ()
+                .Ok(.Done) => break
+                .Ok(.NeedWire) => {
+                    if at == bad.len() { break }
+                    let take = 1 + fuzz_prng(mut s) % std.num.min<u64>(bad.len() - at, 32)
+                    stream_decoder_feed(mut sd, bad.view_of()[at..at + take])
+                    at += take
+                    saw_wire = true
+                }
+                .Err(e) => {
+                    sd.refuse = .Some(e)
+                    failed = true
+                    break
+                }
+            }
+        }
+        if failed {
+            // Once refused, stays failed on subsequent pulls.
+            assert (try stream_decoder_pull(mut sd, true, true, mut got)).is_err()
+        }
+    }
+}
+
+/// Loopback TLS server serving one payload in random write chunks over H2 or H1 (CL or chunked),
+/// supporting multiple requests and early client closes on the same listener.
+priv fn serve_session_fuzz(
+    listener: std.os.Fd, pki: TestPki, alpn: str, payload: Vec<u8>, enc: str, chunked_h1: bool, seed: u64,
+) needs { std.sys.Net } {
+    let s = seed ^ 0x55aa55aa55aa55aa
+    if s == 0 { s = 1 }
+    let done = false
+    let accepted: u64 = 0
+    while !done && accepted < 8 {
+        let fd = std.sys.Net.accept(listener) ?? break
+        defer { std.sys.Net.close(move fd) ?? () }
+        accepted += 1
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let .Some(session) = test_accept(fd, pki, alpn, mut rx, mut tx) else { break }
+        let plain = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        if alpn == "h2" {
+            let h2 = http.H2Conn.open(.Server, http.H2Config { max_body: 1_000_000, max_send_body: 1_000_000, max_send_buffered: 1_000_000 }, mut out)
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+            let resets: Vec<(u32, u32)> = []
+            loop {
+                let .Some((stream, path)) = next_h2_request(fd, mut session, mut h2, mut rx, mut plain, mut out, mut tx, mut resets) else { break }
+                if path == "/done" {
+                    h2.respond(stream, http.H2Message.response(200, "bye"), mut out) ?? ()
+                    let _ = send_tls(fd, mut session, mut out, mut tx)
+                    done = true
+                    break
+                } else {
+                    let hdrs: Vec<(str, str)> = if enc.is_empty() { [] } else { [("content-encoding", enc.clone())] }
+                    h2.respond_head(stream, h2_head(200, hdrs), payload.is_empty(), mut out) ?? ()
+                    let _ = send_tls(fd, mut session, mut out, mut tx)
+                    let at: u64 = 0
+                    while at < payload.len() {
+                        let left = payload.len() - at
+                        let take = 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 2048)
+                        let last = at + take == payload.len()
+                        h2.respond_data(stream, payload.view_of()[at..at + take], last, mut out) ?? break
+                        if !send_tls(fd, mut session, mut out, mut tx) { break }
+                        at += take
+                    }
+                }
+            }
+        } else {
+            loop {
+                let .Some(req) = read_h1_head(fd, mut session, mut rx, mut plain, mut tx) else { break }
+                if req.starts_with("GET /done ") {
+                    out.push_str("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbye")
+                    let _ = send_tls(fd, mut session, mut out, mut tx)
+                    done = true
+                    break
+                }
+                let ce = if enc.is_empty() { "" } else { "Content-Encoding: ${enc}\r\n" }
+                if chunked_h1 {
+                    out.push_str("HTTP/1.1 200 OK\r\n${ce}Transfer-Encoding: chunked\r\n\r\n")
+                    let _ = send_tls(fd, mut session, mut out, mut tx)
+                    let wire_body = encode_h1_chunked(payload.view_of(), mut s)
+                    let at: u64 = 0
+                    while at < wire_body.len() {
+                        let left = wire_body.len() - at
+                        let take = 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 512)
+                        out.push_bytes(wire_body.view_of()[at..at + take])
+                        if !send_tls(fd, mut session, mut out, mut tx) { break }
+                        at += take
+                    }
+                } else {
+                    out.push_str("HTTP/1.1 200 OK\r\n${ce}Content-Length: ${payload.len()}\r\n\r\n")
+                    let _ = send_tls(fd, mut session, mut out, mut tx)
+                    let at: u64 = 0
+                    while at < payload.len() {
+                        let left = payload.len() - at
+                        let take = 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 512)
+                        out.push_bytes(payload.view_of()[at..at + take])
+                        if !send_tls(fd, mut session, mut out, mut tx) { break }
+                        at += take
+                    }
+                }
+            }
+        }
+        session.close_notify(mut tx)
+        std.sys.Net.send(fd, tx) ?? ()
+    }
+}
+
+priv fn run_session_fuzz_client(port: u16, pki: TestPki, want_plain: Vec<u8>, stop_reads: u64) -> bool
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let at = "https://$HOST:$port"
+    let s = Session.with_roots(SessionOptions { timeout_ms: 8000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return false
+    defer { s.close() }
+
+    // 1. Whole-body path (`Session.request`).
+    let whole = s.request(Request { url: "$at/data" }) ?? return false
+    if whole.status != 200 || !std.bytes.eq(whole.body, want_plain) { return false }
+
+    // 2. Streaming path (`Session.open` + `read` to EOF) must give identical bytes.
+    let stream = s.open(Request { url: "$at/data" }) ?? return false
+    let got = std.bytes.Bytes.new()
+    let ok = true
+    loop {
+        let more = stream.read(mut got) ?? { ok = false; break }
+        if !more { break }
+    }
+    // Reading again after EOF must cleanly return false.
+    let after_eof = stream.read(mut got) ?? true
+    stream.close(mut s)
+    if !ok || after_eof || !std.bytes.eq(got, whole.body) { return false }
+
+    // 3. Early close after `stop_reads` reads (0 = close immediately after headers, 1+ = mid-body)
+    //    must never trap or hang, and a subsequent request on the same Session must succeed.
+    let early = s.open(Request { url: "$at/data" }) ?? return false
+    let partial = std.bytes.Bytes.new()
+    for _ in 0..stop_reads {
+        let more = early.read(mut partial) ?? false
+        if !more { break }
+    }
+    early.close(mut s)
+
+    let end = s.request(Request { url: "$at/done" }) ?? return false
+    end.status == 200 && std.bytes.eq(end.body, "bye")
+}
+
+/// Serves a corrupt gzip body over H2 or H1, followed by a clean `/done` response.
+priv fn serve_corrupt_stream(listener: std.os.Fd, pki: TestPki, alpn: str) needs { std.sys.Net } {
+    let done = false
+    let accepted: u64 = 0
+    while !done && accepted < 4 {
+        let fd = std.sys.Net.accept(listener) ?? break
+        defer { std.sys.Net.close(move fd) ?? () }
+        accepted += 1
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let .Some(session) = test_accept(fd, pki, alpn, mut rx, mut tx) else { break }
+        let plain = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        if alpn == "h2" {
+            let h2 = http.H2Conn.open(.Server, http.H2Config { max_body: 100_000 }, mut out)
+            let _ = send_tls(fd, mut session, mut out, mut tx)
+            let resets: Vec<(u32, u32)> = []
+            loop {
+                let .Some((stream, path)) = next_h2_request(fd, mut session, mut h2, mut rx, mut plain, mut out, mut tx, mut resets) else { break }
+                if path == "/badgz" {
+                    h2.respond_head(stream, h2_head(200, [("content-encoding", "gzip")]), false, mut out) ?? ()
+                    h2.respond_data(stream, b"\x1f\x8b\x08\x00not-valid-gzip-data", true, mut out) ?? ()
+                    let _ = send_tls(fd, mut session, mut out, mut tx)
+                } else {
+                    h2.respond(stream, http.H2Message.response(200, "ok"), mut out) ?? ()
+                    let _ = send_tls(fd, mut session, mut out, mut tx)
+                    done = true
+                    break
+                }
+            }
+        } else {
+            loop {
+                let .Some(req) = read_h1_head(fd, mut session, mut rx, mut plain, mut tx) else { break }
+                if req.starts_with("GET /badgz ") {
+                    out.push_str("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 16\r\n\r\n")
+                    out.push_bytes(b"\x1f\x8b\x08\x00badgzipbytes")
+                    let _ = send_tls(fd, mut session, mut out, mut tx)
+                } else {
+                    out.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    let _ = send_tls(fd, mut session, mut out, mut tx)
+                    done = true
+                    break
+                }
+            }
+        }
+        session.close_notify(mut tx)
+        std.sys.Net.send(fd, tx) ?? ()
+    }
+}
+
+priv fn run_corrupt_stream_client(port: u16, pki: TestPki) -> bool
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let at = "https://$HOST:$port"
+    let s = Session.with_roots(SessionOptions { timeout_ms: 4000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return false
+    defer { s.close() }
+    let r = s.open(Request { url: "$at/badgz" }) ?? return false
+    let buf = std.bytes.Bytes.new()
+    let first: Result<bool, RequestError> = try r.read(mut buf)
+    // Once a stream fails to decode, a second read MUST also fail (stays failed).
+    let second: Result<bool, RequestError> = try r.read(mut buf)
+    r.close(mut s)
+    if !(first is .Err(.Body { error: .Broken })) || !(second is .Err(.Body { error: .Broken })) { return false }
+    let after = s.request(Request { url: "$at/done" }) ?? return false
+    after.status == 200 && std.bytes.eq(after.body, "ok")
+}
+
+test "failed ResponseStreams stay failed on subsequent reads over both HTTP/2 and HTTP/1.1" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            for alpn in ["h2", "http/1.1"] {
+                let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+                let port = std.sys.Net.local_port(ln) ?? 0
+                let (_, ok) = all { serve_corrupt_stream(ln, pki, alpn), run_corrupt_stream_client(port, pki) }
+                std.sys.Net.close(move ln) ?? ()
+                assert ok
+            }
+        }
+    }
+}
+
+test "Session.open streaming matches Session.request and survives early close on HTTP/2 and HTTP/1.1" (seed: u64) {
+    let s = seed ^ 0x3141592653589793
+    if s == 0 { s = 1 }
+    // Alternate across H2 and H1 (sized + chunked) and encodings (identity, gzip, zstd) across seeds.
+    let alpn = if (seed & 1) == 0 { "h2" } else { "http/1.1" }
+    let chunked_h1 = (seed & 2) != 0
+    let enc_idx = (seed / 2) % 3
+    let enc = if enc_idx == 0 { "" } else if enc_idx == 1 { "gzip" } else { "zstd" }
+    let raw_len: u64 = if seed % 7 == 0 { 0 } else { 64 + fuzz_prng(mut s) % 24_000 }
+    let plain = fuzz_body_bytes(raw_len, mut s)
+    let wire_payload: Vec<u8> = if enc == "gzip" {
+        std.compress.gzip.compress(plain.view_of())
+    } else if enc == "zstd" {
+        std.compress.zstd.compress(plain.view_of())
+    } else {
+        plain.clone()
+    }
+    let stop_reads = fuzz_prng(mut s) % 4
+
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+            let port = std.sys.Net.local_port(listener) ?? 0
+            let (_, ok) = all {
+                serve_session_fuzz(listener, pki, alpn, wire_payload, enc, chunked_h1, seed),
+                run_session_fuzz_client(port, pki, plain, stop_reads),
+            }
+            std.sys.Net.close(move listener) ?? ()
+            assert ok
+        }
+    }
+}

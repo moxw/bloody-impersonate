@@ -1,0 +1,214 @@
+/// The HPACK decoder (RFC 7541). `http.Hpack` has a table of 4096 bytes and no more, where Chrome
+/// and Firefox offer servers 65536, and servers do use it.
+/// Tests: h2/decode_tests.blood, h2/decode_fuzz_tests.blood.
+namespace bloody_impersonate
+
+/// The block can't be decoded, or holds more than `HEADER_LIST_MAX`. The table is out of step with
+/// the server's from here on, so the connection is over.
+@derive(Copy, Eq, Show)
+priv struct BadFields {}
+
+/// What a decoded list may add up to, as RFC 9113 §6.5.2 counts it: the most Chrome says it takes.
+/// It bounds what a few bytes that repeat one large table entry can grow to.
+priv const HEADER_LIST_MAX: u64 = 262144
+
+/// A field as sent. HPACK counts sizes in octets, so it is not text yet.
+priv struct RawField { priv name: Vec<u8>, priv value: Vec<u8> }
+
+/// A dynamic-table entry storing decoded `str` plus exact RFC 7541 §4.1 wire-octet sizes.
+/// `raw_name` / `raw_value` stay empty (0 allocs) for valid UTF-8 and keep exact bytes otherwise.
+priv struct TableEntry {
+    priv name: str
+    priv value: str
+    priv raw_name: Vec<u8>
+    priv raw_value: Vec<u8>
+    priv size: u64
+    priv name_len: u64
+}
+
+priv fn empty_table_entry() -> TableEntry {
+    TableEntry { name: "", value: "", raw_name: [], raw_value: [], size: 0, name_len: 0 }
+}
+
+priv struct HpackDecoder {
+    /// Newest last. Those before `first` are gone.
+    priv table: Vec<TableEntry>
+    priv first: u64
+    /// What the live entries hold, as §4.1 counts it.
+    priv used: u64
+    priv capacity: u64
+    /// The SETTINGS_HEADER_TABLE_SIZE this client announced: the most the server may choose.
+    priv limit: u64
+    priv huffman: HuffmanReader
+    /// Reused across Huffman strings so decoding does not allocate per field.
+    priv scratch: std.bytes.Bytes
+}
+
+priv fn hpack_decoder(limit: u64) -> HpackDecoder {
+    HpackDecoder {
+        table: [], first: 0, used: 0, capacity: std.num.min(limit, HPACK_TABLE_START), limit,
+        huffman: huffman_reader(), scratch: std.bytes.Bytes.new(),
+    }
+}
+
+/// Decodes one non-size-update entry at `at`, updating `d.table` when indexed.
+priv fn read_one_entry(mut d: HpackDecoder, src: [u8], mut at: u64, mut total: u64) -> TableEntry fails { BadFields } {
+    let tag = src[at]
+    let entry: TableEntry = if tag >= 0x80 {
+        table_entry(d, read_hpack_int(src, mut at, 7)?)?
+    } else {
+        let index = read_hpack_int(src, mut at, if tag >= 0x40 { 6 } else { 4 })?
+        let (name, raw_name, name_len): (str, Vec<u8>, u64) = if index == 0 {
+            read_hpack_str(mut d, src, mut at)?
+        } else {
+            table_name(d, index)?
+        }
+        let (value, raw_value, vlen) = read_hpack_str(mut d, src, mut at)?
+        TableEntry { name, value, raw_name, raw_value, size: name_len + vlen + 32, name_len }
+    }
+    total += entry.size
+    if total > HEADER_LIST_MAX { fail BadFields {} }
+    if tag & 0xc0 == 0x40 {
+        table_evict(mut d, entry.size)
+        // A field too big for the table leaves it empty (§4.4).
+        if entry.size <= d.capacity {
+            d.table.push(entry.clone())
+            d.used += entry.size
+        }
+    }
+    entry
+}
+
+/// Applies a dynamic table size update at `at` (§4.2).
+priv fn apply_size_update(mut d: HpackDecoder, src: [u8], mut at: u64, empty: bool, mut updates: u64) fails { BadFields } {
+    // The table's size changes only ahead of the first field, at most twice, smallest first (§4.2).
+    let size = read_hpack_int(src, mut at, 5)?
+    if size > d.limit || !empty || updates == 2 || (updates != 0 && size < d.capacity) { fail BadFields {} }
+    d.capacity = size
+    table_evict(mut d, 0)
+    updates += 1
+}
+
+/// Reads one whole field block directly into `Header` values (fast path for HTTP/2 responses).
+priv fn hpack_read_headers(mut d: HpackDecoder, src: [u8]) -> Vec<Header> fails { BadFields } {
+    let out: Vec<Header> = if src.len > 0 { Vec.with_capacity<Header>(16) } else { [] }
+    let total: u64 = 0
+    let updates: u64 = 0
+    let at: u64 = 0
+    while at < src.len {
+        if src[at] & 0xe0 == 0x20 {
+            apply_size_update(mut d, src, mut at, out.is_empty(), mut updates)?
+            continue
+        }
+        let e = read_one_entry(mut d, src, mut at, mut total)?
+        out.push(Header { name: e.name, value: e.value })
+    }
+    out
+}
+
+/// Reads one whole field block as exact wire octets.
+priv fn hpack_read(mut d: HpackDecoder, src: [u8]) -> Vec<RawField> fails { BadFields } {
+    let out: Vec<RawField> = if src.len > 0 { Vec.with_capacity<RawField>(16) } else { [] }
+    let total: u64 = 0
+    let updates: u64 = 0
+    let at: u64 = 0
+    while at < src.len {
+        if src[at] & 0xe0 == 0x20 {
+            apply_size_update(mut d, src, mut at, out.is_empty(), mut updates)?
+            continue
+        }
+        let e = read_one_entry(mut d, src, mut at, mut total)?
+        let name = if e.raw_name.is_empty() { std.bytes.of_str(e.name) } else { e.raw_name }
+        let value = if e.raw_value.is_empty() { std.bytes.of_str(e.value) } else { e.raw_value }
+        out.push(RawField { name, value })
+    }
+    out
+}
+
+/// The entry an index names (§2.3.3): the static table, then the dynamic one from its newest.
+priv fn table_entry(d: HpackDecoder, index: u64) -> TableEntry fails { BadFields } {
+    if index == 0 { fail BadFields {} }
+    if index <= HPACK_STATIC.len() {
+        let (name, value) = HPACK_STATIC[index - 1]
+        let nlen = name.len()
+        let vlen = value.len()
+        return TableEntry { name: name.clone(), value: value.clone(), raw_name: [], raw_value: [], size: nlen + vlen + 32, name_len: nlen }
+    }
+    let back = index - HPACK_STATIC.len()
+    if back > d.table.len() - d.first { fail BadFields {} }
+    d.table[d.table.len() - back].clone()
+}
+
+/// Only the name (and its wire octet length) of an indexed entry, avoiding cloning its value.
+priv fn table_name(d: HpackDecoder, index: u64) -> (str, Vec<u8>, u64) fails { BadFields } {
+    if index == 0 { fail BadFields {} }
+    if index <= HPACK_STATIC.len() {
+        let name = HPACK_STATIC[index - 1].0
+        let nlen = name.len()
+        return (name.clone(), [], nlen)
+    }
+    let back = index - HPACK_STATIC.len()
+    if back > d.table.len() - d.first { fail BadFields {} }
+    let e: view TableEntry = d.table[d.table.len() - back]
+    (e.name.clone(), e.raw_name.clone(), e.name_len)
+}
+
+/// Drops the oldest entries until `room` more bytes fit.
+priv fn table_evict(mut d: HpackDecoder, room: u64) {
+    while d.first < d.table.len() && d.used + room > d.capacity {
+        let old = std.mem.replace(mut d.table[d.first], empty_table_entry())
+        d.used -= old.size
+        d.first += 1
+    }
+    // Moving the live entries down only now and then keeps each eviction cheap.
+    if d.first > 64 && d.first > d.table.len() / 2 {
+        let live = d.table.len() - d.first
+        let next: Vec<TableEntry> = Vec.with_capacity<TableEntry>(live)
+        for i in d.first..d.table.len() {
+            next.push(std.mem.replace(mut d.table[i], empty_table_entry()))
+        }
+        d.table = move next
+        d.first = 0
+    }
+}
+
+/// An integer in the low `width` bits of the byte at `at`, and on from there (§5.1).
+priv fn read_hpack_int(src: [u8], mut at: u64, width: u64) -> u64 fails { BadFields } requires at < src.len && width >= 1 && width <= 8 {
+    let most: u64 = (1 << width) - 1
+    let n = src[at].to_u64() & most
+    at += 1
+    if n < most { return n }
+    // Four more bytes say up to 2^28, far past any size or index taken here.
+    for i in 0u64..4 {
+        if at >= src.len { fail BadFields {} }
+        let b = src[at].to_u64()
+        at += 1
+        n += (b & 127) << (7 * i)
+        if b < 128 { return n }
+    }
+    fail BadFields {}
+}
+
+priv fn decode_octets(raw: [u8]) -> (str, Vec<u8>, u64) {
+    let parsed: Option<str> = try std.text.from_utf8_slice(raw)
+    if parsed is .Some(s) { return (s, [], raw.len) }
+    let out: str = ""
+    for b in raw { std.text.push_scalar(mut out, b.to_u32()) }
+    (out, std.slice.to_vec(raw), raw.len)
+}
+
+priv fn read_hpack_str(mut d: HpackDecoder, src: [u8], mut at: u64) -> (str, Vec<u8>, u64) fails { BadFields } {
+    if at >= src.len { fail BadFields {} }
+    let coded = src[at] >= 0x80
+    let len = read_hpack_int(src, mut at, 7)?
+    if len > src.len - at { fail BadFields {} }
+    let raw = src[at..at + len]
+    at += len
+    if coded {
+        d.scratch.clear()
+        read_huffman_into(d.huffman, raw, mut d.scratch)?
+        decode_octets(d.scratch.view_of())
+    } else {
+        decode_octets(raw)
+    }
+}

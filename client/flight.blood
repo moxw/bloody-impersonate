@@ -1,0 +1,382 @@
+/// Reads the server's handshake messages (RFC 8446 §4) against what the hello offered. Nothing here
+/// holds keys or touches a socket.
+/// Tests: client/tls_tests.blood.
+namespace bloody_impersonate
+
+priv const HS_SERVER_HELLO: u8 = 2
+priv const HS_NEW_SESSION_TICKET: u8 = 4
+priv const HS_ENCRYPTED_EXTENSIONS: u8 = 8
+priv const HS_CERTIFICATE: u8 = 11
+priv const HS_CERTIFICATE_REQUEST: u8 = 13
+priv const HS_CERTIFICATE_VERIFY: u8 = 15
+priv const HS_FINISHED: u8 = 20
+priv const HS_KEY_UPDATE: u8 = 24
+/// CompressedCertificate (RFC 8879 §4).
+priv const HS_COMPRESSED_CERTIFICATE: u8 = 25
+priv const HS_MESSAGE_HASH: u8 = 254
+
+/// The most a Certificate may inflate to: `tls.handshake_ready`'s limit for a plain one.
+priv const CERTIFICATE_MAX: u64 = 65536
+/// The most certificates taken from one server.
+priv const CHAIN_MAX: u64 = 16
+
+priv const SIG_ECDSA_P521_SHA512: u16 = 0x0603
+
+/// Something the hello offers, as browsers do, that this package cannot finish yet.
+@derive(Copy, Eq, Show)
+pub enum Unsupported {
+    /// The server chose a TLS version below 1.2 that the hello offered.
+    Version { version: u16 }
+    /// The server chose an offered cipher suite this package does not implement.
+    Suite { suite: u16 }
+    /// The server asked for a share or curve there is no key exchange for.
+    Group { group: u16 }
+    /// The server signed with an offered scheme this package does not verify.
+    SignatureScheme { scheme: u16 }
+}
+
+/// A ServerHello or HelloRetryRequest that parsed and answers what was offered.
+priv struct ServerHelloParts {
+    priv suite: tls.CipherSuite
+    priv retry: bool
+    /// The body of key_share.
+    priv key_share: Option<WireReader>
+    /// The body of cookie, in a retry.
+    priv cookie: Option<WireReader>
+    /// The body of pre_shared_key, in a non-retry ServerHello.
+    priv pre_shared_key: Option<WireReader>
+}
+
+/// A parsed NewSessionTicket message (RFC 8446 §4.6.1).
+@derive(Copy)
+priv struct NewSessionTicketParts {
+    priv lifetime: u32
+    priv age_add: u32
+    priv nonce: WireReader
+    priv ticket: WireReader
+}
+
+priv fn broken(rule: tls.Rule) -> tls.RuleBroken { tls.RuleBroken { rule } }
+
+/// Whether the hello carried this extension.
+priv fn spec_offers(spec: HelloSpec, code: u16) -> bool {
+    for e in spec.extensions { if e.code() == code { return true } }
+    false
+}
+
+priv fn spec_offers_scheme(spec: HelloSpec, scheme: u16) -> bool {
+    for e in spec.extensions { if e is .SignatureAlgorithms { schemes } { return schemes.contains(scheme) && !is_grease(scheme) } }
+    false
+}
+
+priv fn spec_offers_dc_scheme(spec: HelloSpec, scheme: u16) -> bool {
+    for e in spec.extensions { if e is .DelegatedCredentials { schemes } { return schemes.contains(scheme) && !is_grease(scheme) } }
+    false
+}
+
+priv fn spec_offers_group(spec: HelloSpec, group: u16) -> bool {
+    for e in spec.extensions { if e is .SupportedGroups { groups } { return groups.contains(group) && !is_grease(group) } }
+    false
+}
+
+priv fn spec_offers_compression(spec: HelloSpec, algorithm: u16) -> bool {
+    for e in spec.extensions { if e is .CompressCertificate { algorithms } { return algorithms.contains(algorithm) } }
+    false
+}
+
+priv fn spec_offers_settings(spec: HelloSpec, protocol: str) -> bool {
+    for e in spec.extensions { if e is .ApplicationSettings { protocols, .. } { return protocols.contains(protocol) } }
+    false
+}
+
+priv fn wire_len(r: WireReader) -> u64 { r.end - r.at }
+
+/// Keeps an extension's body, refusing the extension a second time (§4.2).
+priv fn keep_once(mut slot: Option<WireReader>, body: WireReader) fails { tls.RuleBroken } {
+    if slot is .Some(_) { fail broken(.IllegalParameter) }
+    slot = .Some(body)
+}
+
+/// Reads `msg`, a whole ServerHello or HelloRetryRequest, against the hello `spec` wrote.
+/// Answers `None` when `supported_versions` is absent (TLS 1.2 or below).
+priv fn read_server_hello(msg: [u8], spec: HelloSpec, session_id: [u8; 32]) -> Option<ServerHelloParts> fails { BadHello, tls.RuleBroken } {
+    let r = WireReader { at: 4, end: msg.len }
+    let version = wire_u16(mut r, msg)?
+    let random = wire_take(mut r, 32)?
+    let echo = wire_vec(mut r, msg, 1)?
+    let suite = wire_u16(mut r, msg)?
+    let compression = wire_u8(mut r, msg)?
+    // TLS 1.2 may leave the whole extension block out.
+    let exts = if r.at == r.end { r } else { wire_vec(mut r, msg, 2)? }
+    wire_done(r)?
+    // §4.1.3: a retry is a ServerHello whose random is this hash.
+    let retry = std.bytes.eq(msg[random..random + 32], std.crypto.sha256("HelloRetryRequest"))
+    let versions: Option<WireReader> = .None
+    let key_share: Option<WireReader> = .None
+    let cookie: Option<WireReader> = .None
+    let ech: Option<WireReader> = .None
+    let pre_shared_key: Option<WireReader> = .None
+    let foreign = false
+    while exts.at < exts.end {
+        let code = wire_u16(mut exts, msg)?
+        let body = wire_vec(mut exts, msg, 2)?
+        if code == EXT_SUPPORTED_VERSIONS {
+            keep_once(mut versions, body)?
+        } else if code == EXT_KEY_SHARE {
+            keep_once(mut key_share, body)?
+        } else if code == EXT_COOKIE && retry {
+            keep_once(mut cookie, body)?
+        } else if code == EXT_PRE_SHARED_KEY && !retry {
+            keep_once(mut pre_shared_key, body)?
+        } else if code == EXT_ECH && retry && spec_offers(spec, EXT_ECH) {
+            // A server may answer GREASE ECH with GREASE of its own in a retry (RFC 9849 §7.1).
+            keep_once(mut ech, body)?
+            if wire_len(body) != 8 { fail broken(.Decode) }
+        } else {
+            foreign = true
+        }
+    }
+    let chosen = versions ?? return .None
+    if foreign { fail broken(.UnsupportedExtension) }
+    if wire_len(chosen) != 2 { fail broken(.Decode) }
+    let ok = std.bytes.load_u16_be(msg, chosen.at) == TLS_1_3 && version == TLS_1_2 && compression == 0
+        && std.bytes.eq(msg[echo.at..echo.end], session_id) && spec.cipher_suites.contains(suite)
+    if !ok { fail broken(.IllegalParameter) }
+    .Some(ServerHelloParts { suite: tls.CipherSuite.from_code(suite) ?? fail broken(.IllegalParameter), retry, key_share, cookie, pre_shared_key })
+}
+
+/// What EncryptedExtensions settled.
+priv struct Negotiated {
+    priv alpn: Option<str>
+    /// The server's ALPS settings, and so whether the client owes it its own.
+    priv alps: Option<Vec<u8>>
+    /// The code point ALPS was offered under.
+    priv alps_code: u16
+    /// The most plaintext the server takes in one record.
+    priv record_max: u64
+}
+
+/// Reads EncryptedExtensions against the hello `spec` wrote for `name`.
+priv fn read_encrypted_extensions(msg: [u8], spec: HelloSpec, name: tls.ServerName) -> Negotiated fails { BadHello, tls.RuleBroken } {
+    let out = Negotiated { alpn: .None, alps: .None, alps_code: 0, record_max: 16384 }
+    let r = WireReader { at: 4, end: msg.len }
+    let exts = wire_vec(mut r, msg, 2)?
+    wire_done(r)?
+    let seen: Vec<u16> = []
+    while exts.at < exts.end {
+        let code = wire_u16(mut exts, msg)?
+        let body = wire_vec(mut exts, msg, 2)?
+        if !spec_offers(spec, code) { fail broken(.UnsupportedExtension) }
+        if seen.contains(code) { fail broken(.IllegalParameter) }
+        seen.push(code)
+        if code == EXT_ALPN {
+            out.alpn = .Some(read_alpn(msg, body, spec)?)
+        } else if code == EXT_ALPS_OLD || code == EXT_ALPS_NEW {
+            out.alps = .Some(std.slice.to_vec(msg[body.at..body.end]))
+            out.alps_code = code
+        } else if code == EXT_RECORD_SIZE_LIMIT {
+            // RFC 8449 §4: counts the content type byte, and is at least 64.
+            let limit = wire_u16(mut body, msg)?.to_u64()
+            wire_done(body)?
+            if limit < 64 { fail broken(.IllegalParameter) }
+            out.record_max = std.num.min(16384, limit - 1)
+        } else if code == EXT_SERVER_NAME {
+            // An empty nod (RFC 6066 §3). An address has no name to nod to: none was sent.
+            if !(name is .Dns { .. }) { fail broken(.UnsupportedExtension) }
+            wire_done(body)?
+        } else if !(code == EXT_SUPPORTED_GROUPS || code == EXT_ECH || code == EXT_TRUST_ANCHORS) {
+            // Offered, but its answer belongs in another message (§4.2).
+            fail broken(.IllegalParameter)
+        }
+    }
+    // ALPS holds settings for the protocol chosen, if they were offered for it.
+    if out.alps is .Some(_) && !spec_offers_settings(spec, out.alpn ?? "") { fail broken(.IllegalParameter) }
+    out
+}
+
+/// The one protocol the server chose, which must be one that was offered (RFC 7301 §3.1).
+priv fn read_alpn(msg: [u8], body: WireReader, spec: HelloSpec) -> str fails { BadHello, tls.RuleBroken } {
+    let r = body
+    let list = wire_vec(mut r, msg, 2)?
+    wire_done(r)?
+    let one = wire_vec(mut list, msg, 1)?
+    wire_done(list)?
+    for e in spec.extensions {
+        if e is .Alpn { protocols } {
+            for p in protocols { if std.bytes.eq(p, msg[one.at..one.end]) { return p.clone() } }
+        }
+    }
+    fail broken(.IllegalParameter)
+}
+
+/// Reads a CertificateRequest (§4.3.2). The answer is always that there is no certificate.
+priv fn read_certificate_request(msg: [u8]) fails { BadHello, tls.RuleBroken } {
+    let r = WireReader { at: 4, end: msg.len }
+    // Only one sent after the handshake has a context.
+    if wire_len(wire_vec(mut r, msg, 1)?) != 0 { fail broken(.IllegalParameter) }
+    let exts = wire_vec(mut r, msg, 2)?
+    wire_done(r)?
+    let seen: Vec<u16> = []
+    while exts.at < exts.end {
+        let code = wire_u16(mut exts, msg)?
+        let _ = wire_vec(mut exts, msg, 2)?
+        if seen.contains(code) { fail broken(.IllegalParameter) }
+        seen.push(code)
+    }
+    if !seen.contains(EXT_SIGNATURE_ALGORITHMS) { fail broken(.MissingExtension) }
+}
+
+/// The Certificate message inside a CompressedCertificate (RFC 8879 §4), without its header.
+priv fn read_compressed_certificate(msg: [u8], spec: HelloSpec) -> Vec<u8> fails { BadHello, tls.RuleBroken } {
+    if !spec_offers(spec, EXT_COMPRESS_CERTIFICATE) { fail broken(.UnexpectedMessage) }
+    let r = WireReader { at: 4, end: msg.len }
+    let algorithm = wire_u16(mut r, msg)?
+    let size = std.bytes.load_u24_be(msg, wire_take(mut r, 3)?).to_u64()
+    let packed = wire_vec(mut r, msg, 3)?
+    wire_done(r)?
+    if !spec_offers_compression(spec, algorithm) { fail broken(.IllegalParameter) }
+    if size > CERTIFICATE_MAX { fail broken(.ChainTooLarge) }
+    let input: [u8] = msg[packed.at..packed.end]
+    // One byte of room past the promised size shows a stream that is longer.
+    let out: Vec<u8> = if algorithm == CERT_BROTLI {
+        brotli.decompress(input, size + 1) ?? fail broken(.Decode)
+    } else if algorithm == CERT_ZLIB {
+        std.compress.deflate.inflate_zlib(input, std.compress.deflate.Options { max_out: size + 1 }) ?? fail broken(.Decode)
+    } else if algorithm == CERT_ZSTD {
+        std.compress.zstd.decompress(input, size + 1) ?? fail broken(.Decode)
+    } else {
+        fail broken(.IllegalParameter)
+    }
+    if out.len() != size { fail broken(.IllegalParameter) }
+    out
+}
+
+/// What `read_certificate` verified: the leaf DER and any verified delegated credential.
+priv struct VerifiedCert {
+    priv leaf: Vec<u8>
+    priv delegated: Option<DelegatedKey>
+}
+
+/// Verifies the chain in `body`, a Certificate message without its header, and answers the leaf
+/// plus any verified delegated credential (RFC 9345).
+priv fn read_certificate(body: [u8], spec: HelloSpec, name: tls.ServerName, roots: tls.TrustStore, now: std.time.Timestamp) -> VerifiedCert
+    fails { BadHello, tls.RuleBroken, tls.CertRejected, Unsupported, DelegatedRejected } {
+    let r = WireReader { at: 0, end: body.len }
+    // Only a certificate asked for after the handshake has a context (§4.4.2).
+    if wire_len(wire_vec(mut r, body, 1)?) != 0 { fail broken(.IllegalParameter) }
+    let list = wire_vec(mut r, body, 3)?
+    wire_done(r)?
+    let certs: Vec<std.bytes.Span> = []
+    let dc_span: Option<std.bytes.Span> = .None
+    while list.at < list.end {
+        let cert = wire_vec(mut list, body, 3)?
+        if wire_len(cert) == 0 { fail broken(.Decode) }
+        if certs.len() == CHAIN_MAX { fail broken(.ChainTooLarge) }
+        let is_leaf = certs.is_empty()
+        certs.push(std.bytes.Span { off: cert.at.to_u32(), len: wire_len(cert).to_u32() })
+        let exts = wire_vec(mut list, body, 2)?
+        let seen: Vec<u16> = []
+        while exts.at < exts.end {
+            let code = wire_u16(mut exts, body)?
+            let ext_body = wire_vec(mut exts, body, 2)?
+            if !spec_offers(spec, code) {
+                if code == EXT_DELEGATED_CREDENTIALS { fail bad_dc(.NotOffered) }
+                fail broken(.UnsupportedExtension)
+            }
+            if seen.contains(code) {
+                if code == EXT_DELEGATED_CREDENTIALS { fail bad_dc(.Duplicate) }
+                fail broken(.IllegalParameter)
+            }
+            seen.push(code)
+            if code == EXT_DELEGATED_CREDENTIALS {
+                if !is_leaf { fail bad_dc(.NotOnLeaf) }
+                dc_span = .Some(std.bytes.Span { off: ext_body.at.to_u32(), len: wire_len(ext_body).to_u32() })
+            } else if !(code == EXT_STATUS_REQUEST || code == EXT_SCT || code == EXT_TRUST_ANCHORS) {
+                // OCSP and SCTs are asked for because browsers ask, and are not judged.
+                fail broken(.IllegalParameter)
+            }
+        }
+    }
+    if certs.is_empty() { fail broken(.Decode) }
+    let _ = tls.verify_server_chain(roots, body, certs, name, now)?
+    let end = certs[0].off.to_u64() + certs[0].len.to_u64()
+    let leaf = std.slice.to_vec(body[certs[0].off.to_u64()..end])
+    let delegated: Option<DelegatedKey> = if dc_span is .Some(sp) {
+        let dc_bytes = body[sp.off.to_u64()..sp.off.to_u64() + sp.len.to_u64()]
+        .Some(verify_delegated_credential(dc_bytes, leaf, spec, now)?)
+    } else {
+        .None
+    }
+    VerifiedCert { leaf, delegated }
+}
+
+/// Checks CertificateVerify: the leaf's key — or its verified delegated credential's key
+/// (RFC 9345 §4.1.3) — signed `messages`, everything before it (§4.4.3).
+priv fn read_certificate_verify(msg: [u8], spec: HelloSpec, leaf: [u8], delegated: Option<DelegatedKey>, hash: tls.HashAlg, messages: [u8])
+    fails { BadHello, tls.RuleBroken, tls.CertRejected, Unsupported, DelegatedRejected } requires hash.len() <= 48 {
+    let r = WireReader { at: 4, end: msg.len }
+    let code = wire_u16(mut r, msg)?
+    let sig = wire_vec(mut r, msg, 2)?
+    wire_done(r)?
+    let scheme: tls.SigScheme = if delegated is .Some(dc) {
+        if code != dc.scheme { fail bad_dc(.VerifySchemeMismatch) }
+        tls.SigScheme.from_code(code) ?? fail broken(.BadSignatureScheme)
+    } else {
+        if !spec_offers_scheme(spec, code) { fail broken(.BadSignatureScheme) }
+        if code == SIG_ECDSA_P521_SHA512 { fail Unsupported.SignatureScheme { scheme: code } }
+        tls.SigScheme.from_code(code) ?? fail broken(.BadSignatureScheme)
+    }
+    let digest: [u8; 48] = [0; 48]
+    tls.hash_into(hash, messages, mut digest[0..hash.len()])
+    let signed = std.bytes.Bytes.new()
+    for _ in 0u64..64 { signed.push_byte(0x20) }
+    signed.push_str("TLS 1.3, server CertificateVerify")
+    signed.push_byte(0)
+    signed.push_bytes(digest[0..hash.len()])
+    if delegated is .Some(dc) {
+        try { tls.verify_signature(scheme.alg(), dc.key, dc.spki, signed, msg[sig.at..sig.end])? } catch { tls.BadSignature { .. } => fail broken(.BadCertificateVerify) }
+    } else {
+        let key = tls.Cert.parse(leaf)?.key
+        if !scheme.takes(key) { fail broken(.BadSignatureScheme) }
+        try { tls.verify_signature(scheme.alg(), key, leaf, signed, msg[sig.at..sig.end])? } catch { tls.BadSignature { .. } => fail broken(.BadCertificateVerify) }
+    }
+}
+
+/// Whether `code` is a known extension that may not appear in NewSessionTicket (§4.2, §4.6.1).
+priv fn is_non_ticket_ext(code: u16) -> bool {
+    code == EXT_SERVER_NAME || code == EXT_STATUS_REQUEST || code == EXT_SUPPORTED_GROUPS
+        || code == EXT_EC_POINT_FORMATS || code == EXT_SIGNATURE_ALGORITHMS || code == EXT_ALPN
+        || code == EXT_SCT || code == EXT_PADDING || code == EXT_EXTENDED_MASTER_SECRET
+        || code == EXT_COMPRESS_CERTIFICATE || code == EXT_RECORD_SIZE_LIMIT
+        || code == EXT_DELEGATED_CREDENTIALS || code == EXT_SESSION_TICKET
+        || code == EXT_PRE_SHARED_KEY || code == EXT_SUPPORTED_VERSIONS || code == EXT_COOKIE
+        || code == EXT_PSK_MODES || code == EXT_KEY_SHARE || code == EXT_TRUST_ANCHORS
+        || code == EXT_ECH || code == EXT_ALPS_OLD || code == EXT_ALPS_NEW
+        || code == EXT_RENEGOTIATION_INFO || (code >= 47 && code <= 50)
+}
+
+/// Parses and checks a NewSessionTicket message (§4.6.1). Unrecognized extensions are ignored;
+/// `early_data` must hold a uint32 (§4.2.10); duplicates and known wrong-message extensions fail.
+priv fn read_new_session_ticket(msg: [u8]) -> NewSessionTicketParts fails { BadHello, tls.RuleBroken } {
+    let r = WireReader { at: 4, end: msg.len }
+    let lifetime = wire_u32(mut r, msg)?
+    let age_add = wire_u32(mut r, msg)?
+    let nonce = wire_vec(mut r, msg, 1)?
+    let ticket = wire_vec(mut r, msg, 2)?
+    if wire_len(ticket) == 0 { fail broken(.Decode) }
+    let exts = wire_vec(mut r, msg, 2)?
+    wire_done(r)?
+    let seen: Vec<u16> = []
+    while exts.at < exts.end {
+        let code = wire_u16(mut exts, msg)?
+        let body = wire_vec(mut exts, msg, 2)?
+        if seen.contains(code) { fail broken(.IllegalParameter) }
+        seen.push(code)
+        if code == EXT_EARLY_DATA {
+            if wire_len(body) != 4 { fail broken(.Decode) }
+        } else if is_non_ticket_ext(code) {
+            fail broken(.IllegalParameter)
+        }
+    }
+    NewSessionTicketParts { lifetime, age_add, nonce, ticket }
+}

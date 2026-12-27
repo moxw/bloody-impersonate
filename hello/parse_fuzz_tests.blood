@@ -1,0 +1,135 @@
+/// Structure-aware fuzz and property tests for ClientHello parsing and JA3/JA4 fingerprinting.
+/// Tests: hello/parse.blood, hello/fingerprint.blood.
+namespace bloody_impersonate
+
+@overflow(wrap)
+priv fn fuzz_prng(mut state: u64) -> u64 {
+    let x = state
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    state = x
+    x * 2685821657736338717u64
+}
+
+priv fn fuzz_mutate_bytes(src: [u8], mut s: u64) -> Vec<u8> {
+    let mode = fuzz_prng(mut s) % 7
+    if src.len == 0 || mode == 0 {
+        // Pure random bytes (up to 512).
+        let n = fuzz_prng(mut s) % 513
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0..n { out.push((fuzz_prng(mut s) & 255).to_u8()) }
+        out
+    } else if mode == 1 {
+        // Truncate at an arbitrary byte.
+        let keep = fuzz_prng(mut s) % src.len
+        std.slice.to_vec(src[0..keep])
+    } else if mode == 2 {
+        // Flip 1..8 random bytes.
+        let out = std.slice.to_vec(src)
+        let flips = 1 + fuzz_prng(mut s) % 8
+        for _ in 0..flips {
+            let at = fuzz_prng(mut s) % out.len()
+            out[at] = out[at] ^ (1 + fuzz_prng(mut s) % 255).to_u8()
+        }
+        out
+    } else if mode == 3 {
+        // Append trailing bytes.
+        let out = std.slice.to_vec(src)
+        let extra = 1 + fuzz_prng(mut s) % 32
+        for _ in 0..extra { out.push((fuzz_prng(mut s) & 255).to_u8()) }
+        out
+    } else if mode == 4 {
+        // Delete a slice from the middle.
+        let from = fuzz_prng(mut s) % src.len
+        let to = from + 1 + fuzz_prng(mut s) % (src.len - from)
+        let out = std.slice.to_vec(src[0..from])
+        out.push_bytes(src[to..src.len])
+        out
+    } else if mode == 5 {
+        // Duplicate a slice.
+        let from = fuzz_prng(mut s) % src.len
+        let to = from + 1 + fuzz_prng(mut s) % std.num.min<u64>(src.len - from, 64)
+        let out = std.slice.to_vec(src[0..to])
+        out.push_bytes(src[from..src.len])
+        out
+    } else {
+        // Splice a 2-byte length field to an extreme value (0, 1, 0xfffe, 0xffff).
+        let out = std.slice.to_vec(src)
+        if out.len() >= 2 {
+            let at = fuzz_prng(mut s) % (out.len() - 1)
+            let v: u16 = match fuzz_prng(mut s) % 5 {
+                0 => 0
+                1 => 1
+                2 => 0x7fff
+                3 => 0xfffe
+                _ => 0xffff
+            }
+            out[at] = (v >> 8).to_u8()
+            out[at + 1] = (v & 255).to_u8()
+        }
+        out
+    }
+}
+
+/// Exercise every accessor and fingerprint method on a parsed ClientHello without trapping.
+priv fn exercise_parsed_hello(h: ClientHello) {
+    let _ = try h.groups()
+    let _ = try h.signature_schemes()
+    let _ = try h.versions()
+    let _ = try h.key_shares()
+    let _ = try h.server_name()
+    let _ = try h.alpn()
+    let _ = try h.point_formats()
+    let _ = try h.ja3_text()
+    let _ = try h.ja3n_text()
+    let _ = try h.ja3()
+    let _ = try h.ja3n()
+    let _ = try h.ja4()
+    let _ = try h.ja4_raw()
+}
+
+test "ClientHello.parse and JA3/JA4 never trap on mutated or random hellos" (seed: u64) {
+    let s = seed ^ 0x9e3779b97f4a7c15
+    if s == 0 { s = 1 }
+    let bases: Vec<Vec<u8>> = [
+        capture(CAPTURE_FIREFOX_161)?
+        capture(CAPTURE_BRAVE_158_A)?
+    ]
+    for p in PROFILES {
+        let raw = std.bytes.Bytes.new()
+        p.hello().write_into(HOST, test_seed(seed), mut raw)?
+        bases.push(raw.into_vec())
+    }
+    for _ in 0u64..40 {
+        let base: view Vec<u8> = bases[fuzz_prng(mut s) % bases.len()]
+        let input = fuzz_mutate_bytes(base.view_of(), mut s)
+        if (try ClientHello.parse(input)) is .Ok(h) {
+            exercise_parsed_hello(h)
+        }
+    }
+    assert true
+}
+
+test "ClientHello.parse preserves JA4 across arbitrary TLS record splits" (seed: u64) {
+    let s = seed ^ 0x517cc1b727220a95
+    if s == 0 { s = 1 }
+    let p = PROFILES[fuzz_prng(mut s) % PROFILES.len()]
+    let msg = std.bytes.Bytes.new()
+    p.hello().write_into(HOST, test_seed(seed), mut msg)?
+    let want = ClientHello.parse(msg)?.ja4()?
+    // Split message across 1..8 non-empty TLS handshake records.
+    let framed = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < msg.len() {
+        let left = msg.len() - at
+        let take = if left <= 1 { left } else { 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 300) }
+        framed.push_bytes(b"\x16\x03\x01")
+        framed.push_u16_be(take.to_u16())
+        framed.push_bytes(msg.view_range(at, at + take))
+        at += take
+    }
+    let got = ClientHello.parse(framed)?
+    assert got.ja4()? == want
+    assert got.record_version == .Some(0x0301)
+}

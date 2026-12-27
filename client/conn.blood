@@ -1,0 +1,314 @@
+/// One TLS connection over TCP: the only file here that touches a socket.
+/// Tests: client/conn_tests.blood.
+namespace bloody_impersonate
+
+/// Why a connection could not be made or used.
+@derive(Eq, Show)
+pub enum ConnError {
+    Dns { error: std.sys.DnsError }
+    Io { error: std.sys.IoError }
+    Proxy { error: ProxyError }
+    Tls { error: TlsError }
+    /// The operating system gave no random bytes.
+    NoRandom
+    TimedOut
+    /// The server hung up without close_notify: what came may not be all of it.
+    CutShort
+}
+
+/// The most taken from the socket at once.
+priv const READ_SIZE: u64 = 65536
+priv const NS_PER_MS: u64 = 1_000_000
+
+/// An open connection. `close` it.
+pub struct Conn {
+    priv fd: std.os.Fd
+    priv poller: std.sys.Poller
+    priv tls: TlsClient
+    priv rx: std.bytes.Bytes
+    priv tx: std.bytes.Bytes
+    /// Application data that arrived and no `read` has taken.
+    priv plain: std.bytes.Bytes
+    /// Reused across `Poll.wait` calls.
+    priv events: Vec<std.sys.PollEvent>
+    /// Empty trust store reused after the handshake.
+    priv empty_roots: tls.TrustStore
+    priv peer_closed: bool
+}
+
+/// The time `ms` from now, as `Conn` counts deadlines.
+pub fn deadline_in(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * NS_PER_MS }
+
+priv fn left_until(deadline: u64) -> u64 needs { std.sys.Clock } fails { ConnError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail .TimedOut }
+    deadline - now
+}
+
+/// Dials the first of the host's addresses that answers. Each gets an even part of the time left.
+priv fn dial(host: str, port: u16, deadline: u64) -> std.os.Fd needs { std.sys.Dns, std.sys.Net, std.sys.Clock } fails { ConnError } {
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    let names = try { std.sys.Dns.resolve(bare)? } catch { error => fail .Dns { error } }
+    let addrs = std.sys.SocketAddr.from_dns(names, port) ?? fail .Dns { error: .NotFound { host: bare } }
+    let last: ConnError = .Dns { error: .NotFound { host: bare } }
+    for i in 0u64..addrs.len() {
+        let ns = left_until(deadline)? / (addrs.len() - i)
+        let wait = std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() }
+        try {
+            return std.sys.Net.connect(addrs[i], .Some(wait))?
+        } catch {
+            error => last = if error.kind is .TimedOut { ConnError.TimedOut } else { ConnError.Io { error } }
+        }
+    }
+    fail last
+}
+
+/// What a connection may use besides its server.
+pub struct ConnOptions {
+    /// Goes between, and learns the server's name but nothing sent to it.
+    pub proxy: Option<Proxy> = .None
+    /// What an HTTP proxy is told the client is. Empty says nothing.
+    pub user_agent: str = ""
+    /// Offered to resume an earlier connection, if it still fits.
+    pub ticket: Option<Ticket> = .None
+}
+
+/// Connects to `host` and finishes a handshake that opens with `spec`, all before `deadline`.
+pub fn Conn.open(move spec: HelloSpec, host: str, port: u16, roots: tls.TrustStore, move options: ConnOptions, deadline: u64) -> Conn
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ConnError } {
+    let ConnOptions { proxy, user_agent, ticket: offered } = options
+    errdefer { wipe_opt_ticket(mut offered) }
+    let random = std.sys.Random.bytes(32) ?? fail .NoRandom
+    // Every key of the connection comes from these.
+    defer { std.mem.volatile_zero(mut random) }
+    let tx = std.bytes.Bytes.new()
+    let (fd, poller) = if proxy is .Some(p) {
+        dial_via_proxy(p, host, port, user_agent, deadline)?
+    } else {
+        let fd = dial(host, port, deadline)?
+        let poller = try { watch(fd)? } catch {
+            error => {
+                std.sys.Net.close(move fd) ?? ()
+                fail .Io { error }
+            }
+        }
+        (fd, poller)
+    }
+    let client = try {
+        match move std.mem.replace(mut offered, .None) {
+            .Some(t) => TlsClient.resume(move spec, host, tls.array32(random), move t, roots, std.sys.Clock.wall(), mut tx)?
+            .None => TlsClient.start(move spec, host, tls.array32(random), mut tx)?
+        }
+    } catch {
+        error => {
+            std.sys.Poll.close(mut poller) ?? ()
+            std.sys.Net.close(move fd) ?? ()
+            fail .Tls { error: .Hello { error } }
+        }
+    }
+    let c = Conn {
+        fd, poller, tls: client, rx: std.bytes.Bytes.new(), tx, plain: std.bytes.Bytes.new(),
+        events: Vec.with_capacity<std.sys.PollEvent>(4), empty_roots: tls.TrustStore.new(), peer_closed: false,
+    }
+    try {
+        c.flush(deadline)?
+        while c.advance(roots)? is .Handshaking {
+            c.flush(deadline)?
+            c.fill(deadline)?
+        }
+        c.flush(deadline)?
+    } catch {
+        error => {
+            c.close()
+            fail error
+        }
+    }
+    c
+}
+
+priv fn watch(fd: std.os.Fd) -> std.sys.Poller needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let p = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    p
+}
+
+/// The protocol the server chose from ALPN.
+pub fn Conn.alpn(c: Conn) -> Option<str> { c.tls.alpn() }
+
+/// Whether this connection resumed from a session ticket.
+pub fn Conn.resumed(c: Conn) -> bool { c.tls.resumed() }
+
+/// Drains the NewSessionTickets received after the handshake (at most the newest two).
+pub fn Conn.take_tickets(mut c: Conn) -> Vec<Ticket> { c.tls.take_tickets() }
+
+/// The HTTP/2 frames the server sent through ALPS, else none.
+pub fn Conn.peer_settings(c: Conn) -> Option<Vec<u8>> { c.tls.peer_settings() }
+
+/// Moves what arrived through TLS into `dst`. When that fails, the alert it leaves is sent if it can be.
+priv fn Conn.advance_into(mut c: Conn, roots: tls.TrustStore, mut dst: std.bytes.Bytes) -> TlsStatus needs { std.sys.Net, std.sys.Clock } fails { ConnError } {
+    try {
+        let status = c.tls.advance(roots, std.sys.Clock.wall(), mut c.rx, mut dst, mut c.tx)?
+        if status is .PeerClosed { c.peer_closed = true }
+        status
+    } catch {
+        error => {
+            let _ = std.sys.Net.send_from(c.fd, c.tx, 0) ?? 0
+            c.tx.clear()
+            fail .Tls { error }
+        }
+    }
+}
+
+/// Moves what arrived through TLS into `c.plain`.
+priv fn Conn.advance(mut c: Conn, roots: tls.TrustStore) -> TlsStatus needs { std.sys.Net, std.sys.Clock } fails { ConnError } {
+    let plain = std.mem.replace(mut c.plain, std.bytes.Bytes.new())
+    defer { c.plain = move plain }
+    c.advance_into(roots, mut plain)?
+}
+
+/// Waits until `fd` can be read, or written when `write` is set, reusing `events`.
+priv fn wait_fd_with(
+    fd: std.os.Fd, mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, write: bool, deadline: u64,
+) needs { std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    let token = std.sys.Token { raw: 0 }
+    // Left waiting to write, a later read would spin.
+    defer { if write { std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable)) ?? () } }
+    try {
+        if write { std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Writable))? }
+        loop {
+            events.clear()
+            let n = std.sys.Poll.wait(mut poller, mut events, .Some(left_until(deadline)?))?
+            if n > 0 { break }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io { error: std.sys.IoError { kind, path } }
+        _ => ?
+    }
+}
+
+/// Waits until `fd` can be read, or written when `write` is set.
+priv fn wait_fd(fd: std.os.Fd, mut poller: std.sys.Poller, write: bool, deadline: u64) needs { std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    let events: Vec<std.sys.PollEvent> = []
+    wait_fd_with(fd, mut poller, mut events, write, deadline)?
+}
+
+/// Writes out all of `tx`.
+priv fn flush_fd(fd: std.os.Fd, mut poller: std.sys.Poller, mut tx: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    let events: Vec<std.sys.PollEvent> = []
+    flush_fd_with(fd, mut poller, mut events, mut tx, deadline)?
+}
+
+priv fn flush_fd_with(
+    fd: std.os.Fd, mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut tx: std.bytes.Bytes, deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    let from: u64 = 0
+    defer { tx.consume(from) }
+    while from < tx.len() {
+        try { from += std.sys.Net.send_from(fd, tx, from)? } catch {
+            error => {
+                if !(error.kind is .WouldBlock) { fail .Io { error } }
+                wait_fd_with(fd, mut poller, mut events, true, deadline)?
+            }
+        }
+    }
+}
+
+/// Reads at least one byte into `rx`.
+priv fn fill_fd(fd: std.os.Fd, mut poller: std.sys.Poller, mut rx: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    let events: Vec<std.sys.PollEvent> = []
+    fill_fd_with(fd, mut poller, mut events, mut rx, deadline)?
+}
+
+priv fn fill_fd_with(
+    fd: std.os.Fd, mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, mut rx: std.bytes.Bytes, deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    loop {
+        try {
+            if std.sys.Net.recv_upto(fd, mut rx, READ_SIZE)? == 0 { fail ConnError.CutShort }
+            break
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .WouldBlock) { fail .Io { error: std.sys.IoError { kind, path } } }
+                wait_fd_with(fd, mut poller, mut events, false, deadline)?
+            }
+            _ => ?
+        }
+    }
+}
+
+/// Writes out all of `tx`.
+priv fn Conn.flush(mut c: Conn, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    flush_fd_with(c.fd, mut c.poller, mut c.events, mut c.tx, deadline)?
+}
+
+/// Reads at least one byte into `rx`.
+priv fn Conn.fill(mut c: Conn, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    fill_fd_with(c.fd, mut c.poller, mut c.events, mut c.rx, deadline)?
+}
+
+/// Sends all of `data`.
+pub fn Conn.write(mut c: Conn, data: [u8], deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    try { c.tls.seal(data, mut c.tx)? } catch { error => fail .Tls { error } }
+    c.flush(deadline)?
+}
+
+/// Waits for data, appends all that came to `out` and answers true, or answers false once the
+/// server has closed the connection in good order.
+pub fn Conn.read(mut c: Conn, mut out: std.bytes.Bytes, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    if !c.plain.is_empty() {
+        out.push_bytes(c.plain)
+        c.plain.clear()
+        return true
+    }
+    if c.peer_closed { return false }
+    let mark = out.len()
+    loop {
+        if !c.rx.is_empty() {
+            // The last bytes can come in the same read as close_notify: hand them over first.
+            let _ = c.advance_into(c.empty_roots, mut out)?
+            c.flush(deadline)?
+            if out.len() > mark { break true }
+            if c.peer_closed { break false }
+        }
+        c.fill(deadline)?
+    }
+}
+
+/// Appends what has already arrived to `out`, waiting for nothing, and answers whether the
+/// connection is still open: whether one that sat idle can be used again.
+pub fn Conn.read_ready(mut c: Conn, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } fails { ConnError } {
+    // The server may have said goodbye along with the last data.
+    let open = !c.peer_closed
+    while open {
+        try { open = std.sys.Net.recv_upto(c.fd, mut c.rx, READ_SIZE)? > 0 } catch {
+            error => {
+                if !(error.kind is .WouldBlock) { fail .Io { error } }
+                break
+            }
+        }
+        if c.advance(c.empty_roots)? is .PeerClosed { open = false }
+        if c.plain.len() > READ_SIZE { break }
+    }
+    if !c.plain.is_empty() {
+        out.push_bytes(c.plain)
+        c.plain.clear()
+    }
+    open
+}
+
+/// Says goodbye if that takes no waiting, and frees everything.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    conn_close_with(move c, "")
+}
+
+/// Seals `tail` (such as an HTTP/2 GOAWAY) as its own record, appends close_notify unless the
+/// profile omits it (as Chromium does), flushes, and closes the socket.
+priv fn conn_close_with(move c: Conn, tail: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    let Conn { fd, poller, tls: client, tx, .. } = c
+    if tail.len > 0 { client.seal(tail, mut tx) ?? () }
+    if client.spec.omit_close_notify { tls_abort(move client) } else { client.close(mut tx) }
+    if !tx.is_empty() { let _ = std.sys.Net.send_from(fd, tx, 0) ?? 0 }
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close(move fd) ?? ()
+}

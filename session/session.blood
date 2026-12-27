@@ -1,0 +1,516 @@
+/// `Session`: a browser's connections, cookies and headers behind `get`, `post`, `request` and `open`.
+/// Tests: session/session_tests.blood, session/stream_tests.blood.
+namespace bloody_impersonate
+
+/// Settings for a `Session`.
+pub struct SessionOptions {
+    /// The browser to pass for. Default: `.Chrome154`.
+    pub profile: Profile = .Chrome154
+    /// The most one `request` may take in milliseconds, redirects included. For `open`, bounds
+    /// opening (connection, redirects and headers) and then each `ResponseStream.read` separately.
+    /// Default: `30_000`.
+    pub timeout_ms: u64 = 30_000
+    /// Redirects followed before giving up. 0 answers the redirect itself. Default: `10`.
+    pub max_redirects: u64 = 10
+    /// The longest body `request` buffers in bytes, as sent and once decoded. Streams have no
+    /// total limit. Default: `67_108_864` (64 MiB).
+    pub max_body: u64 = 67_108_864
+    /// Where connections go through: `Proxy.parse("http://user:pass@host:8080")?`. Default: `.None`.
+    pub proxy: Option<Proxy> = .None
+}
+
+/// A request passed to `Session.request` or `Session.open`.
+pub struct Request {
+    /// The target URL. An `http://` URL on port 80 is upgraded to `https://` on port 443;
+    /// other non-HTTPS URLs fail with `RequestError.NotHttps`.
+    pub url: str
+    /// The HTTP request method token (`CONNECT` is refused). Default: `"GET"`.
+    pub method: str = "GET"
+    /// Each takes the place of the browser's own header of that name, or drops it when its value is
+    /// empty. `Referer` names the page the request comes from: `Origin` and `Sec-Fetch-Site`
+    /// follow from it, and another origin sees no more of it than browsers let it. `Cookie` goes
+    /// ahead of the session's own cookies. Default: `[]`.
+    pub headers: Vec<Header> = []
+    /// The request body bytes. Default: `[]`.
+    pub body: Vec<u8> = []
+    /// Whether this is a page load or a script's `fetch`. Default: `.Navigate`.
+    pub mode: RequestMode = .Navigate
+}
+
+/// Connections kept open for the next request to their servers.
+priv const IDLE_LINKS_MAX: u64 = 6
+/// Distinct `host:port` endpoints whose newest unused ticket is kept.
+priv const TICKET_HOSTS_MAX: u64 = 64
+/// Connections tried for one request when servers turn it away unread.
+priv const TRIES_MAX: u64 = 4
+/// Most redirect body bytes drained to keep an HTTP/1.1 connection reusable before dropping it.
+priv const REDIRECT_DRAIN_MAX: u64 = 65_536
+
+/// Carries one request at a time. `close` it.
+pub struct Session {
+    priv options: SessionOptions
+    priv roots: tls.TrustStore
+    /// Idle, the one used last at the end.
+    priv links: Vec<Link>
+    /// Newest unused session ticket (TLS 1.3 or TLS 1.2) per `host:port`, oldest host first.
+    priv tickets: Map<str, Ticket>
+    /// Cookies stored and sent by this session.
+    pub cookies: http.CookieJar
+}
+
+/// An open response whose status and headers have arrived and whose body is read piece by piece.
+/// Linear: holds the connection out of `Session` while open; call `close(mut session)` on every
+/// path to return or cancel it.
+pub struct ResponseStream {
+    /// The HTTP status code.
+    pub status: u16
+    /// In the order sent, names in lowercase.
+    pub headers: Vec<Header>
+    /// Where it came from, after any redirects.
+    pub url: str
+    priv link: Link
+    priv h1: Option<H1Reply>
+    priv timeout_ms: u64
+    priv wire_done: bool
+    priv saw_wire: bool
+    priv failed: bool
+    priv decoder: StreamDecoder
+}
+
+/// The first header with this name (ASCII case-insensitive).
+pub fn ResponseStream.header(r: ResponseStream, name: str) -> Option<str> {
+    header_value(r.headers, name)
+}
+
+/// Every header value with this name (ASCII case-insensitive), in wire order.
+pub fn ResponseStream.headers_for(r: ResponseStream, name: str) -> Vec<str> {
+    header_values(r.headers, name)
+}
+
+/// Appends decoded body bytes to `out` and answers true, waiting until at least one byte arrives,
+/// or answers false once the body has ended. Each call has its own `SessionOptions.timeout_ms`
+/// deadline.
+///
+/// `identity`, `gzip`/`x-gzip`, `deflate` (zlib or raw RFC 1951), `br`, and `zstd` (including
+/// stacks of them) all decode incrementally with output bounded per read.
+pub fn ResponseStream.read(mut r: ResponseStream, mut out: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RequestError } {
+    if r.failed { fail .Connection { error: .CutShort } }
+    let deadline = deadline_in(r.timeout_ms)
+    if stream_decoder_is_plain(r.decoder) {
+        if r.wire_done { return false }
+        return link_read_wire(mut r.link, mut r.h1, mut r.wire_done, mut r.saw_wire, mut r.failed, mut out, 0, deadline, std.u64.MAX)?
+    }
+    let wire = std.bytes.Bytes.new()
+    loop {
+        let step = try {
+            stream_decoder_pull(mut r.decoder, r.wire_done, r.saw_wire, mut out)?
+        } catch {
+            error => {
+                r.decoder.refuse = .Some(error)
+                fail .Body { error }
+            }
+        }
+        match step {
+            .Produced => return true
+            .Done => return false
+            .NeedWire => {
+                wire.clear()
+                let got = link_read_wire(mut r.link, mut r.h1, mut r.wire_done, mut r.saw_wire, mut r.failed, mut wire, STREAM_DECODE_STEP, deadline, std.u64.MAX)?
+                if got { stream_decoder_feed(mut r.decoder, wire.view_of()) }
+            }
+        }
+    }
+}
+
+/// Gives the connection back to `s` when the body was read to its end; otherwise cancels it
+/// (HTTP/2 sends RST_STREAM CANCEL and keeps the connection; HTTP/1.1 drops the connection).
+pub fn ResponseStream.close(move r: ResponseStream, mut s: Session)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = deadline_in(r.timeout_ms)
+    r.close_until(mut s, deadline)
+}
+
+priv fn ResponseStream.close_until(move r: ResponseStream, mut s: Session, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let ResponseStream { link, wire_done, failed, .. } = r
+    link_end_stream(mut link, wire_done, failed, deadline)
+    s.return_link(move link)
+}
+
+/// A session that trusts the system's certificate authorities.
+pub fn Session.new(move options: SessionOptions) -> Session needs { std.sys.TlsRoots, std.sys.Random } fails { tls.Error, std.sys.IoError } {
+    Session.with_roots(move options, tls.TrustStore.system()?)?
+}
+
+/// A session that trusts `roots` alone.
+pub fn Session.with_roots(move options: SessionOptions, move roots: tls.TrustStore) -> Session needs { std.sys.Random } fails { std.sys.IoError } {
+    let cookies = http.CookieJar.new(http.CookieJarLimits { max_per_domain: COOKIE_SESSION_MAX_PER_DOMAIN })?
+    Session { options, roots, links: Vec.new_linear<Link>(), tickets: Map.new<str, Ticket>(), cookies }
+}
+
+/// A session that trusts only the PEM-encoded certificates in `ca_pem`.
+pub fn Session.with_ca_pem(move options: SessionOptions, ca_pem: [u8]) -> Session needs { std.sys.Random } fails { tls.Error, std.sys.IoError } {
+    Session.with_roots(move options, tls.TrustStore.from_pem(ca_pem)?)?
+}
+
+/// Closes every connection and wipes any cached session tickets.
+pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll } {
+    let Session { links, tickets, .. } = s
+    Vec.drain_with(move links) { move l => close_link(move l) }
+    let keys: Vec<str> = [k.clone() for k in tickets.keys_view()]
+    for k in keys {
+        if tickets.remove(k) is .Some(t) { t.wipe() }
+    }
+}
+
+/// Loads a page.
+pub fn Session.get(mut s: Session, url: str) -> Response
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RequestError } {
+    s.request(Request { url: url.clone() })?
+}
+
+/// Posts `body` as a form on the site itself would.
+pub fn Session.post(mut s: Session, url: str, content_type: str, move body: Vec<u8>) -> Response
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RequestError } {
+    s.request(Request { url: url.clone(), method: "POST", headers: [Header { name: "Content-Type", value: content_type.clone() }], body })?
+}
+
+/// Sends a request, follows redirects, and answers a `ResponseStream` as soon as status and
+/// headers arrive. `SessionOptions.timeout_ms` bounds opening (connection, redirects and headers)
+/// and then each `read` separately; `SessionOptions.max_body` does not limit a stream.
+pub fn Session.open(mut s: Session, move r: Request) -> ResponseStream
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RequestError } {
+    s.open_until(move r, deadline_in(s.options.timeout_ms))?
+}
+
+/// Sends a request, follows redirects, and answers the response with its body decoded. A status
+/// like 404 is an answer, not a failure.
+pub fn Session.request(mut s: Session, move r: Request) -> Response
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RequestError } {
+    let deadline = deadline_in(s.options.timeout_ms)
+    let is_head = r.method == "HEAD"
+    let stream = s.open_until(move r, deadline)?
+    let raw = std.bytes.Bytes.new()
+    let expected: u64 = if !is_head && !stream.wire_done && stream.status != 204 && stream.status != 304 {
+        content_length_hint(stream.headers, s.options.max_body)
+    } else {
+        0
+    }
+    let reserved = false
+    if expected > 0 && expected <= CL_RESERVE_GATE {
+        raw.reserve(expected)
+        reserved = true
+    }
+    let read_res: Result<(), RequestError> = try {
+        while link_read_wire(
+            mut stream.link, mut stream.h1, mut stream.wire_done, mut stream.saw_wire, mut stream.failed,
+            mut raw, 0, deadline, s.options.max_body,
+        )? {
+            if !reserved && expected > raw.len() && raw.len() >= CL_RESERVE_GATE {
+                raw.reserve(expected - raw.len())
+                reserved = true
+            }
+        }
+    }
+    let status = stream.status
+    let url = stream.url.clone()
+    let headers = std.mem.replace(mut stream.headers, [])
+    stream.close_until(mut s, deadline)
+    read_res?
+    let codings = content_encoding_of(headers)
+    let body = if codings.is_empty() {
+        std.bytes.Bytes.into_vec(move raw)
+    } else {
+        try { decode_body(codings, std.bytes.Bytes.into_vec(move raw), s.options.max_body)? } catch { error => fail .Body { error } }
+    }
+    Response { status, headers, body, url }
+}
+
+/// Shared opening path for `open` and `request`: validates the request, follows redirects, stores
+/// cookies, and returns the final response with its head already received.
+priv fn Session.open_until(mut s: Session, move r: Request, deadline: u64) -> ResponseStream
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RequestError } {
+    let Request { url: text, method, headers, body, mode } = r
+    if method.is_empty() || http.token_end(method, 0, method.len()) != method.len() || method == "CONNECT" { fail .BadMethod { method } }
+    if unsendable(headers) is .Some(name) { fail .BadHeader { name } }
+    let url = web_url(parse_whatwg_url(text) ?? fail .BadUrl { url: text.clone() })?
+
+    let page: Option<http.Url> = .None
+    let own_cookie = ""
+    for h in headers {
+        if h.name.eq_ignore_ascii_case("referer") {
+            page = .Some(parse_whatwg_url(h.value) ?? fail .BadHeader { name: h.name.clone() })
+        } else if h.name.eq_ignore_ascii_case("cookie") {
+            own_cookie = h.value.clone()
+        }
+    }
+    // Only a page load can come from nowhere. Take the rest to come from the site's own front page.
+    if page is .None && (mode is .Fetch || method != "GET" && method != "HEAD") {
+        page = .Some(http.Url { scheme: url.scheme, host: url.host.clone(), port: url.port, target: "/" })
+    }
+
+    let posted = method == "POST"
+    let f = HeaderFacts {
+        profile: s.options.profile, mode, method, site: site_between(page, url), url, page, tainted: false, cookie: .None,
+        body_len: body.len(), http2: false, posted,
+    }
+    for hop in 0u64..=s.options.max_redirects {
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let jar = cookies_for(s.cookies, f, now)
+        let both = "$own_cookie${if own_cookie.is_empty() || jar.is_empty() { "" } else { "; " }}$jar"
+        f.cookie = if both.is_empty() { .None } else { .Some(both) }
+
+        let stream = s.open_once(mut f, headers, body, deadline)?
+        for h in stream.headers {
+            if h.name == "set-cookie" {
+                if prepare_set_cookie(f, h.value, now) is .Some(cooked) {
+                    let _ = s.cookies.store_set_cookie(f.url.host, f.url.target, true, cooked, now)
+                }
+            }
+        }
+        let target: Result<Option<http.Url>, RequestError> = if s.options.max_redirects == 0 {
+            .Ok(.None)
+        } else {
+            try redirect_target_of(f.url, stream.status, stream.headers)
+        }
+        let next = match move target {
+            .Err(error) => {
+                stream.close_until(mut s, deadline)
+                fail error
+            }
+            .Ok(.None) => {
+                stream.url = http.url_text(f.url)
+                stream.decoder = new_stream_decoder(content_encoding_of(stream.headers))
+                return stream
+            }
+            .Ok(.Some(u)) => u
+        }
+        let status = stream.status
+        if hop == s.options.max_redirects {
+            stream.close_until(mut s, deadline)
+            break
+        }
+        // Drain a short redirect body so HTTP/1.1 and HTTP/2 connections stay reusable without RST_STREAM.
+        let timed_out = false
+        if !stream.wire_done {
+            let drain = std.bytes.Bytes.new()
+            let drained: Result<(), RequestError> = try {
+                while link_read_wire(
+                    mut stream.link, mut stream.h1, mut stream.wire_done, mut stream.saw_wire, mut stream.failed,
+                    mut drain, 0, deadline, REDIRECT_DRAIN_MAX,
+                )? {}
+            }
+            if drained is .Err(.Connection { error: .TimedOut }) { timed_out = true }
+        }
+        stream.close_until(mut s, deadline)
+        if timed_out { fail .Connection { error: .TimedOut } }
+
+        // The method and the body (RFC 9110 §15.4).
+        if status == 303 && f.method != "HEAD" || status <= 302 && f.method == "POST" {
+            f.method = "GET"
+            f.body_len = 0
+            body.clear()
+            headers = [h.clone() for h in headers if !std.text.lower(h.name).starts_with("content-")]
+        }
+        // Credentials were meant for this origin, not for wherever it points.
+        if !http.same_origin(f.url, next) {
+            own_cookie = ""
+            headers = [h.clone() for h in headers if !h.name.eq_ignore_ascii_case("authorization") && !h.name.eq_ignore_ascii_case("proxy-authorization")]
+            // `fetch`, and Firefox everywhere, let the first redirect away from the page's own origin pass.
+            let strict = f.mode is .Navigate && profile_headers(f.profile).family is .Chromium
+            if f.page is .Some(from) { if strict || !http.same_origin(from, f.url) { f.tainted = true } }
+        }
+        f.redirected = true
+        let site = site_between(f.page, next)
+        if site_rank(site) > site_rank(f.site) { f.site = site }
+        f.url = next
+    }
+    fail .TooManyRedirects
+}
+
+/// One request and its response head, on an idle connection or a new one.
+priv fn Session.open_once(mut s: Session, mut f: HeaderFacts, extra: Vec<Header>, body: Vec<u8>, deadline: u64) -> ResponseStream
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { RequestError } {
+    let idempotent = f.method is "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS" | "TRACE"
+    let to = "${f.url.host}:${f.url.port}"
+    loop (tries: u64 = 1) {
+        let (link, reused) = match s.idle_link(to) {
+            .Some(l) => (l, true)
+            .None => (open_link(s.options, f.url, s.roots, move session_take_ticket(mut s, to), deadline)?, false)
+        }
+        f.http2 = link.is_h2
+        let end: Result<LinkHead, Lost> = try link_open_head(mut link, f, request_headers(f, extra), body.clone(), deadline)
+        match move end {
+            .Ok(head) => {
+                let LinkHead { status, headers, h1, wire_done } = head
+                break ResponseStream {
+                    status, headers, url: "", link, h1, timeout_ms: s.options.timeout_ms,
+                    wire_done, saw_wire: false, failed: false, decoder: new_stream_decoder(""),
+                }
+            }
+            .Err(lost) => {
+                s.return_link(move link)
+                // A server may close an idle connection just as a request goes out on it.
+                let again = match lost.again { .Never => false, .IfIdempotent => reused && idempotent, .Always => true }
+                if !again || tries == TRIES_MAX { fail lost.error }
+            }
+        }
+        continue(tries + 1)
+    }
+}
+
+/// Puts a still-usable connection back into `s.links`, or closes it otherwise.
+priv fn Session.return_link(mut s: Session, move link: Link) needs { std.sys.Net, std.sys.Poll } {
+    s.collect_tickets(mut link)
+    if link.usable {
+        s.links.push_linear(move link)
+        if s.links.len_linear() > IDLE_LINKS_MAX {
+            if s.links.try_remove(0) is .Some(oldest) {
+                s.collect_tickets(mut oldest)
+                close_link(move oldest)
+            }
+        }
+    } else {
+        close_link(move link)
+    }
+}
+
+/// Takes out an idle connection to the URL's server that still works, and drops those that don't.
+priv fn Session.idle_link(mut s: Session, to: str) -> Option<Link> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop (i = s.links.len_linear()) {
+        if i == 0 { break .None }
+        if s.links.view_linear()[i - 1].to == to {
+            if s.links.try_remove(i - 1) is .Some(l) {
+                if link_is_live(mut l) { return .Some(l) }
+                s.collect_tickets(mut l)
+                close_link(move l)
+            }
+        }
+        continue(i - 1)
+    }
+}
+
+/// Keeps the newest ticket `l` received for its `host:port`, wiping older ones.
+priv fn Session.collect_tickets(mut s: Session, mut l: Link) {
+    let got = l.conn.take_tickets()
+    let .Ok(newest) = try got.pop() else { return }
+    for old in mut got { old.wipe() }
+    session_store_ticket(mut s, l.to, move newest)
+}
+
+priv fn session_store_ticket(mut s: Session, to: str, move ticket: Ticket) {
+    if s.tickets.shift_remove(to) is .Some(prev) { prev.wipe() }
+    if s.tickets.len() >= TICKET_HOSTS_MAX {
+        let oldest = s.tickets.keys_view()[0].clone()
+        if s.tickets.shift_remove(oldest) is .Some(evicted) { evicted.wipe() }
+    }
+    s.tickets.insert(to.clone(), move ticket)
+}
+
+/// Pops the unused ticket for `to`, wiping and dropping it if expired.
+priv fn session_take_ticket(mut s: Session, to: str) -> Option<Ticket> needs { std.sys.Clock } {
+    let .Some(t) = s.tickets.shift_remove(to) else { return .None }
+    if t.is_expired(std.sys.Clock.wall()) {
+        t.wipe()
+        return .None
+    }
+    .Some(move t)
+}
+
+/// The address to go to: https, whatever it says, when it is on the web's usual ports.
+priv fn web_url(move u: http.Url) -> http.Url fails { RequestError } {
+    if u.scheme is .Https { return u }
+    if u.port != 80 { fail .NotHttps { url: http.url_text(u) } }
+    http.Url { scheme: .Https, host: u.host, port: 443, target: u.target }
+}
+
+/// Whether a cookie without SameSite counts as Lax: Chromium does that, the others don't.
+priv fn lax_by_default(p: Profile) -> bool { profile_headers(p).family is .Chromium }
+
+/// The stored cookies a browser sends with `f` (RFC 6265bis §5.8.3). A request from another site takes
+/// no Strict ones, and Lax ones only when it loads a page without changing anything.
+/// Chromium also sends a cookie under two minutes old with a cross-site form when it has no SameSite;
+/// the jar doesn't say how old a cookie is, so this doesn't.
+priv fn cookies_for(jar: http.CookieJar, f: HeaderFacts, now: i64) -> str {
+    if !cookie_is_cross_site(f) { return jar.cookie_header(f.url.host, f.url.target, true, now) ?? "" }
+    let loads = f.mode is .Navigate && (f.method == "GET" || f.method == "HEAD")
+    let out = ""
+    for c in jar.matching_cookies(f.url.host, f.url.target, true, now) {
+        let sent = match c.same_site {
+            .Some(.Strict) => false
+            .Some(.Lax) => loads
+            .Some(.None) => true
+            .None => loads || !lax_by_default(f.profile)
+        }
+        if !sent { continue }
+        if !out.is_empty() { out.push("; ") }
+        out.push("${c.name}=${c.value}")
+    }
+    out
+}
+
+/// Whether the answer to `f` may set the cookie `header`. A page's own request to another site can't
+/// set one that would not be sent with it (RFC 6265bis §5.7).
+priv fn may_store(f: HeaderFacts, header: str) -> bool {
+    if f.mode is .Navigate || !cookie_is_cross_site(f) { return true }
+    let limited = lax_by_default(f.profile)
+    let semi = header.find(";") ?? return !limited
+    let rest = header[semi + 1..header.len()].clone()
+    // The last SameSite attribute (after the name=value pair, <=1024B value) counts.
+    for part in rest.split(";") {
+        let (k, v) = match (try part.find("=")) {
+            .Ok(eq) => (trim_ows(part[0..eq]), trim_ows(part[eq + 1..part.len()]))
+            .Err(_) => (trim_ows(part), "")
+        }
+        if v.len() > COOKIE_ATTR_VALUE_MAX || !k.eq_ignore_ascii_case("samesite") { continue }
+        limited = match std.text.lower(v) {
+            "strict" | "lax" => true
+            "none" => false
+            _ => lax_by_default(f.profile)
+        }
+    }
+    !limited
+}
+
+priv fn header_value(headers: Vec<Header>, name: str) -> Option<str> {
+    for h in headers { if h.name.eq_ignore_ascii_case(name) { return .Some(h.value.clone()) } }
+    .None
+}
+
+priv fn header_values(headers: Vec<Header>, name: str) -> Vec<str> {
+    [h.value.clone() for h in headers if h.name.eq_ignore_ascii_case(name)]
+}
+
+priv fn content_length_hint(headers: Vec<Header>, max_body: u64) -> u64 {
+    let found: Option<u64> = .None
+    for h in headers {
+        if h.name != "content-length" { continue }
+        let n: Option<u64> = try std.num.parse_u64(h.value)
+        let .Some(len) = n else { return 0 }
+        if found is .Some(prev) && prev != len { return 0 }
+        found = .Some(len)
+    }
+    let .Some(len) = found else { return 0 }
+    if len <= max_body { len } else { 0 }
+}
+
+priv fn content_encoding_of(headers: Vec<Header>) -> str {
+    let out = ""
+    for h in headers {
+        if h.name == "content-encoding" {
+            if !out.is_empty() { out.push(",") }
+            out.push(h.value)
+        }
+    }
+    out
+}
+
+/// Where a response sends the client, if it does.
+priv fn redirect_target_of(from: http.Url, status: u16, headers: Vec<Header>) -> Option<http.Url> fails { RequestError } {
+    if !(status is 301 | 302 | 303 | 307 | 308) { return .None }
+    let .Some(location) = header_value(headers, "location") else { return .None }
+    if location.trim().is_empty() { return .None }
+    let to = resolve_whatwg_location(from, location) ?? fail .BadUrl { url: location }
+    .Some(web_url(to)?)
+}

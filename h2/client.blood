@@ -1,0 +1,610 @@
+/// The client side of an HTTP/2 connection (RFC 9113) that opens as an `H2Spec` says. Like
+/// `TlsClient` it does no I/O. It carries one request at a time.
+/// Tests: h2/client_tests.blood.
+namespace bloody_impersonate
+
+/// Why a request or its connection failed.
+@derive(Copy, Eq, Show)
+pub enum H2Error {
+    /// The server broke the protocol. The code is the one sent back (§7).
+    Protocol { code: u32 }
+    /// The server ended the stream.
+    Reset { code: u32 }
+    /// The server is closing and never looked at the request: it can be sent again elsewhere.
+    GoAway { code: u32 }
+    /// The response is longer than the caller allows.
+    TooLarge
+}
+
+priv const H2_NO_ERROR: u32 = 0
+priv const H2_PROTOCOL_ERROR: u32 = 1
+priv const H2_FLOW_CONTROL_ERROR: u32 = 3
+priv const H2_FRAME_SIZE_ERROR: u32 = 6
+priv const H2_CANCEL: u32 = 8
+priv const H2_COMPRESSION_ERROR: u32 = 9
+priv const H2_ENHANCE_YOUR_CALM: u32 = 11
+
+priv const WINDOW_MAX: i64 = 0x7fffffff
+/// The most a response's field blocks may take, still compressed.
+priv const BLOCK_MAX: u64 = 262144
+/// Frames in a row that may move no response forward before the server is cut off.
+priv const H2_IDLE_MAX: u64 = 1000
+/// Bytes of body that must arrive before trusting a larger Content-Length hint to pre-reserve.
+priv const CL_RESERVE_GATE: u64 = 262144
+
+/// A response, once it is whole.
+@derive(Eq, Show)
+pub struct Response {
+    /// The HTTP status code.
+    pub status: u16
+    /// In the order sent, names in lowercase.
+    pub headers: Vec<Header>
+    /// The response body bytes, with `Content-Encoding` already decoded by `Session.request`.
+    pub body: Vec<u8>
+    /// Where it came from, after any redirects. Empty outside a `Session`. Default: `""`.
+    pub url: str = ""
+}
+
+/// The first header with this name (ASCII case-insensitive).
+pub fn Response.header(r: Response, name: str) -> Option<str> {
+    header_value(r.headers, name)
+}
+
+/// Every header value with this name (ASCII case-insensitive), in wire order.
+pub fn Response.headers_for(r: Response, name: str) -> Vec<str> {
+    header_values(r.headers, name)
+}
+
+/// Decodes the response body as UTF-8, failing with `std.Malformed` on invalid bytes.
+pub fn Response.text(r: Response) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(r.body)?
+}
+
+/// A request and the response so far.
+priv struct H2Stream {
+    priv id: u32
+    /// What is left to send of the body starts here.
+    priv sent: u64
+    priv body: Vec<u8>
+    /// What the server still takes on this stream.
+    priv send_window: i64
+    /// Bytes received and not yet given back in a WINDOW_UPDATE.
+    priv unreturned: u64
+    /// Subset of `unreturned` already taken by the caller (or padding), ready for WINDOW_UPDATE.
+    priv released: u64
+    priv status: u16
+    priv headers: Vec<Header>
+    /// A response to HEAD, which has a content-length and no content.
+    priv head: bool
+    /// What the content-length says, when there is one.
+    priv expects: Option<u64>
+    /// Body bytes that came, of which `got` are still here.
+    priv received: u64
+    priv got: std.bytes.Bytes
+    /// Whether `got` has already been pre-reserved from `expects` (buffered mode only).
+    priv reserved: bool
+    priv ended: bool
+}
+
+pub struct H2Client {
+    priv spec: H2Spec
+    priv encoder: HpackEncoder
+    priv decoder: HpackDecoder
+    priv next_id: u32
+    /// The last request, in flight while `busy`.
+    priv stream: H2Stream
+    priv busy: bool
+    priv send_window: i64
+    priv unreturned: u64
+    /// Subset of `unreturned` already taken by the caller (or padding / closed streams).
+    priv released: u64
+    /// Cached from `spec` once at startup.
+    priv conn_window: u64
+    priv stream_window: u64
+    priv frame_max: u64
+    /// The server's settings.
+    priv peer_stream_window: i64
+    priv peer_frame_max: u64
+    /// Reused to encode outgoing request field blocks.
+    priv tx_block: std.bytes.Bytes
+    /// A field block whose CONTINUATION is to come: its stream, and whether it ends it.
+    priv block: std.bytes.Bytes
+    priv block_open: Option<(u32, bool)>
+    priv idle: u64
+    /// The server's SETTINGS came, which must be first (§3.4).
+    priv greeted: bool
+    /// No more requests: the server said so, or was told so.
+    priv draining: bool
+    priv max_body: u64
+}
+
+priv fn new_stream(id: u32, move body: Vec<u8>, send_window: i64) -> H2Stream {
+    H2Stream {
+        id, sent: 0, body, send_window, unreturned: 0, released: 0, status: 0, headers: [],
+        head: false, expects: .None, received: 0, got: std.bytes.Bytes.new(), reserved: false, ended: false,
+    }
+}
+
+/// Appends the connection's opening to `out`. A response body over `max_body` bytes fails.
+pub fn H2Client.start(move spec: H2Spec, max_body: u64, mut out: std.bytes.Bytes) -> H2Client {
+    push_opening(spec, mut out)
+    let conn_window = 65535 + spec.window_update.to_u64()
+    let stream_window = spec_setting(spec, SETTINGS_INITIAL_WINDOW_SIZE, 65535).to_u64() + spec.stream_window_update.to_u64()
+    let frame_max = spec_setting(spec, SETTINGS_MAX_FRAME_SIZE, 16384).to_u64()
+    let table_limit = spec_setting(spec, SETTINGS_HEADER_TABLE_SIZE, 4096).to_u64()
+    H2Client {
+        encoder: hpack_encoder(spec.hpack)
+        decoder: hpack_decoder(table_limit), next_id: spec.first_stream, spec, stream: new_stream(0, [], 0), busy: false,
+        send_window: 65535, unreturned: 0, released: 0, conn_window, stream_window, frame_max,
+        peer_stream_window: 65535, peer_frame_max: 16384,
+        tx_block: std.bytes.Bytes.new(), block: std.bytes.Bytes.new(), block_open: .None,
+        idle: 0, greeted: false, draining: false, max_body,
+    }
+}
+
+/// Whether another request can go out on this connection now.
+pub fn H2Client.ready(c: H2Client) -> bool { !c.busy && !c.draining && c.next_id < 0x7fffff00 }
+
+/// Takes settings the server sent through ALPS: HTTP/2 frames, ahead of the connection's own.
+pub fn H2Client.apply_alps(mut c: H2Client, frames: [u8]) fails { H2Error } {
+    let at: u64 = 0
+    let frame_max = spec_setting(c.spec, SETTINGS_MAX_FRAME_SIZE, 16384).to_u64()
+    while at < frames.len {
+        if frames.len - at < FRAME_HEADER_LEN { fail broken_h2(H2_FRAME_SIZE_ERROR) }
+        let len = std.bytes.load_u24_be(frames, at).to_u64()
+        if len > frame_max { fail broken_h2(H2_FRAME_SIZE_ERROR) }
+        let end = at + FRAME_HEADER_LEN + len
+        if end > frames.len { fail broken_h2(H2_FRAME_SIZE_ERROR) }
+        if frames[at + 3] == FRAME_SETTINGS {
+            let stream = std.bytes.load_u32_be(frames, at + 5) & 0x7fffffff
+            if stream != 0 { fail broken_h2(H2_PROTOCOL_ERROR) }
+            if frames[at + 4] & FLAG_ACK != 0 {
+                fail broken_h2(if len != 0 { H2_FRAME_SIZE_ERROR } else { H2_PROTOCOL_ERROR })
+            }
+            on_settings(mut c, frames[at + FRAME_HEADER_LEN..end])?
+        }
+        at = end
+    }
+}
+
+/// Appends a request: `fields` in order, pseudo-headers included, then as much of `body` as the
+/// server takes for now. `priority` goes in its HEADERS.
+pub fn H2Client.send(mut c: H2Client, fields: Vec<Header>, priority: Option<StreamPriority>, move body: Vec<u8>, mut out: std.bytes.Bytes) requires c.ready() {
+    let id = c.next_id
+    c.next_id += 2
+    c.tx_block.clear()
+    if priority is .Some(p) {
+        c.tx_block.push_u32_be(if p.exclusive { p.depends_on | 0x80000000 } else { p.depends_on })
+        c.tx_block.push_byte((p.weight - 1).to_u8())
+    }
+    hpack_block(mut c.encoder, fields, mut c.tx_block)
+    let at: u64 = 0
+    let blen = c.tx_block.len()
+    loop {
+        let n = std.num.min(c.peer_frame_max, blen - at)
+        let last = at + n == blen
+        let flags: u8 = if last { FLAG_END_HEADERS } else { 0 }
+        if at == 0 {
+            if priority is .Some(_) { flags = flags | FLAG_PRIORITY }
+            if body.is_empty() { flags = flags | FLAG_END_STREAM }
+        }
+        push_frame_header(mut out, n, if at == 0 { FRAME_HEADERS } else { FRAME_CONTINUATION }, flags, id)
+        out.push_bytes(c.tx_block.view_range(at, at + n))
+        at += n
+        if last { break }
+    }
+    if c.spec.stream_window_update > 0 { push_window_update(mut out, id, c.spec.stream_window_update) }
+    c.stream = new_stream(id, move body, c.peer_stream_window)
+    for f in fields { if f.name == ":method" { c.stream.head = f.value == "HEAD" } }
+    c.busy = true
+    c.idle = 0
+    pump_body(mut c, mut out)
+}
+
+/// Sends what the windows allow of the body that is left.
+priv fn pump_body(mut c: H2Client, mut out: std.bytes.Bytes) {
+    let most = std.num.min(c.peer_frame_max, std.num.max(c.spec.max_data_frame, 1u64))
+    while c.busy && c.stream.sent < c.stream.body.len() {
+        let room = std.num.min(c.send_window, c.stream.send_window)
+        if room <= 0 { return }
+        let from = c.stream.sent
+        let left = c.stream.body.len() - from
+        let n = std.num.min(std.num.min(room.to_u64(), most), left)
+        push_frame_header(mut out, n, FRAME_DATA, if n == left { FLAG_END_STREAM } else { 0 }, c.stream.id)
+        out.push_bytes(c.stream.body.view_of()[from..from + n])
+        c.stream.sent += n
+        c.stream.send_window -= n.to_i64()
+        c.send_window -= n.to_i64()
+    }
+}
+
+priv fn broken_h2(code: u32) -> H2Error { H2Error.Protocol { code } }
+
+/// Takes every whole frame at the front of `rx`, appends what must be sent to `out`, and answers
+/// the response once it is whole. After a failure other than `Reset` the connection is over, and
+/// `out` ends with what to tell the server.
+pub fn H2Client.advance(mut c: H2Client, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Option<Response> fails { H2Error } {
+    c.step(mut rx, mut out, false, false)?
+    if !c.busy || !c.stream.ended { return .None }
+    c.busy = false
+    // The answer came before the whole body went: tell the server to expect no more (§8.1).
+    if c.stream.sent < c.stream.body.len() { push_reset(c.stream.id, H2_CANCEL, mut out) }
+    let H2Stream { status, headers, got, .. } = std.mem.replace(mut c.stream, new_stream(0, [], 0))
+    .Some(Response { status, headers, body: std.bytes.Bytes.into_vec(move got) })
+}
+
+/// Advances through whole frames in `rx`. When `hold` is true, DATA payload bytes are kept out of
+/// WINDOW_UPDATEs until taken with `h2_take_data`; when `stop_at_head` is true, stops once final
+/// response headers arrive so later DATA frames stay in `rx`.
+priv fn H2Client.step(mut c: H2Client, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, hold: bool, stop_at_head: bool) fails { H2Error } {
+    let at: u64 = 0
+    let end = rx.len()
+    defer { rx.consume(at) }
+    let frame_max = c.frame_max
+    while end - at >= FRAME_HEADER_LEN {
+        let head: [u8] = rx.view_range(at, end)
+        let len = std.bytes.load_u24_be(head, 0).to_u64()
+        if len > frame_max {
+            push_goaway(H2_FRAME_SIZE_ERROR, mut out)
+            c.draining = true
+            fail broken_h2(H2_FRAME_SIZE_ERROR)
+        }
+        if head.len < FRAME_HEADER_LEN + len { break }
+        try {
+            let stream = std.bytes.load_u32_be(head, 5) & 0x7fffffff
+            c.take_frame(head[3], head[4], stream, head[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len], hold, mut out)?
+            c.idle += 1
+            if c.idle > H2_IDLE_MAX { fail broken_h2(H2_ENHANCE_YOUR_CALM) }
+        } catch {
+            error => {
+                let code = match error {
+                    .Protocol { code } => code
+                    .TooLarge => H2_CANCEL
+                    .Reset { .. } | .GoAway { .. } => H2_NO_ERROR
+                }
+                if code != H2_NO_ERROR {
+                    push_goaway(code, mut out)
+                    c.draining = true
+                }
+                if error is .Reset { .. } {
+                    // Without `hold`, `on_data` gave the credit back already.
+                    if hold { release_held_conn(mut c, mut out) }
+                    c.stream = new_stream(0, [], 0)
+                }
+                c.busy = false
+                at += FRAME_HEADER_LEN + len
+                fail error
+            }
+        }
+        at += FRAME_HEADER_LEN + len
+        if stop_at_head && c.busy && c.stream.status != 0 { break }
+        if c.busy && c.stream.ended { break }
+    }
+}
+
+/// Streaming step: holds DATA flow-control credit until `h2_take_data` hands bytes to the caller.
+priv fn h2_step(mut c: H2Client, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, stop_at_head: bool) fails { H2Error } {
+    c.step(mut rx, mut out, true, stop_at_head)?
+}
+
+/// Takes the final response status and headers once received, leaving `status` non-zero so later
+/// DATA and trailer frames stay valid.
+priv fn h2_take_head(mut c: H2Client) -> Option<(u16, Vec<Header>)> {
+    if !c.busy || c.stream.status == 0 { return .None }
+    .Some((c.stream.status, std.mem.replace(mut c.stream.headers, [])))
+}
+
+/// Buffered DATA bytes waiting to be taken from the active stream.
+priv fn h2_buffered_len(c: H2Client) -> u64 { if c.busy { c.stream.got.len() } else { 0 } }
+
+/// Moves up to `max_take` buffered DATA bytes (`0` for all) into `dst`, releasing their flow-control
+/// credit and emitting WINDOW_UPDATE frames to `out` once half a window has been consumed.
+priv fn h2_take_data(mut c: H2Client, max_take: u64, mut dst: std.bytes.Bytes, mut out: std.bytes.Bytes) -> u64 {
+    if !c.busy || c.stream.got.is_empty() { return 0 }
+    let avail = c.stream.got.len()
+    let n = if max_take == 0 || max_take >= avail { avail } else { max_take }
+    if n == avail && dst.is_empty() {
+        let spare = std.mem.replace(mut dst, std.bytes.Bytes.new())
+        dst = std.mem.replace(mut c.stream.got, move spare)
+    } else {
+        dst.push_bytes(c.stream.got.view_range(0, n))
+        c.stream.got.consume(n)
+    }
+    c.released += n
+    maybe_return_conn(mut c, c.conn_window, mut out)
+    if !c.stream.ended {
+        c.stream.released += n
+        maybe_return_stream(mut c, c.stream.id, c.stream_window, mut out)
+    }
+    n
+}
+
+/// Whether the active stream has received END_STREAM and all buffered DATA has been taken.
+priv fn h2_stream_done(c: H2Client) -> bool { !c.busy || (c.stream.ended && c.stream.got.is_empty()) }
+
+/// Completes a finished streaming response, cancelling an unsent request body if needed (§8.1).
+priv fn h2_finish_stream(mut c: H2Client, mut out: std.bytes.Bytes) {
+    if !c.busy { return }
+    if c.stream.sent < c.stream.body.len() { push_reset(c.stream.id, H2_CANCEL, mut out) }
+    c.busy = false
+    c.stream = new_stream(0, [], 0)
+}
+
+/// Cancels an in-flight stream with RST_STREAM CANCEL and releases any unread bytes' connection
+/// window credit so the connection can carry later requests.
+priv fn h2_cancel(mut c: H2Client, mut out: std.bytes.Bytes) {
+    if !c.busy { return }
+    if !c.stream.ended || c.stream.sent < c.stream.body.len() { push_reset(c.stream.id, H2_CANCEL, mut out) }
+    release_held_conn(mut c, mut out)
+    c.busy = false
+    c.stream = new_stream(0, [], 0)
+}
+
+priv fn release_held_conn(mut c: H2Client, mut out: std.bytes.Bytes) {
+    let held = c.stream.got.len()
+    if held > 0 {
+        c.released += held
+        maybe_return_conn(mut c, c.conn_window, mut out)
+    }
+}
+
+priv fn maybe_return_conn(mut c: H2Client, window: u64, mut out: std.bytes.Bytes) {
+    let div = std.num.max(c.spec.window_update_divisor, 2u64)
+    if c.released >= window / div {
+        push_window_update(mut out, 0, c.released.to_u32())
+        c.unreturned -= c.released
+        c.released = 0
+    }
+}
+
+priv fn maybe_return_stream(mut c: H2Client, stream: u32, stream_window: u64, mut out: std.bytes.Bytes) {
+    // A window under two bytes must not lead to an increment of 0 (§6.9).
+    let div = std.num.max(c.spec.window_update_divisor, 2u64)
+    if c.stream.released > 0 && c.stream.released >= stream_window / div {
+        push_window_update(mut out, stream, c.stream.released.to_u32())
+        c.stream.unreturned -= c.stream.released
+        c.stream.released = 0
+    }
+}
+
+priv fn push_goaway(code: u32, mut out: std.bytes.Bytes) {
+    push_frame_header(mut out, 8, FRAME_GOAWAY, 0, 0)
+    out.push_u32_be(0)
+    out.push_u32_be(code)
+}
+
+/// Appends GOAWAY(last_stream=0, NO_ERROR) when closing a connection whose browser sends one.
+priv fn h2_close(mut c: H2Client, mut out: std.bytes.Bytes) {
+    if c.spec.goaway_on_close && !c.draining {
+        push_goaway(H2_NO_ERROR, mut out)
+        c.draining = true
+    }
+}
+
+priv fn push_reset(stream: u32, code: u32, mut out: std.bytes.Bytes) {
+    push_frame_header(mut out, 4, FRAME_RST_STREAM, 0, stream)
+    out.push_u32_be(code)
+}
+
+/// Whether `id` is a stream this client opened, now or before.
+priv fn was_opened(c: H2Client, id: u32) -> bool { id % 2 == 1 && id >= c.spec.first_stream && id < c.next_id }
+
+priv fn is_current(c: H2Client, id: u32) -> bool { c.busy && c.stream.id == id && !c.stream.ended }
+
+priv fn H2Client.take_frame(mut c: H2Client, kind: u8, flags: u8, stream: u32, body: [u8], hold: bool, mut out: std.bytes.Bytes) fails { H2Error } {
+    if !c.greeted && kind != FRAME_SETTINGS { fail broken_h2(H2_PROTOCOL_ERROR) }
+    // Nothing may come between the parts of a field block (§4.3).
+    if c.block_open is .Some((id, _)) {
+        if kind != FRAME_CONTINUATION || stream != id { fail broken_h2(H2_PROTOCOL_ERROR) }
+    }
+    if kind == FRAME_DATA {
+        on_data(mut c, flags, stream, body, hold, mut out)?
+    } else if kind == FRAME_HEADERS {
+        if !was_opened(c, stream) { fail broken_h2(H2_PROTOCOL_ERROR) }
+        let part = unpadded(flags, body)?
+        if flags & FLAG_PRIORITY != 0 {
+            if part.len < 5 { fail broken_h2(H2_FRAME_SIZE_ERROR) }
+            part = part[5..part.len]
+        }
+        c.block.clear()
+        c.block_open = .Some((stream, flags & FLAG_END_STREAM != 0))
+        on_block(mut c, flags, part)?
+    } else if kind == FRAME_CONTINUATION {
+        if c.block_open is .None { fail broken_h2(H2_PROTOCOL_ERROR) }
+        on_block(mut c, flags, body)?
+    } else if kind == FRAME_RST_STREAM {
+        if body.len != 4 { fail broken_h2(H2_FRAME_SIZE_ERROR) }
+        if !was_opened(c, stream) { fail broken_h2(H2_PROTOCOL_ERROR) }
+        if is_current(c, stream) { fail .Reset { code: std.bytes.load_u32_be(body, 0) } }
+    } else if kind == FRAME_SETTINGS {
+        if stream != 0 { fail broken_h2(H2_PROTOCOL_ERROR) }
+        if flags & FLAG_ACK != 0 {
+            if body.len != 0 { fail broken_h2(H2_FRAME_SIZE_ERROR) }
+        } else {
+            on_settings(mut c, body)?
+            c.greeted = true
+            push_frame_header(mut out, 0, FRAME_SETTINGS, FLAG_ACK, 0)
+            pump_body(mut c, mut out)
+        }
+    } else if kind == FRAME_PING {
+        if stream != 0 { fail broken_h2(H2_PROTOCOL_ERROR) }
+        if body.len != 8 { fail broken_h2(H2_FRAME_SIZE_ERROR) }
+        if flags & FLAG_ACK == 0 {
+            push_frame_header(mut out, 8, FRAME_PING, FLAG_ACK, 0)
+            out.push_bytes(body)
+        }
+    } else if kind == FRAME_GOAWAY {
+        if stream != 0 { fail broken_h2(H2_PROTOCOL_ERROR) }
+        if body.len < 8 { fail broken_h2(H2_FRAME_SIZE_ERROR) }
+        c.draining = true
+        // The server will still answer a stream up to the last it names (§6.8).
+        let last = std.bytes.load_u32_be(body, 0) & 0x7fffffff
+        if c.busy && c.stream.id > last { fail .GoAway { code: std.bytes.load_u32_be(body, 4) } }
+    } else if kind == FRAME_WINDOW_UPDATE {
+        on_window_update(mut c, stream, body, mut out)?
+    } else if kind == FRAME_PUSH_PROMISE {
+        // Every profile turns push off.
+        fail broken_h2(H2_PROTOCOL_ERROR)
+    }
+    // PRIORITY and unknown kinds say nothing to a client (§4.1, §5.3). Neither does a frame on a
+    // stream that is over: it may have crossed a RST_STREAM.
+}
+
+/// The content of a frame that may be padded (§6.1).
+priv fn unpadded(flags: u8, body: [u8]) -> [u8] from { body } fails { H2Error } {
+    if flags & FLAG_PADDED == 0 { return body }
+    if body.len < 1 || 1 + body[0].to_u64() > body.len { fail broken_h2(H2_PROTOCOL_ERROR) }
+    body[1..body.len - body[0].to_u64()]
+}
+
+priv fn on_data(mut c: H2Client, flags: u8, stream: u32, body: [u8], hold: bool, mut out: std.bytes.Bytes) fails { H2Error } {
+    if !was_opened(c, stream) { fail broken_h2(H2_PROTOCOL_ERROR) }
+    let data = unpadded(flags, body)?
+    let pad = body.len - data.len
+    // Padding counts against the windows, and so does a stream that is over (§6.9).
+    c.unreturned += body.len
+    if c.unreturned > c.conn_window { fail broken_h2(H2_FLOW_CONTROL_ERROR) }
+    // Like browsers, and unlike §5.1, this drops frames for a stream that is over.
+    if !is_current(c, stream) {
+        c.released += body.len
+        maybe_return_conn(mut c, c.conn_window, mut out)
+        return
+    }
+    c.released += if hold { pad } else { body.len }
+    maybe_return_conn(mut c, c.conn_window, mut out)
+    if c.stream.status == 0 { fail broken_h2(H2_PROTOCOL_ERROR) }
+    c.stream.unreturned += body.len
+    if c.stream.unreturned > c.stream_window { fail broken_h2(H2_FLOW_CONTROL_ERROR) }
+    if c.stream.got.len() + data.len > c.max_body { fail .TooLarge }
+    // Buffered mode only (`!hold`): reserve validated Content-Length once data arrives (above
+    // 256 KiB, wait until 256 KiB actually arrives so a bogus header cannot trigger a large alloc).
+    // Streamed responses (`hold`) never reserve their whole length.
+    if !hold && !c.stream.reserved {
+        if c.stream.expects is .Some(want) && want <= c.max_body && want > c.stream.got.len() {
+            if want <= CL_RESERVE_GATE || c.stream.got.len() + data.len >= CL_RESERVE_GATE {
+                c.stream.got.reserve(want - c.stream.got.len())
+                c.stream.reserved = true
+            }
+        }
+    }
+    c.stream.got.push_bytes(data)
+    c.stream.received += data.len
+    if c.stream.expects is .Some(n) && c.stream.received > n { fail broken_h2(H2_PROTOCOL_ERROR) }
+    if data.len > 0 { c.idle = 0 }
+    if flags & FLAG_END_STREAM != 0 {
+        end_stream(mut c)?
+    } else {
+        c.stream.released += if hold { pad } else { body.len }
+        maybe_return_stream(mut c, stream, c.stream_window, mut out)
+    }
+}
+
+/// The response is whole, if it is as long as it said (§8.1.1).
+priv fn end_stream(mut c: H2Client) fails { H2Error } {
+    if c.stream.expects is .Some(n) && n != c.stream.received { fail broken_h2(H2_PROTOCOL_ERROR) }
+    c.stream.ended = true
+}
+
+/// Refuses fields that HTTP/2 doesn't allow (§8.2): they could be read another way once they are
+/// passed on in HTTP/1.1. Pseudo-headers are the caller's to check. Blanks around a value are cut:
+/// servers do send them, and they mean nothing (RFC 9110 §5.5).
+priv fn check_fields(mut fields: Vec<Header>) fails { H2Error } {
+    for h in mut fields {
+        let name: [u8] = h.name
+        let ok = name.len > 0 && (name[0] == ':' || http.token_end(name, 0, name.len) == name.len)
+        for b in name { if b >= 'A' && b <= 'Z' { ok = false } }
+        let value: [u8] = h.value
+        for b in value { if b == 0 || b == '\r' || b == '\n' { ok = false } }
+        if !ok || h.name is "connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade" { fail broken_h2(H2_PROTOCOL_ERROR) }
+        if value.len > 0 && (value[0] <= ' ' || value[0] >= 128 || value[value.len - 1] <= ' ' || value[value.len - 1] >= 128) {
+            h.value = h.value.trim()
+        }
+    }
+}
+
+/// Adds one part of a field block, and reads the block when that was the last.
+priv fn on_block(mut c: H2Client, flags: u8, part: [u8]) fails { H2Error } {
+    if c.block.len() + part.len > BLOCK_MAX { fail broken_h2(H2_ENHANCE_YOUR_CALM) }
+    c.block.push_bytes(part)
+    if flags & FLAG_END_HEADERS == 0 { return }
+    let .Some((stream, ends)) = c.block_open else { return }
+    c.block_open = .None
+    // Every block is decoded, wanted or not: the table must stay in step with the server's.
+    let fields = read_fields(mut c.decoder, c.block) ?? fail broken_h2(H2_COMPRESSION_ERROR)
+    if !is_current(c, stream) { return }
+    check_fields(mut fields)?
+    if c.stream.status != 0 {
+        // Trailers. They end the stream, and hold no pseudo-headers (§8.1).
+        if !ends { fail broken_h2(H2_PROTOCOL_ERROR) }
+        for h in fields { if h.name.starts_with(":") { fail broken_h2(H2_PROTOCOL_ERROR) } }
+        end_stream(mut c)?
+        return
+    }
+    if fields.is_empty() || fields[0].name != ":status" { fail broken_h2(H2_PROTOCOL_ERROR) }
+    let status = std.num.parse_u64(fields[0].value) ?? 0
+    if fields[0].value.len() != 3 || status < 100 || status > 999 { fail broken_h2(H2_PROTOCOL_ERROR) }
+    for i in 1u64..fields.len() { if fields[i].name.starts_with(":") { fail broken_h2(H2_PROTOCOL_ERROR) } }
+    if status < 200 {
+        // An interim response: the real one follows. HTTP/2 has no 101 (§8.6).
+        if ends || status == 101 { fail broken_h2(H2_PROTOCOL_ERROR) }
+        return
+    }
+    let _ = fields.remove(0) ?? return
+    c.stream.status = status.to_u16()
+    if c.stream.head || status == 204 || status == 304 {
+        // Whatever content-length says, no body follows (RFC 9110 §6.4.1).
+        c.stream.expects = .Some(0)
+    } else {
+        for h in fields {
+            if h.name != "content-length" { continue }
+            let n: Option<u64> = try std.num.parse_u64(h.value)
+            if n is .None || c.stream.expects.is_some() && c.stream.expects != n { fail broken_h2(H2_PROTOCOL_ERROR) }
+            c.stream.expects = n
+        }
+    }
+    c.stream.headers = fields
+    if ends { end_stream(mut c)? }
+    c.idle = 0
+}
+
+priv fn on_settings(mut c: H2Client, body: [u8]) fails { H2Error } {
+    if body.len % 6 != 0 { fail broken_h2(H2_FRAME_SIZE_ERROR) }
+    for i in 0..body.len / 6 {
+        let id = std.bytes.load_u16_be(body, 6 * i)
+        let value = std.bytes.load_u32_be(body, 6 * i + 2)
+        if id == SETTINGS_HEADER_TABLE_SIZE {
+            hpack_resize(mut c.encoder, value.to_u64())
+        } else if id == SETTINGS_INITIAL_WINDOW_SIZE {
+            if value.to_i64() > WINDOW_MAX { fail broken_h2(H2_FLOW_CONTROL_ERROR) }
+            // The change also moves the window of a stream that still has a body to send (§6.9.2).
+            let change = value.to_i64() - c.peer_stream_window
+            c.peer_stream_window = value.to_i64()
+            if c.busy && c.stream.sent < c.stream.body.len() {
+                c.stream.send_window += change
+                if c.stream.send_window > WINDOW_MAX { fail broken_h2(H2_FLOW_CONTROL_ERROR) }
+            }
+        } else if id == SETTINGS_ENABLE_PUSH {
+            // Only a client may allow push (§6.5.2).
+            if value != 0 { fail broken_h2(H2_PROTOCOL_ERROR) }
+        } else if id == SETTINGS_MAX_FRAME_SIZE {
+            if value < 16384 || value > 0xffffff { fail broken_h2(H2_PROTOCOL_ERROR) }
+            c.peer_frame_max = value.to_u64()
+        }
+    }
+}
+
+priv fn on_window_update(mut c: H2Client, stream: u32, body: [u8], mut out: std.bytes.Bytes) fails { H2Error } {
+    if body.len != 4 { fail broken_h2(H2_FRAME_SIZE_ERROR) }
+    let more = (std.bytes.load_u32_be(body, 0) & 0x7fffffff).to_i64()
+    if more == 0 { fail broken_h2(H2_PROTOCOL_ERROR) }
+    if stream == 0 {
+        c.send_window += more
+        if c.send_window > WINDOW_MAX { fail broken_h2(H2_FLOW_CONTROL_ERROR) }
+    } else if !was_opened(c, stream) {
+        fail broken_h2(H2_PROTOCOL_ERROR)
+    } else if c.busy && c.stream.id == stream {
+        c.stream.send_window += more
+        if c.stream.send_window > WINDOW_MAX { fail broken_h2(H2_FLOW_CONTROL_ERROR) }
+    }
+    pump_body(mut c, mut out)
+}

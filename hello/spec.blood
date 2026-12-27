@@ -1,0 +1,170 @@
+/// What a browser's ClientHello looks like, as data: `HelloSpec` lists the cipher suites and
+/// extensions in wire order, and `HelloSpec.write_into` turns one into bytes. A code point equal
+/// to `GREASE` is a placeholder that every hello replaces with a fresh RFC 8701 value.
+/// Tests: hello/write_tests.blood, profile_tests.blood.
+namespace bloody_impersonate
+
+/// Stands for "a GREASE value goes here" (RFC 8701) in any list of 16-bit code points.
+pub const GREASE: u16 = 0x0a0a
+
+pub const GROUP_X25519: u16 = 0x001d
+pub const GROUP_P256: u16 = 0x0017
+pub const GROUP_P384: u16 = 0x0018
+pub const GROUP_P521: u16 = 0x0019
+pub const GROUP_FFDHE2048: u16 = 0x0100
+pub const GROUP_FFDHE3072: u16 = 0x0101
+/// ML-KEM-768 then X25519 (draft-ietf-tls-ecdhe-mlkem).
+pub const GROUP_X25519_MLKEM768: u16 = 0x11ec
+/// X25519 then round-3 Kyber-768 (draft-tls-westerbaan-xyber768d00), Chrome 124 to 130.
+pub const GROUP_X25519_KYBER768: u16 = 0x6399
+
+pub const TLS_1_0: u16 = 0x0301
+pub const TLS_1_1: u16 = 0x0302
+pub const TLS_1_2: u16 = 0x0303
+pub const TLS_1_3: u16 = 0x0304
+
+/// Certificate compression algorithms (RFC 8879 §7.3).
+pub const CERT_ZLIB: u16 = 1
+pub const CERT_BROTLI: u16 = 2
+pub const CERT_ZSTD: u16 = 3
+
+/// The two code points ALPS has had: Chrome moved to the second in version 133.
+pub const EXT_ALPS_OLD: u16 = 17513
+pub const EXT_ALPS_NEW: u16 = 17613
+
+priv const EXT_SERVER_NAME: u16 = 0
+priv const EXT_STATUS_REQUEST: u16 = 5
+priv const EXT_SUPPORTED_GROUPS: u16 = 10
+priv const EXT_EC_POINT_FORMATS: u16 = 11
+priv const EXT_SIGNATURE_ALGORITHMS: u16 = 13
+priv const EXT_ALPN: u16 = 16
+priv const EXT_SCT: u16 = 18
+priv const EXT_PADDING: u16 = 21
+priv const EXT_EXTENDED_MASTER_SECRET: u16 = 23
+priv const EXT_COMPRESS_CERTIFICATE: u16 = 27
+priv const EXT_RECORD_SIZE_LIMIT: u16 = 28
+priv const EXT_DELEGATED_CREDENTIALS: u16 = 34
+priv const EXT_SESSION_TICKET: u16 = 35
+priv const EXT_PRE_SHARED_KEY: u16 = 41
+priv const EXT_EARLY_DATA: u16 = 42
+priv const EXT_SUPPORTED_VERSIONS: u16 = 43
+priv const EXT_COOKIE: u16 = 44
+priv const EXT_PSK_MODES: u16 = 45
+priv const EXT_KEY_SHARE: u16 = 51
+priv const EXT_TRUST_ANCHORS: u16 = 0xca34
+priv const EXT_ECH: u16 = 0xfe0d
+priv const EXT_RENEGOTIATION_INFO: u16 = 0xff01
+
+/// How GREASE ECH chooses its payload length (RFC 9849 §6.1.3, §6.2).
+pub enum EchPayload {
+    /// Draws uniformly from `lens`, independent of server name or PSK (BoringSSL).
+    Fixed { lens: Vec<u16> }
+    /// NSS's RFC 9849 §6.1.3 rule: `base`, plus SNI wire length (9 + name) when DNS, plus
+    /// padding to `max_name_len`, plus any `pre_shared_key` extension, rounded up to a 32-byte
+    /// multiple, plus the 16-byte AEAD tag.
+    Padded { base: u16, max_name_len: u16 }
+}
+
+/// One ClientHello extension, holding what varies between browsers.
+pub enum HelloExt {
+    /// A GREASE extension: empty when it is the hello's first, one zero byte when it is the second,
+    /// as BoringSSL writes them.
+    Grease
+    ServerName
+    ExtendedMasterSecret
+    RenegotiationInfo
+    SupportedGroups { groups: Vec<u16> }
+    /// `uncompressed`, the one format every current browser lists.
+    EcPointFormats
+    /// An empty ticket: the browser takes TLS 1.2 tickets and has none.
+    SessionTicket
+    Alpn { protocols: Vec<str> }
+    /// OCSP, with no responders and no extensions.
+    StatusRequest
+    DelegatedCredentials { schemes: Vec<u16> }
+    SignedCertificateTimestamp
+    /// A share for each group, in order. `reuse_x25519`: the hybrid share carries the same X25519
+    /// key as the plain one, as NSS does; BoringSSL makes two.
+    KeyShare { groups: Vec<u16>, reuse_x25519: bool }
+    SupportedVersions { versions: Vec<u16> }
+    SignatureAlgorithms { schemes: Vec<u16> }
+    /// `psk_dhe_ke`, the one mode every current browser lists.
+    PskKeyExchangeModes
+    RecordSizeLimit { limit: u16 }
+    CompressCertificate { algorithms: Vec<u16> }
+    /// ALPS (draft-vvv-tls-alps) under either of its code points.
+    ApplicationSettings { code: u16, protocols: Vec<str> }
+    TrustAnchors { ids: Vec<Vec<u8>> }
+    /// GREASE Encrypted ClientHello (RFC 9849): HKDF-SHA256, one of `aeads`, and a random payload
+    /// sized as `payload` says.
+    EncryptedClientHello { aeads: Vec<u16>, payload: EchPayload }
+    /// BoringSSL's padding (RFC 7685): fills a hello of 256 to 511 bytes up to 512, else absent.
+    Padding
+    /// Any other extension, byte for byte.
+    Raw { code: u16, body: Vec<u8> }
+}
+
+/// The extension's code point. `Grease` answers the placeholder.
+pub fn HelloExt.code(e: HelloExt) -> u16 {
+    match e {
+        .Grease => GREASE
+        .ServerName => EXT_SERVER_NAME
+        .ExtendedMasterSecret => EXT_EXTENDED_MASTER_SECRET
+        .RenegotiationInfo => EXT_RENEGOTIATION_INFO
+        .SupportedGroups { .. } => EXT_SUPPORTED_GROUPS
+        .EcPointFormats => EXT_EC_POINT_FORMATS
+        .SessionTicket => EXT_SESSION_TICKET
+        .Alpn { .. } => EXT_ALPN
+        .StatusRequest => EXT_STATUS_REQUEST
+        .DelegatedCredentials { .. } => EXT_DELEGATED_CREDENTIALS
+        .SignedCertificateTimestamp => EXT_SCT
+        .KeyShare { .. } => EXT_KEY_SHARE
+        .SupportedVersions { .. } => EXT_SUPPORTED_VERSIONS
+        .SignatureAlgorithms { .. } => EXT_SIGNATURE_ALGORITHMS
+        .PskKeyExchangeModes => EXT_PSK_MODES
+        .RecordSizeLimit { .. } => EXT_RECORD_SIZE_LIMIT
+        .CompressCertificate { .. } => EXT_COMPRESS_CERTIFICATE
+        .ApplicationSettings { code, .. } => code
+        .TrustAnchors { .. } => EXT_TRUST_ANCHORS
+        .EncryptedClientHello { .. } => EXT_ECH
+        .Padding => EXT_PADDING
+        .Raw { code, .. } => code
+    }
+}
+
+/// A browser's ClientHello before a connection fills it in.
+pub struct HelloSpec {
+    pub cipher_suites: Vec<u16>
+    /// In wire order, or any order when `permute` is set.
+    pub extensions: Vec<HelloExt>
+    /// Chrome 110 and later shuffle the extensions of every hello. GREASE, padding and
+    /// pre_shared_key keep their places.
+    pub permute: bool = false
+    /// NSS omits `session_ticket` (35) when offering a TLS 1.3 `pre_shared_key` (41).
+    pub omit_ticket_on_psk: bool = false
+    /// BoringSSL defers its KeyUpdate reply until the next application write (RFC 8446 §4.6.3).
+    pub defer_key_update: bool = false
+    /// Chromium closes connections with a bare TCP FIN and no TLS `close_notify`.
+    pub omit_close_notify: bool = false
+}
+
+/// The groups a hello built from this spec sends shares for, GREASE left out.
+pub fn HelloSpec.share_groups(spec: HelloSpec) -> Vec<u16> {
+    for e in spec.extensions {
+        if e is .KeyShare { groups, .. } { return [g for g in groups if !is_grease(g)] }
+    }
+    []
+}
+
+/// Whether the hybrid share carries the plain X25519 share's key.
+priv fn spec_reuses_x25519(spec: HelloSpec) -> bool {
+    for e in spec.extensions {
+        if e is .KeyShare { reuse_x25519, .. } { return reuse_x25519 }
+    }
+    false
+}
+
+/// Whether `code` is one of RFC 8701's sixteen reserved values: 0x0a0a, 0x1a1a, .. 0xfafa.
+pub fn is_grease(code: u16) -> bool {
+    (code & 0x0f0f) == 0x0a0a && (code >> 8) == (code & 0xff)
+}

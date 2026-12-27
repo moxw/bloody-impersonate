@@ -1,0 +1,79 @@
+/// Records what a server answers to a hello with a fixed seed, for the replay tests in
+/// `fixtures/`. The same seed gives the same keys, so the recording can be decrypted again.
+///
+/// `blood run bloody_impersonate.record.main -- PROFILE SEED SNI ADDRESS PORT ROOTS.pem OUT.hex`
+namespace bloody_impersonate.tools
+
+pub fn bloody_impersonate.record.main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 7 && args.len() != 8 {
+            std.sys.Stdio.eprintln("usage: PROFILE SEED SNI ADDRESS PORT ROOTS.pem OUT.hex [SEND]")
+            return 2
+        }
+        try {
+            record(args)?
+            0
+        } catch {
+            why => {
+                std.sys.Stdio.eprintln(why.text)
+                1
+            }
+        }
+    }
+}
+
+priv struct RecordFailed { priv text: str }
+
+priv fn record(args: Vec<str>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { RecordFailed } {
+    let profile = bloody_impersonate.Profile.from_name(args[0]) ?? fail RecordFailed { text: "no such profile" }
+    let seed: u8 = (std.num.parse_u64(args[1]) ?? 0).to_u8()
+    let port: u16 = (std.num.parse_u64(args[4]) ?? 0).to_u16()
+    let roots = tls.TrustStore.from_pem(std.sys.Fs.read(args[5]) ?? fail RecordFailed { text: "no roots" }) ?? fail RecordFailed { text: "bad roots" }
+    let addr = std.sys.SocketAddr.parse_ip(args[3], port) ?? fail RecordFailed { text: "bad address" }
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let all = std.bytes.Bytes.new()
+    let c = bloody_impersonate.TlsClient.start(profile.hello(), args[2], [seed; 32], mut tx) ?? fail RecordFailed { text: "bad host" }
+    let end: str = try {
+        let fd = std.sys.Net.connect(addr, .None)?
+        defer { std.sys.Net.close(move fd) ?? () }
+        let open = false
+        let sent = false
+        loop {
+            if !tx.is_empty() {
+                std.sys.Net.send(fd, tx)?
+                tx.clear()
+            }
+            if open {
+                if !sent && args.len() == 8 {
+                    c.seal(std.bytes.of_str(args[7]), mut tx)?
+                    sent = true
+                    continue
+                }
+                // Tickets, settings and replies follow at once, or not at all.
+                std.sys.Clock.sleep(std.time.millis(300))
+                if std.sys.Net.readable(fd)? == 0 { break }
+            }
+            let mark = rx.len()
+            if std.sys.Net.recv_upto(fd, mut rx, 65536)? == 0 { break }
+            all.push_bytes(rx.view_range(mark, rx.len()))
+            let status = c.advance(roots, std.sys.Clock.wall(), mut rx, mut plain, mut tx)?
+            if status is .PeerClosed { break }
+            open = status is .Open
+        }
+        if !open { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } }
+        "open: ${std.text.show(c.alpn())}, ${plain.len()} bytes of data, wall ${std.sys.Clock.wall().ns}"
+    } catch {
+        bloody_impersonate.TlsError.Tls { error } => "failed: ${std.text.show(error)}"
+        bloody_impersonate.TlsError.Delegated { error } => "failed: ${std.text.show(error)}"
+        bloody_impersonate.TlsError.Unsupported { what } => "failed: ${std.text.show(what)}"
+        bloody_impersonate.TlsError.Hello { .. } | bloody_impersonate.TlsError.Closed => "failed: closed"
+        std.sys.IoError { kind, .. } => "failed: socket, end of stream: ${kind is .UnexpectedEof}"
+    }
+    c.close(mut tx)
+    let count = all.len()
+    std.sys.Stdio.eprintln("$end, $count bytes recorded")
+    std.sys.Fs.write(args[6], std.bytes.of_str(std.text.to_hex(std.bytes.Bytes.into_vec(move all)))) ?? fail RecordFailed { text: "cannot write" }
+}

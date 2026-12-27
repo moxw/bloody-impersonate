@@ -1,0 +1,112 @@
+/// The fingerprints servers take of a ClientHello: JA3, its order-free form JA3N, and JA4.
+/// Tests: hello/fingerprint_tests.blood, against browsers' own hellos.
+namespace bloody_impersonate
+
+/// `codes` without GREASE, in decimal, joined with `-`.
+priv fn join_decimal(codes: Vec<u16>) -> str {
+    std.text.join(["${c}" for c in codes if !is_grease(c)], "-")
+}
+
+/// `codes` without GREASE, in four hex digits, joined with `,`.
+priv fn join_hex(codes: Vec<u16>) -> str {
+    std.text.join([std.text.fmt_hex_u64(c.to_u64(), 4) for c in codes if !is_grease(c)], ",")
+}
+
+priv fn ja3_from(h: ClientHello, sorted: bool) -> str fails { BadHello } {
+    let extensions: Vec<u16> = [e.code for e in h.extensions]
+    if sorted { extensions.sort() }
+    let formats: Vec<u16> = [f.to_u16() for f in h.point_formats()?]
+    "${h.version},${join_decimal(h.cipher_suites)},${join_decimal(extensions)},${join_decimal(h.groups()?)},${join_decimal(formats)}"
+}
+
+/// The JA3 string: version, suites, extensions, groups and point formats, in the order sent.
+pub fn ClientHello.ja3_text(h: ClientHello) -> str fails { BadHello } { ja3_from(h, false)? }
+
+/// The JA3 string with its extensions sorted, which a browser that permutes them cannot change.
+pub fn ClientHello.ja3n_text(h: ClientHello) -> str fails { BadHello } { ja3_from(h, true)? }
+
+/// MD5 of `ja3_text`, in hex.
+pub fn ClientHello.ja3(h: ClientHello) -> str fails { BadHello } { std.enc.hex_str(std.crypto.md5(h.ja3_text()?)) }
+
+/// MD5 of `ja3n_text`, in hex.
+pub fn ClientHello.ja3n(h: ClientHello) -> str fails { BadHello } { std.enc.hex_str(std.crypto.md5(h.ja3n_text()?)) }
+
+/// JA4's first part, such as `t13d1516h2`: TCP, TLS version, whether there is an SNI, the counts
+/// of suites and extensions, and the first ALPN protocol's first and last characters.
+/// Per the FoxIO JA4 specification (`github.com/FoxIO-LLC/ja4`, `technical_details/JA4.md`),
+/// every non-GREASE extension is counted here, including SNI, ALPN and `pre_shared_key` (0x0029).
+priv fn ja4_head(h: ClientHello) -> str fails { BadHello } {
+    let best: u16 = h.version
+    let offered: Vec<u16> = [v for v in h.versions()? if !is_grease(v)]
+    for i in 0u64..offered.len() { if i == 0 || offered[i] > best { best = offered[i] } }
+    let version = match best {
+        0x0304 => "13"
+        0x0303 => "12"
+        0x0302 => "11"
+        0x0301 => "10"
+        0x0300 => "s3"
+        _ => "00"
+    }
+    let named = if h.extension(EXT_SERVER_NAME) is .Some { "d" } else { "i" }
+    let suites: u64 = 0
+    for s in h.cipher_suites { if !is_grease(s) { suites += 1 } }
+    let extensions: u64 = 0
+    for e in h.extensions { if !is_grease(e.code) { extensions += 1 } }
+    let out = "t$version$named"
+    std.text.push_u64_pad_start(mut out, std.num.min<u64>(suites, 99), 2, std.text.Char('0'))
+    std.text.push_u64_pad_start(mut out, std.num.min<u64>(extensions, 99), 2, std.text.Char('0'))
+    out.push(ja4_alpn(h.alpn()?))
+    out
+}
+
+/// The first protocol's first and last characters, or of its hex when either is not alphanumeric.
+priv fn ja4_alpn(protocols: Vec<Vec<u8>>) -> str {
+    if protocols.is_empty() || protocols[0].is_empty() { return "00" }
+    let name: [u8] = protocols[0]
+    let first = name[0]
+    let last = name[name.len - 1]
+    if is_alnum(first) && is_alnum(last) {
+        std.text.from_utf8_lossy([first, last])
+    } else {
+        let hex = std.enc.hex_str(name)
+        std.text.from_utf8_lossy([hex.byte(0), hex.byte(hex.len() - 1)])
+    }
+}
+
+priv fn is_alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// JA4's sorted suites, and its sorted extensions with the signature schemes in the order sent.
+/// Per the FoxIO JA4 specification (`github.com/FoxIO-LLC/ja4`, `technical_details/JA4.md`), only
+/// SNI (0x0000) and ALPN (0x0010) are left out here; `pre_shared_key` (0x0029) stays in the list.
+priv fn ja4_lists(h: ClientHello) -> (str, str) fails { BadHello } {
+    let suites = h.cipher_suites.clone()
+    suites.sort()
+    let extensions: Vec<u16> = [e.code for e in h.extensions if e.code != EXT_SERVER_NAME && e.code != EXT_ALPN]
+    extensions.sort()
+    let schemes = join_hex(h.signature_schemes()?)
+    let tail = join_hex(extensions)
+    if !schemes.is_empty() {
+        tail.push("_")
+        tail.push(schemes)
+    }
+    (join_hex(suites), tail)
+}
+
+/// The first twelve hex digits of SHA-256, or zeros for nothing.
+priv fn ja4_hash(text: str) -> str {
+    if text.is_empty() { return "000000000000" }
+    let hex = std.enc.hex_str(std.crypto.sha256(text))
+    hex[0..12].clone()
+}
+
+/// JA4: `t13d1516h2_8daaf6152771_02713d6af862`.
+pub fn ClientHello.ja4(h: ClientHello) -> str fails { BadHello } {
+    let (suites, tail) = ja4_lists(h)?
+    "${ja4_head(h)?}_${ja4_hash(suites)}_${ja4_hash(tail)}"
+}
+
+/// JA4_r: the lists JA4 hashes, unhashed.
+pub fn ClientHello.ja4_raw(h: ClientHello) -> str fails { BadHello } {
+    let (suites, tail) = ja4_lists(h)?
+    "${ja4_head(h)?}_${suites}_${tail}"
+}

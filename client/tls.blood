@@ -1,0 +1,562 @@
+/// A TLS 1.3 client (RFC 8446) that opens with any `HelloSpec`. It does no I/O: bytes from the
+/// server go in, bytes for the server come out. Unaudited, like the cryptography under it.
+/// Tests: client/tls_tests.blood.
+namespace bloody_impersonate
+
+/// Records in a row that may carry no application data before the server is cut off.
+priv const IDLE_MAX: u8 = 32
+/// The most plaintext one record holds (§5.1).
+priv const PLAIN_MAX: u64 = 16384
+
+/// Why a connection failed.
+@derive(Eq, Show)
+pub enum TlsError {
+    /// The hello could not be written.
+    Hello { error: HelloError }
+    /// The server broke the protocol, was not who it had to be, or sent an alert.
+    Tls { error: tls.Error }
+    /// The server's delegated credential (RFC 9345) was invalid.
+    Delegated { error: DelegatedError }
+    /// The server took up an offer this package cannot finish.
+    Unsupported { what: Unsupported }
+    /// The connection already failed or closed.
+    Closed
+}
+
+/// Where a connection stands after `TlsClient.advance`.
+@derive(Copy, Eq, Show)
+pub enum TlsStatus {
+    /// Send what is in `tx`, read more, and advance again.
+    Handshaking
+    /// Application data may go both ways.
+    Open
+    /// The server sent close_notify.
+    PeerClosed
+}
+
+/// The peer sent an alert that ends the connection.
+@derive(Copy)
+priv struct PeerAlert { priv code: u8 }
+
+/// One client connection. `close` it, whatever became of it: that is what wipes its keys.
+pub struct TlsClient {
+    priv spec: HelloSpec
+    priv host: str
+    priv name: tls.ServerName
+    priv seed: [u8; 32]
+    /// The message awaited.
+    priv phase: tls.Phase
+    /// The group a retry asked for.
+    priv retry_group: Option<u16>
+    priv retried: bool
+    priv suite: tls.CipherSuite
+    priv secrets: Secrets
+    priv read: tls.HalfConn
+    priv write: tls.HalfConn
+    /// ServerHello came: records both ways are protected.
+    priv keyed: bool
+    /// The change_cipher_spec that middleboxes look for went out (§D.4).
+    priv ccs_sent: bool
+    priv cert_requested: bool
+    /// Every handshake message so far.
+    priv messages: std.bytes.Bytes
+    /// Handshake bytes that are not a whole message yet.
+    priv inbox: std.bytes.Bytes
+    priv leaf: Vec<u8>
+    /// The fingerprint of the roots that vouched for the server, now or when its ticket was given.
+    priv trust: [u8; 32]
+    priv delegated: Option<DelegatedKey>
+    priv negotiated: Negotiated
+    priv v12: Tls12State
+    priv offered: Option<Ticket>
+    priv resumed: bool
+    priv tickets: Vec<Ticket>
+    priv key_update_pending: bool
+    priv idle: u8
+    priv peer_closed: bool
+    priv dead: bool
+}
+
+/// A direction with no key: it seals and opens nothing.
+priv fn unkeyed(suite: tls.CipherSuite) -> tls.HalfConn {
+    let zeros: [u8; 48] = [0; 48]
+    let h = tls.HalfConn.from_secret(suite, zeros[0..suite.hash().len()])
+    h.retire()
+    h
+}
+
+/// Puts the keys of `secret` in `slot`.
+priv fn install(mut slot: tls.HalfConn, suite: tls.CipherSuite, secret: [u8; 48]) {
+    let old = std.mem.replace(mut slot, tls.HalfConn.from_secret(suite, secret[0..suite.hash().len()]))
+    old.wipe()
+}
+
+/// Appends `spec`'s ClientHello for `host` to `tx` and answers the connection that awaits its
+/// reply. `seed` must be 32 fresh random bytes: every key of this side comes from it.
+pub fn TlsClient.start(move spec: HelloSpec, host: str, seed: [u8; 32], mut tx: std.bytes.Bytes) -> TlsClient fails { HelloError } {
+    start_tls(move spec, host, seed, .None, tls.TrustStore.new(), std.time.Timestamp { ns: 0 }, mut tx)?
+}
+
+/// Like `TlsClient.start`, offering `ticket` for single-use TLS 1.3 (RFC 8446 §4.2.11) or TLS 1.2
+/// (RFC 5077 §3.2) resumption when it matches `host`, is unexpired at `now`, fits `spec` and was
+/// given under `roots`, the store `advance` is to be called with.
+pub fn TlsClient.resume(
+    move spec: HelloSpec, host: str, seed: [u8; 32], move ticket: Ticket, roots: tls.TrustStore, now: std.time.Timestamp, mut tx: std.bytes.Bytes,
+) -> TlsClient fails { HelloError } {
+    start_tls(move spec, host, seed, .Some(move ticket), roots, now, mut tx)?
+}
+
+priv fn start_tls(
+    move spec: HelloSpec, host: str, seed: [u8; 32], move ticket: Option<Ticket>, roots: tls.TrustStore, now: std.time.Timestamp, mut tx: std.bytes.Bytes,
+) -> TlsClient fails { HelloError } {
+    let offered = move ticket
+    errdefer { wipe_opt_ticket(mut offered) }
+    let name: tls.ServerName = try { tls.ServerName.parse(host)? } catch { tls.BadServerName { .. } => fail .BadServerName }
+    if offered is .Some(t) && (t.trust != roots.fingerprint() || !ticket_usable(t, spec, name, now)) { wipe_opt_ticket(mut offered) }
+    let messages = std.bytes.Bytes.new()
+    write_client_hello(spec, host, seed, HelloRetry { group: .None, cookie: [] }, offered, now, "", mut messages)?
+    tls.push_plain_record(.Handshake, TLS_1_0, messages, mut tx)
+    let suite: tls.CipherSuite = .Aes128GcmSha256
+    TlsClient {
+        spec, host: host.clone(), name, seed, phase: .ServerHello, retry_group: .None, retried: false, suite,
+        secrets: no_secrets(), read: unkeyed(suite), write: unkeyed(suite), keyed: false, ccs_sent: false,
+        cert_requested: false, messages, inbox: std.bytes.Bytes.new(), leaf: [], trust: [0; 32], delegated: .None,
+        negotiated: Negotiated { alpn: .None, alps: .None, alps_code: 0, record_max: PLAIN_MAX },
+        offered, resumed: false, tickets: [], v12: tls12_none(), key_update_pending: false, idle: 0, peer_closed: false, dead: false,
+    }
+}
+
+/// The protocol the server chose from ALPN, once the handshake is over.
+pub fn TlsClient.alpn(c: TlsClient) -> Option<str> {
+    if c.phase is .Connected { c.negotiated.alpn.clone() } else { .None }
+}
+
+/// The server's ALPS settings: HTTP/2 frames, when the protocol is `h2`.
+pub fn TlsClient.peer_settings(c: TlsClient) -> Option<Vec<u8>> {
+    if c.phase is .Connected { c.negotiated.alps.clone() } else { .None }
+}
+
+pub fn TlsClient.suite(c: TlsClient) -> tls.CipherSuite { c.suite }
+
+/// Whether this connection resumed from a session ticket.
+pub fn TlsClient.resumed(c: TlsClient) -> bool { c.phase is .Connected && c.resumed }
+
+/// Drains the NewSessionTickets received after the handshake (at most the newest two).
+pub fn TlsClient.take_tickets(mut c: TlsClient) -> Vec<Ticket> { std.mem.replace(mut c.tickets, []) }
+
+/// Takes every whole record at the front of `rx`, appends the application data they carry to
+/// `plain`, and appends what must be sent to `tx`. After a failure `tx` may hold an alert to send,
+/// and the connection is over.
+///
+/// The server's certificate is always verified, against `roots` at `now`. A resumed connection shows
+/// none: its ticket must come from a connection verified against these same roots.
+pub fn TlsClient.advance(
+    mut c: TlsClient, roots: tls.TrustStore, now: std.time.Timestamp,
+    mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes,
+) -> TlsStatus fails { TlsError } {
+    if c.dead { fail .Closed }
+    let at: u64 = 0
+    let end = rx.len()
+    defer { rx.consume(at) }
+    while !c.peer_closed {
+        let phase = c.phase
+        let took: u64 = try {
+            take_record(mut c, rx.view_range(at, end), roots, now, mut plain, mut tx)?
+        } catch {
+            tls.RuleBroken { rule } => give_up(mut c, move .Tls { error: .Protocol { rule, at: phase } }, rule.alert(), mut tx)?
+            tls.CertRejected { fault, depth } => give_up(mut c, move .Tls { error: .Cert { fault, depth } }, fault.alert(), mut tx)?
+            BadHello { .. } => give_up(mut c, move .Tls { error: .Protocol { rule: .Decode, at: phase } }, .DecodeError, mut tx)?
+            PeerAlert { code } => {
+                retire(mut c)
+                fail .Tls { error: .Alert { code, at: phase } }
+            }
+            Unsupported.Version { version } => give_up(mut c, move .Unsupported { what: .Version { version } }, .ProtocolVersion, mut tx)?
+            Unsupported.Suite { suite } => give_up(mut c, move .Unsupported { what: .Suite { suite } }, .HandshakeFailure, mut tx)?
+            Unsupported.Group { group } => give_up(mut c, move .Unsupported { what: .Group { group } }, .HandshakeFailure, mut tx)?
+            Unsupported.SignatureScheme { scheme } => give_up(mut c, move .Unsupported { what: .SignatureScheme { scheme } }, .HandshakeFailure, mut tx)?
+            DelegatedRejected { error } => give_up(mut c, move .Delegated { error }, error.alert(), mut tx)?
+        }
+        if took == 0 { break }
+        at += took
+    }
+    if c.peer_closed { .PeerClosed } else if c.phase is .Connected { .Open } else { .Handshaking }
+}
+
+/// Seals `data` into as many records as it takes.
+pub fn TlsClient.seal(mut c: TlsClient, data: [u8], mut tx: std.bytes.Bytes) fails { TlsError } {
+    if c.dead || !(c.phase is .Connected) { fail .Closed }
+    if c.v12.active { return tls12_seal(mut c, data, mut tx)? }
+    if data.len > 0 && c.key_update_pending { update_write_key(mut c, mut tx) }
+    let at: u64 = 0
+    while at < data.len {
+        if c.write.is_spent() { update_write_key(mut c, mut tx) }
+        let n = std.num.min(c.negotiated.record_max, data.len - at)
+        c.write.seal(.ApplicationData, data[at..at + n], mut tx)
+        at += n
+    }
+}
+
+/// Ends the connection: appends close_notify when there is a key to seal it, and wipes every key.
+pub fn TlsClient.close(move c: TlsClient, mut tx: std.bytes.Bytes) {
+    if !c.dead && (c.keyed || c.v12.write_keyed) { push_alert(mut c, 1, .CloseNotify, mut tx) }
+    tls_abort(move c)
+}
+
+/// Ends the connection without sending close_notify, wiping every key.
+priv fn tls_abort(move c: TlsClient) {
+    retire(mut c)
+    let TlsClient { read, write, .. } = c
+    read.wipe()
+    write.wipe()
+}
+
+priv fn retire(mut c: TlsClient) {
+    c.read.retire()
+    c.write.retire()
+    wipe_secrets(mut c.secrets)
+    tls12_retire(mut c.v12)
+    std.mem.volatile_zero(mut c.seed)
+    wipe_opt_ticket(mut c.offered)
+    for t in mut c.tickets { t.wipe() }
+    c.tickets.clear()
+    c.dead = true
+}
+
+priv fn push_alert(mut c: TlsClient, level: u8, alert: tls.Alert, mut tx: std.bytes.Bytes) {
+    if c.v12.active { return tls12_push_alert(mut c, level, alert, mut tx) }
+    let content: [u8; 2] = [level, alert.code()]
+    if c.keyed {
+        push_ccs(mut c, mut tx)
+        c.write.seal(.Alert, content, mut tx)
+    } else {
+        tls.push_plain_record(.Alert, TLS_1_2, content, mut tx)
+    }
+}
+
+/// Sends the fatal alert, ends the connection and fails with `error`.
+priv fn give_up(mut c: TlsClient, move error: TlsError, alert: tls.Alert, mut tx: std.bytes.Bytes) -> u64 fails { TlsError } {
+    push_alert(mut c, 2, alert, mut tx)
+    retire(mut c)
+    fail error
+}
+
+/// The dummy change_cipher_spec, once (§D.4).
+priv fn push_ccs(mut c: TlsClient, mut tx: std.bytes.Bytes) {
+    if !c.ccs_sent { tls.push_plain_record(.ChangeCipherSpec, TLS_1_2, b"\x01", mut tx) }
+    c.ccs_sent = true
+}
+
+/// Counts a record that moved nothing.
+priv fn count_idle(mut c: TlsClient) fails { tls.RuleBroken } {
+    if c.idle == IDLE_MAX { fail broken(.UnexpectedMessage) }
+    c.idle += 1
+}
+
+/// Takes the record at the front of `rx` and answers its size: 0 when it is not all there.
+priv fn take_record(
+    mut c: TlsClient, rx: [u8], roots: tls.TrustStore, now: std.time.Timestamp, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes,
+) -> u64 fails { tls.RuleBroken, tls.CertRejected, BadHello, PeerAlert, Unsupported, DelegatedRejected } {
+    if c.v12.active { return tls12_take_record(mut c, rx, roots, now, mut plain, mut tx)? }
+    let (kind, total): (tls.RecordKind, u64) = match tls.record_frame(rx)? {
+        .Partial => return 0
+        .Whole { kind, len } => (kind, tls.RECORD_HEADER_LEN + len)
+    }
+    if kind is .ChangeCipherSpec {
+        let dummy = total == tls.RECORD_HEADER_LEN + 1 && rx[tls.RECORD_HEADER_LEN] == 1
+        if !dummy || c.phase is .Connected || !c.inbox.is_empty() { fail broken(.BadChangeCipherSpec) }
+        count_idle(mut c)?
+        return total
+    }
+    let mark = plain.len()
+    let inner: tls.RecordKind = if c.keyed {
+        c.read.open(rx[0..total], mut plain)?
+    } else {
+        plain.push_bytes(rx[tls.RECORD_HEADER_LEN..total])
+        kind
+    }
+    // Only application data stays in `plain`.
+    if !(inner is .ApplicationData && c.phase is .Connected) {
+        let content = std.slice.to_vec(plain.view_range(mark, plain.len()))
+        plain.truncate_zeroize(mark)
+        if inner is .Handshake {
+            // §5.1: an empty fragment is never sent.
+            if content.is_empty() { fail broken(.UnexpectedMessage) }
+            c.inbox.push_bytes(content)
+            // One message may come in any number of records, but not in ones that add nothing much.
+            if c.phase is .Connected { count_idle(mut c)? }
+            take_messages(mut c, roots, now, mut tx)?
+        } else if inner is .Alert {
+            take_alert(mut c, content)?
+        } else {
+            fail broken(.UnexpectedMessage)
+        }
+        return total
+    }
+    // Nothing may come between the parts of a handshake message (§5.1).
+    if !c.inbox.is_empty() {
+        plain.truncate_zeroize(mark)
+        fail broken(.UnexpectedMessage)
+    }
+    if plain.len() == mark { count_idle(mut c)? } else { c.idle = 0 }
+    total
+}
+
+/// close_notify ends an open connection in good order. A warning of user_canceled says nothing
+/// (§6.1). Any other alert is fatal, whatever its level.
+priv fn take_alert(mut c: TlsClient, content: [u8]) fails { tls.RuleBroken, PeerAlert } {
+    if content.len != 2 { fail broken(.Decode) }
+    if !c.inbox.is_empty() { fail broken(.UnexpectedMessage) }
+    // RFC 8446 §6: AlertLevel is warning (1) or fatal (2).
+    if content[0] != 1 && content[0] != 2 { fail broken(.IllegalParameter) }
+    if c.phase is .Connected && content[1] == tls.Alert.CloseNotify.code() {
+        c.peer_closed = true
+    } else if c.phase is .Connected && content[1] == 90 && content[0] == 1 {
+        count_idle(mut c)?
+    } else {
+        fail PeerAlert { code: content[1] }
+    }
+}
+
+/// Takes every whole handshake message in the inbox.
+priv fn take_messages(mut c: TlsClient, roots: tls.TrustStore, now: std.time.Timestamp, mut tx: std.bytes.Bytes)
+    fails { tls.RuleBroken, tls.CertRejected, BadHello, Unsupported, DelegatedRejected } {
+    let inbox = std.mem.replace(mut c.inbox, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while tls.handshake_ready(inbox.view_range(at, inbox.len()))? is .Some(n) {
+        let msg: [u8] = inbox.view_range(at, at + n)
+        at += n
+        let kind = msg[0]
+        // These change the read key, so they must end their record (§5.1).
+        if at < inbox.len() && (kind == HS_FINISHED || kind == HS_KEY_UPDATE) { fail broken(.KeyBoundary) }
+        match c.phase {
+            .ServerHello if kind == HS_SERVER_HELLO => {
+                on_server_hello(mut c, msg, roots, now, mut tx)?
+                if c.v12.active {
+                    inbox.consume(at)
+                    c.inbox = move inbox
+                    return tls12_take_messages(mut c, roots, now, mut tx)?
+                }
+                if at < inbox.len() { fail broken(.KeyBoundary) }
+            }
+            .EncryptedExtensions if kind == HS_ENCRYPTED_EXTENSIONS => {
+                c.negotiated = read_encrypted_extensions(msg, c.spec, c.name)?
+                c.messages.push_bytes(msg)
+                c.phase = if c.resumed { .Finished } else { .Certificate }
+            }
+            .Certificate if kind == HS_CERTIFICATE_REQUEST && !c.cert_requested => {
+                read_certificate_request(msg)?
+                c.cert_requested = true
+                c.messages.push_bytes(msg)
+            }
+            .Certificate if kind == HS_CERTIFICATE => {
+                let cert = read_certificate(msg[4..msg.len], c.spec, c.name, roots, now)?
+                c.leaf = cert.leaf
+                c.trust = roots.fingerprint()
+                c.delegated = cert.delegated
+                c.messages.push_bytes(msg)
+                c.phase = .CertificateVerify
+            }
+            .Certificate if kind == HS_COMPRESSED_CERTIFICATE => {
+                let body = read_compressed_certificate(msg, c.spec)?
+                let cert = read_certificate(body, c.spec, c.name, roots, now)?
+                c.leaf = cert.leaf
+                c.trust = roots.fingerprint()
+                c.delegated = cert.delegated
+                // The transcript holds the message as it was sent (RFC 8879 §4).
+                c.messages.push_bytes(msg)
+                c.phase = .CertificateVerify
+            }
+            .CertificateVerify if kind == HS_CERTIFICATE_VERIFY => {
+                read_certificate_verify(msg, c.spec, c.leaf, c.delegated, c.suite.hash(), c.messages)?
+                c.messages.push_bytes(msg)
+                c.phase = .Finished
+            }
+            .Finished if kind == HS_FINISHED => on_finished(mut c, msg, mut tx)?
+            .Connected if kind == HS_NEW_SESSION_TICKET => on_new_session_ticket(mut c, msg, now)?
+            .Connected if kind == HS_KEY_UPDATE => on_key_update(mut c, msg, mut tx)?
+            _ => fail broken(.UnexpectedMessage)
+        }
+    }
+    inbox.consume(at)
+    c.inbox = move inbox
+}
+
+priv fn on_server_hello(mut c: TlsClient, msg: [u8], roots: tls.TrustStore, now: std.time.Timestamp, mut tx: std.bytes.Bytes)
+    fails { tls.RuleBroken, tls.CertRejected, BadHello, Unsupported } {
+    let .Some(hello) = read_server_hello(msg, c.spec, seed_32(c.seed, "session id"))? else {
+        if c.retried { fail broken(.IllegalParameter) }
+        return tls12_enter(mut c, msg, roots)?
+    }
+    if c.retried && hello.retry { fail broken(.SecondHelloRetry) }
+    if c.retried && hello.suite != c.suite { fail broken(.IllegalParameter) }
+    c.suite = hello.suite
+    if hello.retry { return on_retry(mut c, hello, msg, now, mut tx)? }
+    let offered = std.mem.replace(mut c.offered, .None)
+    defer { wipe_opt_ticket(mut offered) }
+    let psk: [u8; 48] = [0; 48]
+    defer { std.mem.volatile_zero(mut psk) }
+    if hello.pre_shared_key is .Some(body) {
+        select_psk(offered, c.suite, msg, body, roots, mut psk)?
+        c.trust = roots.fingerprint()
+        c.resumed = true
+    }
+    let share = hello.key_share ?? fail broken(.MissingExtension)
+    let group = wire_u16(mut share, msg)?
+    let peer = wire_vec(mut share, msg, 2)?
+    wire_done(share)?
+    let sent: bool = if c.retry_group is .Some(asked) { group == asked } else { c.spec.share_groups().contains(group) }
+    if !sent { fail broken(.IllegalParameter) }
+    // Pre-size for the largest shared secret (66 B for P-521, 64 B for hybrid ML-KEM+X25519) so
+    // pushing the second half of a hybrid exchange never reallocates and frees an unwiped buffer.
+    let shared = std.bytes.Bytes.with_capacity(P521_SHARED_LEN)
+    defer { shared.zeroize() }
+    try {
+        push_shared_secret(mut shared, c.seed, group, spec_reuses_x25519(c.spec), msg[peer.at..peer.end])?
+    } catch { BadShare { .. } => fail broken(.BadKeyShare) }
+    c.messages.push_bytes(msg)
+    let hash = c.suite.hash()
+    enter_handshake(mut c.secrets, hash, psk[0..hash.len()], shared, c.messages)
+    // The seed's last use: no key can be derived from this side again.
+    std.mem.volatile_zero(mut c.seed)
+    install(mut c.read, c.suite, c.secrets.server)
+    install(mut c.write, c.suite, c.secrets.client)
+    c.keyed = true
+    c.phase = .EncryptedExtensions
+}
+
+/// Answers a HelloRetryRequest (§4.1.4) with a second hello.
+priv fn on_retry(mut c: TlsClient, hello: ServerHelloParts, msg: [u8], now: std.time.Timestamp, mut tx: std.bytes.Bytes) fails { tls.RuleBroken, BadHello, Unsupported } {
+    let retry = HelloRetry { group: .None, cookie: [] }
+    if hello.key_share is .Some(body) {
+        let r = body
+        let group = wire_u16(mut r, msg)?
+        wire_done(r)?
+        // A group whose share it already has would change nothing.
+        if !spec_offers_group(c.spec, group) || c.spec.share_groups().contains(group) { fail broken(.IllegalParameter) }
+        retry.group = .Some(group)
+    }
+    if hello.cookie is .Some(body) {
+        let r = body
+        let cookie = wire_vec(mut r, msg, 2)?
+        wire_done(r)?
+        // Past this no hello has room for it, and no server sends one.
+        if wire_len(cookie) == 0 || wire_len(cookie) > 0x8000 { fail broken(.IllegalParameter) }
+        retry.cookie = std.slice.to_vec(msg[cookie.at..cookie.end])
+    }
+    if retry.group is .None && retry.cookie.is_empty() { fail broken(.IllegalParameter) }
+    // §4.1.2, §4.2.11.2: drop an offered PSK whose hash does not match the retry's suite.
+    let hash = c.suite.hash()
+    if c.offered is .Some(t) && t.version == TLS_1_3 { retry.first_psk_len = psk_extension_len(t.bytes.len(), t.suite.hash()) }
+    if !retry_keeps_ticket(c.offered, hash, now) { wipe_opt_ticket(mut c.offered) }
+    // §4.4.1: the first hello stands in the transcript as its hash.
+    let digest: [u8; 48] = [0; 48]
+    tls.hash_into(hash, c.messages, mut digest[0..hash.len()])
+    c.messages.clear()
+    c.messages.push_byte(HS_MESSAGE_HASH)
+    c.messages.push_u24_be(hash.len().to_u32())
+    c.messages.push_bytes(digest[0..hash.len()])
+    c.messages.push_bytes(msg)
+    let second = std.bytes.Bytes.new()
+    try {
+        write_client_hello(c.spec, c.host, c.seed, retry, c.offered, now, c.messages, mut second)?
+    } catch {
+        HelloError.UnsupportedGroup { group } => fail Unsupported.Group { group }
+        HelloError.BadServerName => fail broken(.InternalError)
+    }
+    push_ccs(mut c, mut tx)
+    tls.push_plain_record(.Handshake, TLS_1_2, second, mut tx)
+    c.messages.push_bytes(second)
+    c.retry_group = retry.group
+    c.retried = true
+}
+
+/// Checks the server's Finished, answers with the client's flight and moves to application keys.
+priv fn on_finished(mut c: TlsClient, msg: [u8], mut tx: std.bytes.Bytes) fails { tls.RuleBroken } {
+    let hash = c.suite.hash()
+    let n = hash.len()
+    let want: [u8; 48] = [0; 48]
+    defer { std.mem.volatile_zero(mut want) }
+    finished_into(c.secrets.server, hash, c.messages, mut want[0..n])
+    if !std.crypto.ct_eq(want[0..n], msg[4..msg.len]) { fail broken(.BadFinished) }
+    c.messages.push_bytes(msg)
+    // The application secrets cover the messages up to here, and Finished still needs the
+    // client's handshake secret.
+    let base = c.secrets.client
+    enter_application(mut c.secrets, hash, c.messages)
+    push_ccs(mut c, mut tx)
+    let out = std.bytes.Bytes.new()
+    defer { out.zeroize() }
+    if c.negotiated.alps is .Some(_) {
+        // ALPS: the client's settings go in an EncryptedExtensions of its own. Chrome's are empty.
+        out.push_bytes(b"\x08\x00\x00\x06\x00\x04")
+        out.push_u16_be(c.negotiated.alps_code)
+        out.push_u16_be(0)
+        c.messages.push_bytes(out)
+    }
+    if c.cert_requested {
+        // §4.4.2: no certificate to give.
+        out.push_bytes(b"\x0b\x00\x00\x04\x00\x00\x00\x00")
+        c.messages.push_bytes(b"\x0b\x00\x00\x04\x00\x00\x00\x00")
+    }
+    let mine: [u8; 48] = [0; 48]
+    finished_into(base, hash, c.messages, mut mine[0..n])
+    std.mem.volatile_zero(mut base)
+    out.push_byte(HS_FINISHED)
+    out.push_u24_be(n.to_u32())
+    out.push_bytes(mine[0..n])
+    std.mem.volatile_zero(mut mine)
+    // BoringSSL puts its whole flight in one record.
+    c.write.seal(.Handshake, out, mut tx)
+    c.messages.push_bytes(out.view_range(out.len() - 4 - n, out.len()))
+    enter_resumption(mut c.secrets, hash, c.messages)
+    install(mut c.read, c.suite, c.secrets.server)
+    install(mut c.write, c.suite, c.secrets.client)
+    c.messages.clear()
+    c.idle = 0
+    c.phase = .Connected
+}
+
+/// Keeps a post-handshake NewSessionTicket (§4.6.1), bounded to the newest two.
+priv fn on_new_session_ticket(mut c: TlsClient, msg: [u8], now: std.time.Timestamp) fails { BadHello, tls.RuleBroken } {
+    let parsed = read_new_session_ticket(msg)?
+    if parsed.lifetime == 0 || wire_len(parsed.ticket) > TICKET_MAX_LEN { return }
+    let psk: [u8; 48] = [0; 48]
+    ticket_psk_into(c.secrets.stage, c.suite.hash(), msg[parsed.nonce.at..parsed.nonce.end], mut psk)
+    let host: str = match c.name {
+        tls.ServerName.Dns { name } => name.clone()
+        _ => c.host.clone()
+    }
+    let bytes = std.bytes.Bytes.with_capacity(wire_len(parsed.ticket))
+    bytes.push_bytes(msg[parsed.ticket.at..parsed.ticket.end])
+    let ticket = Ticket {
+        host, suite: c.suite, alpn: c.negotiated.alpn.clone(),
+        lifetime: std.num.min(parsed.lifetime, TICKET_MAX_LIFETIME), received: now,
+        name: c.name.clone(), trust: c.trust, age_add: parsed.age_add, bytes, psk: psk_bytes(psk),
+    }
+    std.mem.volatile_zero(mut psk)
+    if c.tickets.len() >= TICKETS_MAX {
+        // Wipe in place before `remove(0)` copies the ticket out through `Result`.
+        c.tickets[0].wipe()
+        if (try c.tickets.remove(0)) is .Ok(old) { old.wipe() }
+    }
+    c.tickets.push(move ticket)
+}
+
+/// The server moved to its next key, and may ask for ours to move too (§4.6.3).
+priv fn on_key_update(mut c: TlsClient, msg: [u8], mut tx: std.bytes.Bytes) fails { tls.RuleBroken } {
+    if msg.len != 5 { fail broken(.Decode) }
+    if msg[4] > 1 { fail broken(.IllegalParameter) }
+    update_secret(mut c.secrets.server, c.suite.hash())
+    install(mut c.read, c.suite, c.secrets.server)
+    if msg[4] == 1 {
+        if c.spec.defer_key_update { c.key_update_pending = true } else { update_write_key(mut c, mut tx) }
+    }
+}
+
+/// Announces the next write key under this one, then moves to it (§7.2).
+priv fn update_write_key(mut c: TlsClient, mut tx: std.bytes.Bytes) {
+    c.key_update_pending = false
+    c.write.seal(.Handshake, b"\x18\x00\x00\x01\x00", mut tx)
+    update_secret(mut c.secrets.client, c.suite.hash())
+    install(mut c.write, c.suite, c.secrets.client)
+}

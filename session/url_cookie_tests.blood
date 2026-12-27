@@ -1,0 +1,361 @@
+namespace bloody_impersonate
+
+priv fn url_facts(profile: Profile, mode: RequestMode, method: str, url: str, page: str, site: Site) -> HeaderFacts {
+    let u = parse_whatwg_url(url) ?? http.Url { scheme: .Https, host: "example.com", port: 443, target: "/" }
+    let p: Option<http.Url> = if page.is_empty() { .None } else { parse_whatwg_url(page) }
+    HeaderFacts { profile, mode, method: method.clone(), site, url: u, page: p, tainted: false, cookie: .None, body_len: 0, http2: true }
+}
+
+test "WHATWG caller URLs match Brave 158, Firefox 161 and WHATWG URL Standard" {
+    // Expected (authority, :path) captured from Brave 158.1.100.59 & Firefox 161.0 on local HTTPS,
+    // plus WHATWG URL Standard §4.3 (URL parsing) and §4.5 (URL serializing) for IDN / default ports.
+    let cases: Vec<(str, str, str)> = [
+        // Spaces, tabs, CR/LF (WHATWG §4.3)
+        ("https://a.localhost/a b?c d", "a.localhost", "/a%20b?c%20d"),
+        ("  https://a.localhost/a\tb\rc\nd  ", "a.localhost", "/abcd"),
+        // Quotes: path encodes ", keeps '; special-query encodes " and ' (WHATWG §4.3; Brave/FF capture)
+        ("https://a.localhost/a\"b'c?d=\"e\"&f='g'", "a.localhost", "/a%22b'c?d=%22e%22&f=%27g%27"),
+        // Non-ASCII UTF-8 percent-encoded in uppercase hex (WHATWG §1.3; Brave/FF capture)
+        ("https://a.localhost/café?q=π", "a.localhost", "/caf%C3%A9?q=%CF%80"),
+        // Invalid percent escapes preserved verbatim (WHATWG §4.3; Brave/FF capture)
+        ("https://a.localhost/a%zz?b=%2", "a.localhost", "/a%zz?b=%2"),
+        // Encoded slash preserved, not treated as separator (WHATWG §4.3; Brave/FF capture)
+        ("https://a.localhost/a%2Fb%2fc", "a.localhost", "/a%2Fb%2fc"),
+        // Backslashes become '/' in authority/path, stay literal in query (WHATWG §4.3; Brave/FF capture)
+        ("https://a.localhost\\a\\b?c\\d", "a.localhost", "/a/b?c\\d"),
+        // Double slashes in path preserved; extra slashes after scheme ignored (WHATWG §4.3; Brave/FF capture)
+        ("https://a.localhost//a//b", "a.localhost", "//a//b"),
+        ("https:///a.localhost/x", "a.localhost", "/x"),
+        // Dot segments collapsed, including %2e / %2E variants (WHATWG §4.3; Brave/FF capture)
+        ("https://a.localhost/x/y/../z", "a.localhost", "/x/z"),
+        ("https://a.localhost/x/y/%2e%2e/z", "a.localhost", "/x/z"),
+        ("https://a.localhost/x/./%2E/y", "a.localhost", "/x/y"),
+        ("https://a.localhost/a/%2E.", "a.localhost", "/"),
+        ("https://a.localhost/a/b/..", "a.localhost", "/a/"),
+        // Empty query and '?' without path (WHATWG §4.3; Brave/FF capture)
+        ("https://a.localhost/eq?", "a.localhost", "/eq?"),
+        ("https://a.localhost?q=1", "a.localhost", "/?q=1"),
+        ("https://a.localhost?", "a.localhost", "/?"),
+        // Fragments stripped from wire target (WHATWG §4.5; Brave/FF capture)
+        ("https://a.localhost/fr#sec with \"quotes\"", "a.localhost", "/fr"),
+        // Userinfo stripped from authority/Host (RFC 9110 §4.2.4; WHATWG §4.3)
+        ("https://user:pass@a.localhost/ui#f", "a.localhost", "/ui"),
+        ("https://@a.localhost/ui", "a.localhost", "/ui"),
+        // Default ports and empty ':' omitted from authority (WHATWG §4.3; Brave/FF URL API)
+        ("https://A.LOCALHOST:443/Up", "a.localhost", "/Up"),
+        ("https://a.localhost:/ep", "a.localhost", "/ep"),
+        // Uppercase host lowercased, path case preserved (WHATWG §3.5; Brave/FF capture)
+        ("HTTPS://A.LOCALHOST:8443/UpCase", "a.localhost:8443", "/UpCase"),
+        // Trailing dot preserved in authority/Host (Brave/FF capture: "localhost.:PORT")
+        ("https://localhost.:8443/tdot", "localhost.:8443", "/tdot"),
+        // IDN hosts punycode-encoded, IDNA label separators normalized (WHATWG §3.5; Brave/FF URL API)
+        ("https://bücher.example/straße", "xn--bcher-kva.example", "/stra%C3%9Fe"),
+        ("https://a。b/x", "a.b", "/x"),
+        // Odd IPv4 forms normalized to dotted decimal (WHATWG §3.5; Brave/FF capture)
+        ("https://0x7f000001:8443/v4hex", "127.0.0.1:8443", "/v4hex"),
+        ("https://2130706433:8443/v4dec", "127.0.0.1:8443", "/v4dec"),
+        ("https://0177.0.0.1:8443/v4oct", "127.0.0.1:8443", "/v4oct"),
+        ("https://127.1:8443/v4short", "127.0.0.1:8443", "/v4short"),
+        ("https://127.0.0.1.:8443/v4dot", "127.0.0.1:8443", "/v4dot"),
+        // IPv6 compressed per RFC 5952 (WHATWG §3.5; Brave/FF capture)
+        ("https://[0000:0000:0000:0000:0000:0000:0000:0001]:8443/v6full", "[::1]:8443", "/v6full"),
+        ("https://[::FFFF:127.0.0.1]:8443/v6map", "[::ffff:7f00:1]:8443", "/v6map"),
+        ("https://[2001:db8:0:0:1::1]/v6norm", "[2001:db8::1:0:0:1]", "/v6norm"),
+    ]
+    for (raw, want_auth, want_path) in cases {
+        let .Some(u) = parse_whatwg_url(raw) else { assert false; continue }
+        assert authority_of(u) == want_auth
+        assert u.target == want_path
+    }
+    // http:// default port 80 is upgraded to https://:443 by web_url; port 81 fails NotHttps; invalid URLs return None.
+    let .Some(http_def) = parse_whatwg_url("http://EXAMPLE.COM:80/A") else { assert false; return }
+    let upgraded = web_url(http_def)?
+    assert authority_of(upgraded) == "example.com" && upgraded.port == 443 && upgraded.target == "/A"
+    for bad in [
+        "ftp://example.com/", "javascript:alert(1)", "https://a.localhost:0/",
+        "https://exa mple.com/", "https://127.0.0.256/", "https://example.com:99999/", "https:///",
+    ] {
+        assert parse_whatwg_url(bad) is .None
+    }
+}
+
+test "WHATWG Location resolution matches Brave 158, Firefox 161 and WHATWG URL Standard" {
+    let base = parse_whatwg_url("https://a.localhost:8443/u/loc/start?old=1") ?? { assert false; return }
+    // Expected (authority, :path) captured from Brave 158 & Firefox 161 302 Location redirects.
+    let cases: Vec<(str, str, str)> = [
+        ("/u/dest/a b?c d", "a.localhost:8443", "/u/dest/a%20b?c%20d"),
+        ("/u/dest/a\"b'c?d=\"e\"&f='g'", "a.localhost:8443", "/u/dest/a%22b'c?d=%22e%22&f=%27g%27"),
+        ("/u/dest/café?q=π", "a.localhost:8443", "/u/dest/caf%C3%A9?q=%CF%80"),
+        ("/u/dest/a%zz?b=%2", "a.localhost:8443", "/u/dest/a%zz?b=%2"),
+        ("/u/dest/a%2Fb%2fc", "a.localhost:8443", "/u/dest/a%2Fb%2fc"),
+        ("/u/dest/a\\b?c\\d", "a.localhost:8443", "/u/dest/a/b?c\\d"),
+        ("\\\\other.test:8443\\u\\dest\\bsauth", "other.test:8443", "/u/dest/bsauth"),
+        ("/u/dest//a//b", "a.localhost:8443", "/u/dest//a//b"),
+        ("//other.test:8443/u/dest/relhost", "other.test:8443", "/u/dest/relhost"),
+        ("////other.test:8443/x", "other.test:8443", "/x"),
+        ("../dest/x/y/../z", "a.localhost:8443", "/u/dest/x/z"),
+        ("%2e%2e/dest/x/y/%2e%2e/z", "a.localhost:8443", "/u/dest/x/z"),
+        ("/u/dest/eq?", "a.localhost:8443", "/u/dest/eq?"),
+        ("?", "a.localhost:8443", "/u/loc/start?"),
+        ("/u/dest/fr#sec", "a.localhost:8443", "/u/dest/fr"),
+        ("#onlyfrag", "a.localhost:8443", "/u/loc/start?old=1"),
+        ("https://u:p@a.localhost:8443/u/dest/ui", "a.localhost:8443", "/u/dest/ui"),
+        ("https://A.LOCALHOST:443/u/dest/up", "a.localhost", "/u/dest/up"),
+        ("https://localhost.:8443/u/dest/tdot", "localhost.:8443", "/u/dest/tdot"),
+        ("https://bücher.example/straße", "xn--bcher-kva.example", "/stra%C3%9Fe"),
+        ("https://0x7f000001:8443/u/dest/v4hex", "127.0.0.1:8443", "/u/dest/v4hex"),
+        ("https://127.1:8443/u/dest/v4short", "127.0.0.1:8443", "/u/dest/v4short"),
+        ("https://[0000:0000:0000:0000:0000:0000:0000:0001]:8443/u/dest/v6full", "[::1]:8443", "/u/dest/v6full"),
+        ("https://[::FFFF:127.0.0.1]:8443/u/dest/v6map", "[::ffff:7f00:1]:8443", "/u/dest/v6map"),
+    ]
+    for (loc, want_auth, want_path) in cases {
+        let .Some(next) = redirect_target_of(base, 302, [Header { name: "location", value: loc.clone() }])? else {
+            assert false
+            continue
+        }
+        assert authority_of(next) == want_auth
+        assert next.target == want_path
+    }
+    // Empty/whitespace Location does not redirect.
+    assert redirect_target_of(base, 302, [Header { name: "location", value: "" }])? is .None
+    assert redirect_target_of(base, 302, [Header { name: "location", value: "   " }])? is .None
+    // Non-HTTP(S) Location fails BadUrl; non-80 HTTP fails NotHttps.
+    assert (try redirect_target_of(base, 302, [Header { name: "location", value: "javascript:alert(1)" }])) is .Err(RequestError.BadUrl { .. })
+    assert (try redirect_target_of(base, 302, [Header { name: "location", value: "http://a.localhost:8080/x" }])) is .Err(RequestError.NotHttps { .. })
+}
+
+test "Referer normalization strips fragments/userinfo and encodes per WHATWG (Brave/FF capture)" {
+    let cases: Vec<(str, str)> = [
+        // Same-origin: full normalized URL, fragment & userinfo stripped (Brave 158 & Firefox 161 ref_fancy capture).
+        ("https://user:pass@A.LOCALHOST:8443/refpage/a b/café?q=\"x\"#frag", "https://a.localhost:8443/refpage/a%20b/caf%C3%A9?q=%22x%22"),
+        // Cross-origin: reduced to normalized origin + "/" (strict-origin-when-cross-origin).
+        ("https://user:pass@bücher.example:443/straße?a=1#frag", "https://xn--bcher-kva.example/"),
+        ("https://0x7f000001:8443/secret?tok=1", "https://127.0.0.1:8443/"),
+        ("https://[0000::0001]:443/secret", "https://[::1]/"),
+        ("https://localhost.:8443/secret", "https://localhost.:8443/"),
+    ]
+    for (raw_ref, want_ref) in cases {
+        let page = parse_whatwg_url(raw_ref) ?? { assert false; continue }
+        let tgt = parse_whatwg_url("https://a.localhost:8443/u/dest/from_ref") ?? { assert false; continue }
+        let site = site_between(.Some(page.clone()), tgt)
+        let f = HeaderFacts {
+            profile: .Chrome154, mode: .Fetch, method: "GET", site,
+            url: tgt, page: .Some(page), tainted: false, cookie: .None, body_len: 0, http2: true,
+        }
+        let hs = request_headers(f, [])
+        let got = header_value(hs, "referer") ?? ""
+        assert got == want_ref
+    }
+}
+
+test "RFC 6265bis cookie storage, public suffixes, 400-day cap, prefixes, ordering and limits" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000
+        let jar = http.CookieJar.new(http.CookieJarLimits { max_per_domain: COOKIE_SESSION_MAX_PER_DOMAIN })?
+
+        // 1. Public suffix refusal (RFC 6265bis §5.7 step 5): multi-label PSL & single-label localhost.
+        let f_shop = url_facts(.Chrome154, .Navigate, "GET", "https://shop.co.uk/", "", .None)
+        assert prepare_set_cookie(f_shop, "super=1; Domain=co.uk; Path=/", now) is .None
+        assert prepare_set_cookie(f_shop, "super=1; Domain=.CO.UK; Path=/", now) is .None
+        assert prepare_set_cookie(f_shop, "super=1; Domain=co.uk.; Path=/", now) is .None
+        // Last valid Domain overrides earlier public suffix (RFC 6265bis §5.6.3).
+        assert prepare_set_cookie(f_shop, "ok=1; Domain=co.uk; Domain=shop.co.uk; Path=/", now) is .Some(_)
+        let f_gh = url_facts(.Chrome154, .Navigate, "GET", "https://evil.github.io/", "", .None)
+        assert prepare_set_cookie(f_gh, "super=1; Domain=github.io; Path=/", now) is .None
+        // Exact match with public suffix downgrades to host-only (RFC 6265bis §5.7 step 5).
+        let f_couk = url_facts(.Chrome154, .Navigate, "GET", "https://co.uk/", "", .None)
+        let .Some(cooked_couk) = prepare_set_cookie(f_couk, "exact=1; Domain=co.uk; Path=/", now) else { assert false; return }
+        assert jar.store_set_cookie("co.uk", "/", true, cooked_couk, now)
+        assert jar.cookie_header("co.uk", "/", true, now) == .Some("exact=1")
+        assert jar.cookie_header("shop.co.uk", "/", true, now) is .None
+        // __Host- with Domain=co.uk on co.uk must still be rejected (RFC 6265bis §5.7 step 14).
+        assert prepare_set_cookie(f_couk, "__Host-bad=1; Secure; Path=/; Domain=co.uk", now) is .None
+        // Single-label localhost on a.localhost rejected; on localhost stored host-only (Brave/FF capture).
+        assert !jar.store_set_cookie("a.localhost", "/", true, "lh=1; Domain=localhost; Path=/", now)
+        assert jar.store_set_cookie("localhost", "/", true, "lh=1; Domain=localhost; Path=/", now)
+        assert jar.cookie_header("localhost", "/", true, now) == .Some("lh=1")
+        assert jar.cookie_header("a.localhost", "/", true, now) is .None
+
+        // 2. 400-day cap (RFC 6265bis §5.6.1 & §5.6.2; Firefox 161 capture: 400.0 days).
+        let f_ex = url_facts(.Firefox160, .Navigate, "GET", "https://cap.example/", "", .None)
+        let cap_cases: Vec<(str, str, Option<i64>)> = [
+            ("ma_over", "ma_over=1; Max-Age=99999999; Path=/", .Some(now + COOKIE_MAX_LIFETIME_SECS)),
+            ("ma_huge", "ma_huge=1; Max-Age=99999999999999999999999; Path=/", .Some(now + COOKIE_MAX_LIFETIME_SECS)),
+            ("ma_exact", "ma_exact=1; Max-Age=34560000; Path=/", .Some(now + COOKIE_MAX_LIFETIME_SECS)),
+            ("ma_short", "ma_short=1; Max-Age=60; Expires=Wed, 01 Jan 2099 00:00:00 GMT; Path=/", .Some(now + 60)),
+            ("exp_over", "exp_over=1; Expires=Wed, 01 Jan 2099 00:00:00 GMT; Path=/", .Some(now + COOKIE_MAX_LIFETIME_SECS)),
+            ("exp_badma", "exp_badma=1; Max-Age=abc; Expires=Wed, 01 Jan 2099 00:00:00 GMT; Path=/", .Some(now + COOKIE_MAX_LIFETIME_SECS)),
+            ("exp_2d", "exp_2d=1; Expires=01-Jan-69 00:00:00 GMT; Path=/", .Some(now + COOKIE_MAX_LIFETIME_SECS)),
+            ("sess", "sess=1; Path=/", .None),
+        ]
+        for (name, hdr, want_exp) in cap_cases {
+            let .Some(cooked) = prepare_set_cookie(f_ex, hdr, now) else { assert false; continue }
+            assert jar.store_set_cookie("cap.example", "/", true, cooked, now)
+            let found: Vec<Option<i64>> = [c.expires_at for c in jar.matching_cookies("cap.example", "/", true, now) if c.name == name]
+            assert found.len() == 1 && found[0] == want_exp
+        }
+        // Negative Max-Age deletes immediately even when Expires is far in the future (RFC 6265bis §5.6.2).
+        let .Some(del_cooked) = prepare_set_cookie(f_ex, "ma_short=0; Max-Age=-1; Expires=Wed, 01 Jan 2099 00:00:00 GMT; Path=/", now) else { assert false; return }
+        assert jar.store_set_cookie("cap.example", "/", true, del_cooked, now)
+        let after_del: Vec<Option<i64>> = [c.expires_at for c in jar.matching_cookies("cap.example", "/", true, now) if c.name == "ma_short"]
+        assert after_del.is_empty()
+
+        // 3. Prefixes, Secure from HTTP, HTTP shadowing Secure, SameSite=None without Secure, control bytes, limits (RFC 6265bis §5.6-5.7; Brave/FF capture).
+        assert !jar.store_set_cookie("sec.example", "/", false, "s=1; Secure", now)
+        assert jar.store_set_cookie("sec.example", "/", true, "s=1; Path=/a; Secure", now)
+        assert !jar.store_set_cookie("sec.example", "/", false, "s=2; Path=/a/b", now)
+        assert !jar.store_set_cookie("sec.example", "/", true, "n=1; SameSite=None", now)
+        assert !jar.store_set_cookie("sec.example", "/", true, "__host-a=1; Path=/", now)
+        assert !jar.store_set_cookie("sec.example", "/", true, "__secure-a=1; Path=/", now)
+        assert !jar.store_set_cookie("sec.example", "/", true, "__Host-a=1; Secure", now)
+        assert jar.store_set_cookie("sec.example", "/", true, "__host-ok=1; Secure; Path=/; Domain=", now)
+        assert prepare_set_cookie(f_ex, "ctl=a\x01b; Path=/", now) is .None
+        assert prepare_set_cookie(f_ex, "del=a\x7fb; Path=/", now) is .None
+
+        // 4. 4096-byte cookie limit and 1024-byte attribute limit (RFC 6265bis §5.6; Brave/FF capture).
+        let v4091 = std.text.repeat("x", 4091)
+        let v4092 = std.text.repeat("x", 4092)
+        assert jar.store_set_cookie("lim.example", "/c/set", true, "k4096=$v4091; Path=/", now)
+        assert !jar.store_set_cookie("lim.example", "/c/set", true, "k4097=$v4092; Path=/", now)
+        let p1023 = std.text.repeat("a", 1023)
+        let p1024 = std.text.repeat("a", 1024)
+        assert jar.store_set_cookie("lim.example", "/c/set", true, "p1024=1; Path=/$p1023", now)
+        assert jar.store_set_cookie("lim.example", "/c/set", true, "p1025=1; Path=/$p1024", now)
+        let lim_hdr = jar.cookie_header("lim.example", "/c/echo", true, now) ?? ""
+        assert lim_hdr.contains("p1025=1") && !lim_hdr.contains("p1024=1")
+
+        // 5. Ordering (longest path first, then earliest creation) and replacement keeps creation time (RFC 6265bis §5.7 step 22, §5.8.3; Firefox 161 capture).
+        assert jar.store_set_cookie("ord.example", "/", true, "ord1=1; Path=/c", now)
+        assert jar.store_set_cookie("ord.example", "/", true, "ord2=2; Path=/c/echo", now)
+        assert jar.store_set_cookie("ord.example", "/", true, "ord3=3; Path=/c", now)
+        assert jar.store_set_cookie("ord.example", "/", true, "ord1=1new; Path=/c", now)
+        assert jar.cookie_header("ord.example", "/c/echo", true, now) == .Some("ord2=2; ord1=1new; ord3=3")
+
+        // 6. Per-domain limit raised to 180 (matching Chrome/Brave and Firefox).
+        for i in 0u64..180u64 {
+            assert jar.store_set_cookie("many.example", "/", true, "c$i=1; Path=/", now)
+        }
+        assert jar.matching_cookies("many.example", "/", true, now).len() == 180
+    }
+}
+
+test "SameSite storage and sending enforce schemeful Same-Site, PSL sites, attribute bugs and Firefox redirect chain" {
+    provide { std.sys.Random.Live } {
+        let now: i64 = 1_700_000_000
+        let jar = http.CookieJar.new()?
+        for (name, rest) in [("s", "; SameSite=Strict"), ("l", "; SameSite=Lax"), ("n", "; SameSite=None"), ("b", "")] {
+            assert jar.store_set_cookie("shop.example", "/", true, "$name=1; Path=/; Secure$rest", now)
+            assert jar.store_set_cookie("a.github.io", "/", true, "$name=1; Path=/; Secure$rest", now)
+        }
+
+        // Schemeful Same-Site (RFC 6265bis §5.2): http://shop.example -> https://shop.example is cross-site.
+        let f_scheme = url_facts(.Chrome154, .Fetch, "GET", "https://shop.example/api", "http://shop.example/", .SameSite)
+        assert cookies_for(jar, f_scheme, now) == "n=1"
+        assert !may_store(f_scheme, "x=1; SameSite=Lax")
+
+        // Shared-hosting PSL: a.github.io and b.github.io are cross-site (RFC 6265bis §5.2).
+        let f_gh = url_facts(.Chrome154, .Fetch, "GET", "https://a.github.io/api", "https://b.github.io/", .SameSite)
+        assert cookies_for(jar, f_gh, now) == "n=1"
+        assert !may_store(f_gh, "x=1; SameSite=Strict")
+
+        // Cookie named `SameSite=None` without a SameSite attribute must NOT spoof SameSite=None in may_store.
+        let f_xs_chrome = url_facts(.Chrome154, .Fetch, "GET", "https://shop.example/api", "https://other.test/", .CrossSite)
+        assert !may_store(f_xs_chrome, "SameSite=None")
+        assert !may_store(f_xs_chrome, "SameSite=None; Path=/")
+        // Valueless trailing `; SameSite` resets to default (Lax in Chromium, None in Firefox; Brave/FF capture).
+        assert !may_store(f_xs_chrome, "a=1; SameSite=None; SameSite")
+        let f_xs_ff = url_facts(.Firefox160, .Fetch, "GET", "https://shop.example/api", "https://other.test/", .CrossSite)
+        assert may_store(f_xs_ff, "a=1; SameSite=Lax; SameSite")
+
+        // Redirect chain A -> B -> A (page & url same-origin, f.site == CrossSite):
+        // Firefox 161 withholds Strict/Lax; Brave 158 sends them (captured on aba_fetch).
+        let f_aba_ff = url_facts(.Firefox160, .Fetch, "GET", "https://shop.example/api", "https://shop.example/", .CrossSite)
+        assert cookies_for(jar, f_aba_ff, now) == "n=1; b=1"
+        let f_aba_ch = url_facts(.Chrome154, .Fetch, "GET", "https://shop.example/api", "https://shop.example/", .CrossSite)
+        assert cookies_for(jar, f_aba_ch, now) == "s=1; l=1; n=1; b=1"
+    }
+}
+
+priv fn serve_url_cookie_h2(listener: std.os.Fd, pki: TestPki) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return
+    defer { std.sys.Net.close(move fd) ?? () }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let .Some(session) = test_accept(fd, pki, "h2", mut rx, mut tx) else { return }
+    let plain = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Server, http.H2Config { max_body: 1_000_000 }, mut out)
+    let ended = false
+    while !ended {
+        let at: u64 = 0
+        while (h2.receive(plain, mut at, mut out) ?? .None) is .Some(event) {
+            let http.H2Event.Message { stream, message } = event else { continue }
+            let path = ""
+            let seen = ""
+            for h in message.headers {
+                let name = h.name.view_of().to_str() ?? ""
+                let value = h.value.view_of().to_str() ?? ""
+                if name == ":path" { path = value.clone() }
+                if name is ":authority" | ":path" | "referer" | "cookie" { seen.push("$name=$value|") }
+            }
+            let reply = if path == "/go" {
+                let r = http.H2Message.response(302, "")
+                r.headers.push(http.H2Field { name: std.bytes.of_str("location"), value: std.bytes.of_str("/x/y/%2e%2e/café?q=\"v\"") })
+                r.headers.push(http.H2Field { name: std.bytes.of_str("set-cookie"), value: std.bytes.of_str("cap=1; Max-Age=99999999; Path=/") })
+                r
+            } else {
+                http.H2Message.response(200, seen)
+            }
+            h2.respond(stream, move reply, mut out) ?? ()
+            if path == "/end" { ended = true }
+        }
+        plain.consume(at)
+        tx.reserve(tls.sealed_len(out.len()))
+        let _ = session.seal(out, mut tx)
+        out.clear()
+        std.sys.Net.send(fd, tx) ?? ()
+        tx.clear()
+        if ended { break }
+        if (std.sys.Net.recv_upto(fd, mut rx, 65536) ?? 0) == 0 { break }
+        while !((session.open(mut rx, mut plain, mut tx) ?? .PeerClosed) is .NeedMore | .PeerClosed) {}
+    }
+    session.close_notify(mut tx)
+    std.sys.Net.send(fd, tx) ?? ()
+}
+
+priv fn browse_url_cookie_h2(port: u16, pki: TestPki) -> (str, str, Option<i64>, u64)
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let roots = test_roots(pki) ?? tls.TrustStore.new()
+    let s = Session.with_roots(SessionOptions { timeout_ms: 8000 }, roots) ?? return ("", "", .None, 0)
+    defer { s.close() }
+    let r1 = visit(mut s, Request {
+        url: "https://u:p@WWW.EXAMPLE.COM:$port\\a\\b\\%2e%2e\\café?q=\"1\"&e='2'#frag"
+        headers: [Header { name: "Referer", value: "https://u:p@WWW.EXAMPLE.COM:$port/from a/café?r=\"x\"#top" }]
+    })
+    let r2 = visit(mut s, Request { url: "https://$HOST:$port/go" })
+    let now = test_now().ns / 1_000_000_000
+    let cap_exp: Option<i64> = match s.cookies.matching_cookies(HOST, "/", true, now).get_cloned(0) {
+        .Some(c) => c.expires_at
+        .None => .None
+    }
+    let lim = s.cookies.limits().max_per_domain
+    let _ = visit(mut s, Request { url: "https://$HOST:$port/end" })
+    (r1, r2, cap_exp, lim)
+}
+
+test "Session sends WHATWG :authority, :path and Referer and caps stored cookies at 400 days on the wire" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            defer { std.sys.Net.close(move ln) ?? () }
+            let port = std.sys.Net.local_port(ln) ?? 0
+            let (_, (r1, r2, cap_exp, lim)) = all { serve_url_cookie_h2(ln, pki), browse_url_cookie_h2(port, pki) }
+            assert r1 == "200 :authority=$HOST:$port|:path=/a/caf%C3%A9?q=%221%22&e=%272%27|referer=https://$HOST:$port/from%20a/caf%C3%A9?r=%22x%22|"
+            assert r2 == "200 :authority=$HOST:$port|:path=/x/caf%C3%A9?q=%22v%22|cookie=cap=1|"
+            let now = test_now().ns / 1_000_000_000
+            assert cap_exp == .Some(now + COOKIE_MAX_LIFETIME_SECS)
+            assert lim == COOKIE_SESSION_MAX_PER_DOMAIN
+        }
+    }
+}

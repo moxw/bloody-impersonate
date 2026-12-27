@@ -1,0 +1,1061 @@
+namespace bloody_impersonate
+
+/// What the test site answers: status, headers, body. `/end` is the last page it serves.
+priv fn site_page(path: str, seen: str, other: u16) -> (u16, Vec<(str, str)>, str) {
+    match path {
+        "/set" => (302, [("location", "see?x=y"), ("set-cookie", "a=1; Path=/; Secure"), ("set-cookie", "b=2; Path=/elsewhere")], "")
+        "/loop" => (302, [("location", "/loop")], "")
+        "/form" => (303, [("location", "/see")], "")
+        "/keep" => (307, [("location", "/see")], "")
+        "/away" => (302, [("location", "https://$HOST:$other/see")], "")
+        "/plain" => (302, [("location", "http://$HOST:8080/")], "")
+        "/packed" => (200, [("content-encoding", "identity")], "packed")
+        _ => (200, [("x-one", "1")], seen.clone())
+    }
+}
+
+/// Serves connections one after another until `/end` is asked for, and answers how many there were.
+/// It hangs up right after `/bye`, and turns the first request to `/busy` away unread.
+priv fn serve_site(listener: std.os.Fd, pki: TestPki, other: u16) -> u64 needs { std.sys.Net } {
+    let refused = false
+    let ended = false
+    loop (count: u64 = 1) {
+        let fd = std.sys.Net.accept(listener) ?? return 0
+        defer { std.sys.Net.close(move fd) ?? () }
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let .Some(session) = test_accept(fd, pki, "h2", mut rx, mut tx) else { return 0 }
+        let plain = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let h2 = http.H2Conn.open(.Server, http.H2Config { max_body: 1_000_000 }, mut out)
+        let bye = false
+        while !bye {
+            let at: u64 = 0
+            loop {
+                let .Some(event) = (h2.receive(plain, mut at, mut out) ?? .None) else { break }
+                let http.H2Event.Message { stream, message } = event else { continue }
+                let path = ""
+                let seen = ""
+                for h in message.headers {
+                    let name = h.name.view_of().to_str() ?? ""
+                    let value = h.value.view_of().to_str() ?? ""
+                    if name == ":path" { path = value.clone() }
+                    if name is ":method" | ":path" | "cookie" | "origin" | "referer" | "sec-fetch-site" | "authorization" | "content-type" { seen.push("$name=$value|") }
+                }
+                seen.push("${message.body.len()}")
+                if path == "/busy" && !refused {
+                    refused = true
+                    h2.reset(stream, .RefusedStream, mut out)
+                    continue
+                }
+                let (status, headers, body) = site_page(path, seen, other)
+                let reply = http.H2Message.response(status, body)
+                for (name, value) in headers { reply.headers.push(http.H2Field { name: std.bytes.of_str(name), value: std.bytes.of_str(value) }) }
+                h2.respond(stream, move reply, mut out) ?? ()
+                bye = path == "/bye" || path == "/end"
+                ended = path == "/end"
+            }
+            plain.consume(at)
+            tx.reserve(tls.sealed_len(out.len()))
+            let _ = session.seal(out, mut tx)
+            out.clear()
+            std.sys.Net.send(fd, tx) ?? ()
+            tx.clear()
+            if bye { break }
+            if (std.sys.Net.recv_upto(fd, mut rx, 65536) ?? 0) == 0 { break }
+            while !((session.open(mut rx, mut plain, mut tx) ?? .PeerClosed) is .NeedMore | .PeerClosed) {}
+        }
+        session.close_notify(mut tx)
+        std.sys.Net.send(fd, tx) ?? ()
+        if ended { break count }
+        continue(count + 1)
+    }
+}
+
+/// What the site saw of the request that was answered last.
+priv fn visit(mut s: Session, move r: Request) -> str
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let end = try s.request(move r)
+    match end {
+        .Ok(got) => "${got.status} ${got.body.view_of().to_str() ?? "?"}"
+        .Err(error) => std.text.show(error)
+    }
+}
+
+priv fn browse(port: u16, other: u16, pki: TestPki) -> Vec<str> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let at = "https://$HOST:$port"
+    let roots = test_roots(pki) ?? tls.TrustStore.new()
+    let s = Session.with_roots(SessionOptions { max_redirects: 3, timeout_ms: 8000 }, roots) ?? return []
+    let auth: Vec<Header> = [Header { name: "Authorization", value: "secret" }, Header { name: "Cookie", value: "own=1" }]
+    let out: Vec<str> = []
+    out.push(visit(mut s, Request { url: "$at/set" }))
+    out.push(visit(mut s, Request { url: "$at/form", method: "POST", body: [1, 2, 3], headers: [Header { name: "Content-Type", value: "text/plain" }] }))
+    out.push(visit(mut s, Request { url: "$at/keep", method: "POST", body: [1, 2, 3], mode: .Fetch }))
+    out.push(visit(mut s, Request { url: "$at/see", headers: auth.clone() }))
+    out.push(visit(mut s, Request { url: "$at/away", headers: auth.clone() }))
+    out.push(visit(mut s, Request { url: "$at/loop" }))
+    out.push(visit(mut s, Request { url: "$at/plain" }))
+    out.push(visit(mut s, Request { url: "$at/packed" }))
+    out.push(visit(mut s, Request { url: "$at/busy", method: "POST" }))
+    out.push(visit(mut s, Request { url: "$at/bye", mode: .Fetch }))
+    out.push(visit(mut s, Request { url: "$at/a b" }))
+    let _ = visit(mut s, Request { url: "https://$HOST:$other/end" })
+    let _ = visit(mut s, Request { url: "$at/end" })
+    s.close()
+    out
+}
+
+test "a session keeps cookies and connections, and follows redirects as browsers do" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let one = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let two = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 }) catch {
+                error => {
+                    std.sys.Net.close(move one) ?? ()
+                    fail error
+                }
+            }
+            let port = std.sys.Net.local_port(one) ?? 0
+            let other = std.sys.Net.local_port(two) ?? 0
+            let (first, second, saw) = all { serve_site(one, pki, other), serve_site(two, pki, port), browse(port, other, pki) }
+            std.sys.Net.close(move one) ?? ()
+            std.sys.Net.close(move two) ?? ()
+            let at = "https://$HOST:$port"
+            let expected: Vec<str> = [
+                "200 :method=GET|:path=/see?x=y|sec-fetch-site=none|cookie=a=1|0"
+                "200 :method=GET|:path=/see|sec-fetch-site=same-origin|referer=$at/|cookie=a=1|0"
+                "200 :method=POST|:path=/see|origin=$at|sec-fetch-site=same-origin|referer=$at/|cookie=a=1|3"
+                "200 :method=GET|:path=/see|authorization=secret|sec-fetch-site=none|cookie=own=1|cookie=a=1|0"
+                "200 :method=GET|:path=/see|sec-fetch-site=none|cookie=a=1|0"
+                std.text.show(RequestError.TooManyRedirects)
+                std.text.show(RequestError.NotHttps { url: "http://$HOST:8080/" })
+                "200 packed"
+                "200 :method=POST|:path=/busy|origin=$at|sec-fetch-site=same-origin|referer=$at/|cookie=a=1|0"
+                "200 :method=GET|:path=/bye|sec-fetch-site=same-origin|referer=$at/|cookie=a=1|0"
+                "200 :method=GET|:path=/a%20b|sec-fetch-site=none|cookie=a=1|0"
+            ]
+            for i in 0u64..expected.len() { assert saw.get_cloned(i) == .Some(expected[i].clone()) }
+            // One connection carried everything up to `/bye`, and one more the rest.
+            assert first == 2 && second == 1
+        }
+    }
+}
+
+/// Answers one HTTP/1.1 request per reply, and hangs up after the first and the last.
+priv fn serve_h1(listener: std.os.Fd, pki: TestPki, replies: Vec<Vec<u8>>) -> str needs { std.sys.Net } {
+    let seen = std.bytes.Bytes.new()
+    let next: u64 = 0
+    while next < replies.len() {
+        let fd = std.sys.Net.accept(listener) ?? return "no connection"
+        defer { std.sys.Net.close(move fd) ?? () }
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let .Some(session) = test_accept(fd, pki, "http/1.1", mut rx, mut tx) else { return "no handshake" }
+        while next < replies.len() {
+            let mark = seen.len()
+            while !seen.view_range(mark, seen.len()).ends_with("\r\n\r\n") {
+                while !((session.open(mut rx, mut seen, mut tx) ?? .PeerClosed) is .NeedMore | .PeerClosed) {}
+                if seen.len() > mark { continue }
+                if (std.sys.Net.recv_upto(fd, mut rx, 65536) ?? 0) == 0 { break }
+            }
+            tx.reserve(tls.sealed_len(replies[next].len()))
+            let _ = session.seal(replies[next], mut tx)
+            next += 1
+            if next == 1 { break }
+            std.sys.Net.send(fd, tx) ?? ()
+            tx.clear()
+        }
+        session.close_notify(mut tx)
+        std.sys.Net.send(fd, tx) ?? ()
+    }
+    seen.to_str() ?? "?"
+}
+
+priv fn browse_h1(port: u16, pki: TestPki) -> Vec<str> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let s = Session.with_roots(SessionOptions { profile: .Firefox160, timeout_ms: 8000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return []
+    let out = [visit(mut s, Request { url: "https://$HOST:$port$path" }) for path in ["/eof", "/gzip", "/chunked"]]
+    s.close()
+    out
+}
+
+test "a server without HTTP/2 is spoken to in HTTP/1.1" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let gzip = std.text.from_hex(VEC_GZ_MSG)?
+            let replies: Vec<Vec<u8>> = [
+                std.bytes.of_str("HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\n\r\nto the end")
+                std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${gzip.len()}\r\n\r\n")
+                std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n")
+            ]
+            replies[1].append_copy(gzip)
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            let port = std.sys.Net.local_port(listener) ?? 0
+            let (seen, got) = all { serve_h1(listener, pki, replies), browse_h1(port, pki) }
+            std.sys.Net.close(move listener) ?? ()
+            assert got == ["200 to the end", "200 hello bloody world", "200 hi"]
+            let requests = seen.split("\r\n\r\n")
+            assert requests.len() == 4 && requests[1].starts_with("GET /gzip HTTP/1.1\r\nHost: $HOST:$port\r\nUser-Agent: Mozilla/5.0 ")
+            assert requests[1].contains("\r\nConnection: keep-alive\r\nCookie: a=1\r\nUpgrade-Insecure-Requests: 1\r\n")
+        }
+    }
+}
+
+test "what can't be sent is refused before anything goes out" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        provide { Loopback } {
+            let s = Session.with_roots(SessionOptions {}, tls.TrustStore.new())?
+            defer { s.close() }
+            for (url, method, header, end) in [
+                ("ftp://a/", "GET", "x", RequestError.BadUrl { url: "ftp://a/" })
+                ("http://a:81/", "GET", "x", RequestError.NotHttps { url: "http://a:81/" })
+                ("https://a/", "GE T", "x", RequestError.BadMethod { method: "GE T" })
+                ("https://a/", "GET", "Host", RequestError.BadHeader { name: "Host" })
+            ] {
+                let got = try s.request(Request { url: url.clone(), method: method.clone(), headers: [Header { name: header.clone(), value: "1" }] })
+                assert got is .Err(why) && why == end
+            }
+        }
+    }
+}
+
+priv fn browse_through(proxy: Proxy, port: u16, pki: TestPki) -> str needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let roots = test_roots(pki) ?? tls.TrustStore.new()
+    let s = Session.with_roots(SessionOptions { profile: .Firefox160, timeout_ms: 8000, proxy: .Some(proxy.clone()) }, roots) ?? return ""
+    let _ = visit(mut s, Request { url: "https://$HOST:$port/see" })
+    let saw = visit(mut s, Request { url: "https://$HOST:$port/end" })
+    s.close()
+    saw
+}
+
+test "a session reaches its site through a proxy alone" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // Any lookup of the site itself fails.
+        provide { ProxyOnlyDns, CertClock } {
+            let pki = test_pki()?
+            let site = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer { std.sys.Net.close(move site) ?? () }
+            let gate = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer { std.sys.Net.close(move gate) ?? () }
+            let port = std.sys.Net.local_port(site) ?? 0
+            let proxy = Proxy.parse("http://Aladdin:open%20sesame@127.0.0.1:${std.sys.Net.local_port(gate) ?? 0}")?
+            let (served, tunnelled, saw) = all {
+                serve_site(site, pki, port)
+                serve_http_proxy(gate, port, .Some("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="), Profile.Firefox160.user_agent())
+                browse_through(proxy, port, pki)
+            }
+            assert saw == "200 :method=GET|:path=/end|sec-fetch-site=none|0"
+            // Both requests went through one tunnel.
+            assert served == 1 && tunnelled
+        }
+    }
+}
+
+/// Accepts `n` HTTP/1.1 connections that each close after one reply, recording whether each
+/// ClientHello carried a `pre_shared_key` extension.
+priv fn serve_record_psk(listener: std.os.Fd, pki: TestPki, n: u64) -> Vec<bool> needs { std.sys.Net } {
+    let saw_psk: Vec<bool> = []
+    for _ in 0u64..n {
+        let fd = std.sys.Net.accept(listener) ?? return saw_psk
+        defer { std.sys.Net.close(move fd) ?? () }
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        // Read the first record(s) to inspect the ClientHello before completing the handshake.
+        while rx.len() < 5 || rx.len() < 5 + std.bytes.load_u16_be(rx, 3).to_u64() {
+            if (std.sys.Net.recv_upto(fd, mut rx, 65536) ?? 0) == 0 { return saw_psk }
+        }
+        let parsed: Result<ClientHello, BadHello> = try ClientHello.parse(rx)
+        let has_psk = match parsed {
+            .Ok(ch) => ch.extension(EXT_PRE_SHARED_KEY) is .Some(_)
+            .Err(_) => false
+        }
+        saw_psk.push(has_psk)
+        let .Some(session) = test_accept(fd, pki, "http/1.1", mut rx, mut tx) else { return saw_psk }
+        let plain = std.bytes.Bytes.new()
+        while !plain.view_of().ends_with("\r\n\r\n") {
+            while !((session.open(mut rx, mut plain, mut tx) ?? .PeerClosed) is .NeedMore | .PeerClosed) {}
+            if plain.view_of().ends_with("\r\n\r\n") { break }
+            if (std.sys.Net.recv_upto(fd, mut rx, 65536) ?? 0) == 0 { break }
+        }
+        let reply = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok"
+        tx.reserve(tls.sealed_len(reply.len))
+        let _ = session.seal(reply, mut tx)
+        session.close_notify(mut tx)
+        std.sys.Net.send(fd, tx) ?? ()
+    }
+    saw_psk
+}
+
+priv fn browse_with_tickets(port: u16, pki: TestPki) -> Vec<str> needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let s = Session.with_roots(SessionOptions { timeout_ms: 8000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return []
+    let key = "$HOST:$port"
+    let out: Vec<str> = []
+    // 1. Store a fresh ticket for `HOST:port`; connection 1 must offer it and consume it.
+    if (try make_test_ticket(HOST, .Aes128GcmSha256, 32, 1, test_now())) is .Ok(t1) {
+        t1.trust = s.roots.fingerprint()
+        session_store_ticket(mut s, key, move t1)
+    }
+    out.push(visit(mut s, Request { url: "https://$key/one" }))
+    // 2. Single use: connection 2 has no ticket left to send.
+    out.push(visit(mut s, Request { url: "https://$key/two" }))
+    // 3. Expired ticket is dropped before opening connection 3.
+    let old_ts = std.time.Timestamp { ns: test_now().ns - 7200 * 1_000_000_000 }
+    if (try make_test_ticket(HOST, .Aes128GcmSha256, 32, 2, old_ts)) is .Ok(t_exp) {
+        t_exp.trust = s.roots.fingerprint()
+        session_store_ticket(mut s, key, move t_exp)
+    }
+    out.push(visit(mut s, Request { url: "https://$key/three" }))
+    s.close()
+    out
+}
+
+test "a session caches one single-use ticket per host:port, drops expired ones, and bounds the cache" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let port = std.sys.Net.local_port(listener) ?? 0
+            let (saw_psk, replies) = all { serve_record_psk(listener, pki, 3), browse_with_tickets(port, pki) }
+            std.sys.Net.close(move listener) ?? ()
+            assert replies == ["200 ok", "200 ok", "200 ok"]
+            // Conn 1 offered the ticket; conn 2 had none (single use); conn 3 dropped the expired one.
+            assert saw_psk == [true, false, false]
+            // Cache stays bounded at TICKET_HOSTS_MAX and evicts the oldest host first.
+            let batch: Vec<Ticket> = []
+            for i in 0u64..(TICKET_HOSTS_MAX + 3) {
+                batch.push(move make_test_ticket("h$i.example", .Aes128GcmSha256, 16, i.to_u32(), test_now())?)
+            }
+            let s = Session.with_roots(SessionOptions {}, tls.TrustStore.new())?
+            while !batch.is_empty() {
+                if (try batch.remove(0)) is .Ok(t) {
+                    let k = "${t.host}:443"
+                    session_store_ticket(mut s, k, move t)
+                }
+            }
+            assert s.tickets.len() == TICKET_HOSTS_MAX
+            assert session_take_ticket(mut s, "h0.example:443") is .None
+            assert session_take_ticket(mut s, "h2.example:443") is .None
+            if session_take_ticket(mut s, "h3.example:443") is .Some(t) { t.wipe() } else { assert false }
+            s.close()
+        }
+    }
+}
+
+/// Serves one HTTP/2 request and echoes the received `cookie` and
+/// `sec-fetch-site` headers in the response body.
+priv fn rev_serve_samesite(listener: std.os.Fd, pki: TestPki) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return
+    defer { std.sys.Net.close(move fd) ?? () }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let .Some(session) = test_accept(fd, pki, "h2", mut rx, mut tx) else { return }
+    let plain = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Server, http.H2Config { max_body: 1_000_000 }, mut out)
+    let _ = send_tls(fd, mut session, mut out, mut tx)
+    let seen = ""
+    let stream_id: u32 = 0
+    while stream_id == 0 {
+        let at: u64 = 0
+        while stream_id == 0 {
+            let .Some(event) = (h2.receive(plain, mut at, mut out) ?? .None) else { break }
+            let http.H2Event.Message { stream, message } = event else { continue }
+            stream_id = stream
+            for h in message.headers {
+                let name = h.name.view_of().to_str() ?? ""
+                let value = h.value.view_of().to_str() ?? ""
+                if name == "cookie" || name == "sec-fetch-site" { seen.push("$name=$value|") }
+            }
+        }
+        plain.consume(at)
+        let _ = send_tls(fd, mut session, mut out, mut tx)
+        if stream_id == 0 && !recv_tls(fd, mut session, mut rx, mut plain, mut tx) { break }
+    }
+    if stream_id != 0 {
+        h2.respond(stream_id, http.H2Message.response(200, seen), mut out) ?? ()
+        let _ = send_tls(fd, mut session, mut out, mut tx)
+    }
+    session.close_notify(mut tx)
+    std.sys.Net.send(fd, tx) ?? ()
+}
+
+priv fn rev_client_samesite(port: u16, pki: TestPki) -> str
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let roots = test_roots(pki) ?? tls.TrustStore.new()
+    let s = Session.with_roots(SessionOptions { timeout_ms: 8000 }, roots) ?? return ""
+    defer { s.close() }
+    let now = test_now().ns / 1_000_000_000
+    let _ = s.cookies.store_set_cookie(HOST, "/", true, "strict_sid=1; Path=/; Secure; SameSite=Strict", now)
+    let _ = s.cookies.store_set_cookie(HOST, "/", true, "lax_sid=2; Path=/; Secure; SameSite=Lax", now)
+    let resp = s.request(Request {
+        url: "https://$HOST:$port/action"
+        method: "POST"
+        mode: .Fetch
+        headers: [Header { name: "Referer", value: "https://other.invalid/page" }]
+        body: [1]
+    }) ?? return ""
+    resp.body.view_of().to_str() ?? ""
+}
+
+test "a request from another site carries no SameSite cookies" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            defer { std.sys.Net.close(move ln) ?? () }
+            let port = std.sys.Net.local_port(ln) ?? 0
+            let (_, saw) = all { rev_serve_samesite(ln, pki), rev_client_samesite(port, pki) }
+            assert saw.contains("sec-fetch-site=cross-site")
+            assert !saw.contains("strict_sid=1") && !saw.contains("lax_sid=2")
+        }
+    }
+}
+
+/// Connection 1 sends a complete HTTP/1.1 response coalesced with TLS
+/// `close_notify` while holding TCP open (half-close); connection 2 serves `POST /two`.
+priv fn rev_serve_half_closed(listener: std.os.Fd, pki: TestPki, hold: std.sync.Channel<u64>) needs { std.sys.Net } {
+    // Connection 1: answer /one + coalesce close_notify, keep TCP open until `hold` releases.
+    let fd1 = std.sys.Net.accept(listener) ?? return
+    defer { std.sys.Net.close(move fd1) ?? () }
+    let rx1 = std.bytes.Bytes.new()
+    let tx1 = std.bytes.Bytes.new()
+    let .Some(s1) = test_accept(fd1, pki, "http/1.1", mut rx1, mut tx1) else { return }
+    let plain1 = std.bytes.Bytes.new()
+    let _ = read_h1_head(fd1, mut s1, mut rx1, mut plain1, mut tx1)
+    let resp1 = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+    tx1.reserve(tls.sealed_len(resp1.len) + 64)
+    let _ = s1.seal(resp1, mut tx1)
+    s1.close_notify(mut tx1)
+    std.sys.Net.send(fd1, tx1) ?? ()
+    tx1.clear()
+
+    // Wait until client either fails or connects on a second socket.
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let served2 = false
+    loop {
+        if hold.try_recv().is_ok() { break }
+        if (try std.sys.Net.accept(listener)) is .Ok(fd2) {
+            let rx2 = std.bytes.Bytes.new()
+            let tx2 = std.bytes.Bytes.new()
+            if test_accept(fd2, pki, "http/1.1", mut rx2, mut tx2) is .Some(s2) {
+                let plain2 = std.bytes.Bytes.new()
+                let _ = read_h1_head(fd2, mut s2, mut rx2, mut plain2, mut tx2)
+                let resp2 = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nyes"
+                tx2.reserve(tls.sealed_len(resp2.len) + 64)
+                let _ = s2.seal(resp2, mut tx2)
+                s2.close_notify(mut tx2)
+                std.sys.Net.send(fd2, tx2) ?? ()
+                served2 = true
+            }
+            std.sys.Net.close(move fd2) ?? ()
+            if served2 { break }
+        }
+    }
+}
+
+priv fn rev_client_half_closed(port: u16, pki: TestPki, done: std.sync.Sink<u64>) -> Result<Response, RequestError>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let roots = test_roots(pki) ?? tls.TrustStore.new()
+    let s = Session.with_roots(SessionOptions { timeout_ms: 4000 }, roots) ?? {
+        let _ = done.send(1)
+        return .Err(RequestError.Connection { error: .CutShort })
+    }
+    defer {
+        s.close()
+        let _ = done.send(1)
+    }
+    let first = match (try s.request(Request { url: "https://$HOST:$port/one" })) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    if !std.bytes.eq(first.body, "ok") { return .Err(RequestError.Connection { error: .CutShort }) }
+    // Connection 1 is now pooled with `peer_closed == true`. A fresh POST must discard it and open conn 2.
+    try s.request(Request { url: "https://$HOST:$port/two", method: "POST" })
+}
+
+test "a connection closed along with its last data is not used again" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            defer { std.sys.Net.close(move ln) ?? () }
+            let port = std.sys.Net.local_port(ln) ?? 0
+            let ch = std.sync.Channel.new<u64>(2)
+            let sink = ch.sink()
+            let (_, second) = all { rev_serve_half_closed(ln, pki, ch), rev_client_half_closed(port, pki, sink) }
+            sink.release()
+            ch.release()
+            assert second is .Ok(resp) && std.bytes.eq(resp.body, "yes")
+        }
+    }
+}
+
+test "SameSite is judged as each browser judges it" {
+    provide { std.sys.Random.Live } {
+        let jar = http.CookieJar.new()?
+        for (name, rest) in [("strict", "; SameSite=Strict"), ("lax", "; SameSite=Lax"), ("none", "; SameSite=None"), ("bare", "")] {
+            assert jar.store_set_cookie("shop.example", "/", true, "$name=1; Path=/; Secure$rest", 0)
+        }
+        let all_four = "strict=1; lax=1; none=1; bare=1"
+        for (profile, page, mode, method, sent) in [
+            // From nowhere, the same site, or a subdomain of it, every cookie goes.
+            (Profile.Chrome154, "", RequestMode.Navigate, "GET", all_four.clone()),
+            (Profile.Chrome154, "https://www.shop.example/", RequestMode.Fetch, "POST", all_four),
+            (Profile.Chrome154, "https://other.test/", RequestMode.Navigate, "GET", "lax=1; none=1; bare=1"),
+            (Profile.Chrome154, "https://other.test/", RequestMode.Navigate, "POST", "none=1"),
+            (Profile.Chrome154, "https://other.test/", RequestMode.Fetch, "GET", "none=1"),
+            (Profile.Firefox160, "https://other.test/", RequestMode.Navigate, "GET", "lax=1; none=1; bare=1"),
+            (Profile.Firefox160, "https://other.test/", RequestMode.Fetch, "GET", "none=1; bare=1"),
+            (Profile.Safari260, "https://other.test/", RequestMode.Navigate, "POST", "none=1; bare=1"),
+        ] {
+            let url = http.parse_url("https://shop.example/a")?
+            let from: Option<http.Url> = if page.is_empty() { .None } else { .Some(http.parse_url(page)?) }
+            let site = site_between(from, url)
+            let f = HeaderFacts { profile, mode, method: method.clone(), site, url, page: from, tainted: false, cookie: .None, body_len: 0, http2: true }
+            assert cookies_for(jar, f, 1) == sent
+            // What a page's own request to another site sets must be meant for that.
+            let away = site is .CrossSite && mode is .Fetch
+            assert may_store(f, "a=1; samesite = strict") == !away && may_store(f, "a=1; SameSite=Lax; SameSite=None; Secure")
+            assert may_store(f, "a=1") == !(away && profile is .Chrome154)
+        }
+    }
+}
+
+/// Accepts one HTTP/2 or HTTP/1.1 connection, serves one 200 reply, waits for client close, and
+/// returns `(recs, all_plain, saw_close_notify)` where `recs` lists `(record_type, payload_len)`.
+priv fn serve_record_tls(listener: std.os.Fd, pki: TestPki, alpn: str) -> (Vec<(u8, u64)>, Vec<u8>, bool) needs { std.sys.Net } {
+    let recs: Vec<(u8, u64)> = []
+    let all_plain = std.bytes.Bytes.new()
+    let fd = std.sys.Net.accept(listener) ?? return (recs, [], false)
+    defer { std.sys.Net.close(move fd) ?? () }
+    let raw = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let server = test_server(pki, [.Aes128GcmSha256], [], alpn) ?? return (recs, [], false)
+    let hs = server.handshake(test_seed(88))
+    server.close()
+    let session = loop (hs = hs) {
+        let progress = hs.step(mut rx, mut tx) ?? return (recs, [], false)
+        std.sys.Net.send(fd, tx) ?? ()
+        tx.clear()
+        match move progress {
+            .Established { session, .. } => break session
+            .NeedMore { hs: next } => {
+                let mark = rx.len()
+                if (std.sys.Net.recv_upto(fd, mut rx, 65536) ?? 0) == 0 {
+                    let _ = next.abort()
+                    return (recs, [], false)
+                }
+                raw.push_bytes(rx.view_range(mark, rx.len()))
+                continue(next)
+            }
+        }
+    }
+    let plain = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open(.Server, http.H2Config { max_body: 1_000_000 }, mut out)
+    if alpn != "h2" { out.clear() }
+    let replied = false
+    let saw_close_notify = false
+    loop {
+        let peer_closed = false
+        while !rx.is_empty() {
+            let pmark = plain.len()
+            match (session.open(mut rx, mut plain, mut tx) ?? .PeerClosed) {
+                .Data => all_plain.push_bytes(plain.view_range(pmark, plain.len()))
+                .Handled => ()
+                .NeedMore => break
+                .PeerClosed => {
+                    peer_closed = true
+                    saw_close_notify = true
+                    break
+                }
+            }
+        }
+        if alpn == "h2" {
+            let at: u64 = 0
+            while (h2.receive(plain, mut at, mut out) ?? .None) is .Some(event) {
+                if event is http.H2Event.Message { stream, .. } {
+                    h2.respond(stream, http.H2Message.response(200, "ok"), mut out) ?? ()
+                    replied = true
+                }
+            }
+            plain.consume(at)
+        } else if !replied && plain.view_of().ends_with("\r\n\r\n") {
+            out.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            plain.clear()
+            replied = true
+        }
+        if !out.is_empty() {
+            tx.reserve(tls.sealed_len(out.len()))
+            let _ = session.seal(out, mut tx)
+            out.clear()
+            std.sys.Net.send(fd, tx) ?? ()
+            tx.clear()
+        }
+        if peer_closed && replied { break }
+        let mark = rx.len()
+        let got = std.sys.Net.recv_upto(fd, mut rx, 65536) ?? 0
+        if got == 0 { break }
+        raw.push_bytes(rx.view_range(mark, rx.len()))
+    }
+    session.abort()
+    let i: u64 = 0
+    while i + 5 <= raw.len() {
+        let rtype = raw.view_of()[i]
+        let rlen = std.bytes.load_u16_be(raw, i + 3).to_u64()
+        if i + 5 + rlen > raw.len() { break }
+        recs.push((rtype, rlen))
+        i += 5 + rlen
+    }
+    (recs, all_plain.into_vec(), saw_close_notify)
+}
+
+/// Accepts one connection that fails certificate verification and records whether a fatal TLS alert arrived.
+priv fn serve_expect_fatal_alert(listener: std.os.Fd, pki: TestPki) -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return false
+    defer { std.sys.Net.close(move fd) ?? () }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let server = test_server(pki, [.Aes128GcmSha256], [], "h2") ?? return false
+    let hs = server.handshake(test_seed(89))
+    server.close()
+    loop (hs = hs) {
+        let step = try hs.step(mut rx, mut tx)
+        match move step {
+            .Ok(.Established { session, .. }) => {
+                session.abort()
+                return false
+            }
+            .Ok(.NeedMore { hs: next }) => {
+                if !tx.is_empty() {
+                    std.sys.Net.send(fd, tx) ?? ()
+                    tx.clear()
+                }
+                if (std.sys.Net.recv_upto(fd, mut rx, 65536) ?? 0) == 0 {
+                    let _ = next.abort()
+                    return false
+                }
+                continue(next)
+            }
+            .Err(tls.Error.Alert { code, .. }) => return code == tls.Alert.UnknownCa.code()
+            .Err(_) => return false
+        }
+    }
+}
+
+priv fn fetch_untrusted(port: u16, profile: Profile) -> bool needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let s = Session.with_roots(SessionOptions { profile, timeout_ms: 8000 }, tls.TrustStore.new()) ?? return false
+    let res = try s.get("https://$HOST:$port/")
+    s.close()
+    res is .Err(.Connection { error: .Tls { error: .Tls { error: .Cert { .. } } } })
+}
+
+priv fn fetch_once(port: u16, pki: TestPki, profile: Profile) -> u16 needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let s = Session.with_roots(SessionOptions { profile, timeout_ms: 8000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return 0
+    let status = match (try s.get("https://$HOST:$port/")) { .Ok(r) => r.status, .Err(_) => 0u16 }
+    s.close()
+    status
+}
+
+test "HTTP/2 opening is sealed in its own 70-byte TLS record ahead of the first HEADERS" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            for profile in [Profile.Chrome154, Profile.Firefox160] {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+                let port = std.sys.Net.local_port(listener) ?? 0
+                let ((recs, _, _), status) = all { serve_record_tls(listener, pki, "h2"), fetch_once(port, pki, profile) }
+                std.sys.Net.close(move listener) ?? ()
+                assert status == 200
+                // Captured Brave 158 / Firefox 161 record sizes under TLS_AES_128_GCM_SHA256:
+                // rec 0: ClientHello (22), rec 1: CCS (20, 1B), rec 2: Finished (23, 53B),
+                // rec 3: PREFACE+SETTINGS+WINDOW_UPDATE (23, 87B = 70B plain + 1B type + 16B tag),
+                // rec 4: first HEADERS (23, >200B, separate record).
+                assert recs.len() >= 6
+                assert recs[0].0 == 22
+                assert recs[1] == (20u8, 1u64)
+                assert recs[2] == (23u8, 53u64)
+                assert recs[3] == (23u8, 87u64)
+                assert recs[4].0 == 23 && recs[4].1 > 200
+            }
+        }
+    }
+}
+
+test "Firefox sends HTTP/2 GOAWAY(NO_ERROR) ahead of close_notify on close; Chrome closes with bare TCP FIN" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let goaway = b"\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            // HTTP/2 and HTTP/1.1 close behavior (Firefox 161 vs Brave 158 captures).
+            for (profile, alpn, wants_goaway, wants_cn) in [
+                (Profile.Firefox160, "h2", true, true)
+                (Profile.Chrome154, "h2", false, false)
+                (Profile.Firefox160, "http/1.1", false, true)
+                (Profile.Chrome154, "http/1.1", false, false)
+            ] {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+                let port = std.sys.Net.local_port(listener) ?? 0
+                let ((recs, plain, saw_cn), status) = all { serve_record_tls(listener, pki, alpn), fetch_once(port, pki, profile) }
+                std.sys.Net.close(move listener) ?? ()
+                assert status == 200
+                let n = recs.len()
+                assert saw_cn == wants_cn
+                if wants_cn {
+                    // Last record is close_notify (2B + 1B type + 16B tag = 19B).
+                    assert recs[n - 1] == (23u8, 19u64)
+                } else {
+                    assert recs[n - 1] != (23u8, 19u64)
+                }
+                if wants_goaway {
+                    // Captured Firefox 161 closing record: 17B GOAWAY(0, NO_ERROR) -> 34B TLS 1.3 record.
+                    assert recs[n - 2] == (23u8, 34u64)
+                    assert plain.view_of().ends_with(goaway)
+                } else {
+                    assert !plain.view_of().ends_with(goaway)
+                }
+            }
+            // Fatal TLS alert must still go out on Chrome even though normal close omits close_notify.
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            let port = std.sys.Net.local_port(listener) ?? 0
+            let (saw_alert, failed) = all { serve_expect_fatal_alert(listener, pki), fetch_untrusted(port, .Chrome154) }
+            std.sys.Net.close(move listener) ?? ()
+            assert saw_alert && failed
+            // Public sans-I/O contract: `TlsClient.close` still appends close_notify for Chrome.
+            let (c, srv) = connected_client()?
+            srv.wipe()
+            let peer = tls.HalfConn.from_secret(c.suite, c.secrets.client[0..c.suite.hash().len()])
+            c.ccs_sent = true
+            let tx = std.bytes.Bytes.new()
+            c.close(mut tx)
+            let opened = std.bytes.Bytes.new()
+            let inner = try peer.open(tx, mut opened)
+            peer.wipe()
+            assert tx.len() == 24 && inner is .Ok(tls.RecordKind.Alert) && std.bytes.eq(opened, b"\x01\x00")
+        }
+    }
+}
+
+priv fn upload_once(port: u16, pki: TestPki, profile: Profile, size: u64) -> u16
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let s = Session.with_roots(SessionOptions { profile, timeout_ms: 8000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return 0
+    defer { s.close() }
+    let r = s.request(Request { url: "https://$HOST:$port/", method: "POST", body: Vec.filled<u8>(size, 'u') }) ?? return 0
+    r.status
+}
+
+test "every DATA frame of an upload has a TLS record of its own, after window updates too" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            // Several times the 65,535 bytes a server takes before its first WINDOW_UPDATE.
+            let size: u64 = 300_000
+            for (profile, most) in [(Profile.Chrome154, 16375u64), (Profile.Firefox160, 16000u64)] {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+                let port = std.sys.Net.local_port(listener) ?? 0
+                let ((recs, plain, _), status) = all { serve_record_tls(listener, pki, "h2"), upload_once(port, pki, profile, size) }
+                std.sys.Net.close(move listener) ?? ()
+                assert status == 200
+                // Past the preface: 24 bytes, in the opening's record.
+                let at: u64 = 24
+                let end: u64 = 0
+                let sent: u64 = 0
+                let stop = if profile.hello().omit_close_notify { recs.len() } else { recs.len() - 1 }
+                for (kind, len) in recs.view_of()[3..stop] {
+                    assert kind == 23
+                    end += len - 17
+                    let frames: u64 = 0
+                    let data = false
+                    while at < end {
+                        let n = std.bytes.load_u24_be(plain, at).to_u64()
+                        if plain[at + 3] == FRAME_DATA {
+                            data = true
+                            sent += n
+                            assert n <= most
+                        }
+                        frames += 1
+                        at += 9 + n
+                    }
+                    assert at == end && (!data || frames == 1)
+                }
+                assert sent == size
+            }
+        }
+    }
+}
+
+test "Response.header, headers_for, and text handle case-insensitivity, repeats, and UTF-8" {
+    let r = Response {
+        status: 200
+        headers: [
+            Header { name: "content-type", value: "text/plain; charset=utf-8" }
+            Header { name: "set-cookie", value: "a=1" }
+            Header { name: "X-Custom", value: "first" }
+            Header { name: "set-cookie", value: "b=2" }
+            Header { name: "x-custom", value: "second" }
+        ]
+        body: std.bytes.of_str("héllo")
+    }
+    assert r.header("content-type") == .Some("text/plain; charset=utf-8")
+    assert r.header("Content-Type") == .Some("text/plain; charset=utf-8")
+    assert r.header("CONTENT-TYPE") == .Some("text/plain; charset=utf-8")
+    assert r.header("set-cookie") == .Some("a=1")
+    assert r.header("Set-Cookie") == .Some("a=1")
+    assert r.header("x-custom") == .Some("first")
+    assert r.header("X-Missing") is .None
+
+    assert r.headers_for("Set-Cookie") == ["a=1", "b=2"]
+    assert r.headers_for("set-cookie") == ["a=1", "b=2"]
+    assert r.headers_for("X-CUSTOM") == ["first", "second"]
+    assert r.headers_for("missing").is_empty()
+
+    assert r.text()? == "héllo"
+    let empty = Response { status: 204, headers: [], body: [] }
+    assert empty.text()? == ""
+    let bad = Response { status: 200, headers: [], body: [0xff, 0xfe] }
+    assert (try bad.text()) is .Err(std.Malformed { .. })
+}
+
+priv fn fetch_with_ca_pem(port: u16, ca_pem: [u8]) -> Result<u16, RequestError>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let s = Session.with_ca_pem(SessionOptions { timeout_ms: 8000 }, ca_pem) ?? return .Err(.Connection { error: .NoRandom })
+    defer { s.close() }
+    match (try s.get("https://$HOST:$port/")) {
+        .Ok(r) => .Ok(r.status)
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn fetch_pem_ticket_mismatch(port: u16, ca_pem: [u8], wrong_trust: [u8; 32]) -> bool
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let s = Session.with_ca_pem(SessionOptions { timeout_ms: 8000 }, ca_pem) ?? return false
+    defer { s.close() }
+    if (try make_test_ticket(HOST, .Aes128GcmSha256, 32, 1, test_now())) is .Ok(t) {
+        t.trust = wrong_trust
+        session_store_ticket(mut s, "$HOST:$port", move t)
+    }
+    (try s.get("https://$HOST:$port/")).is_ok()
+}
+
+test "Session.with_ca_pem trusts only its PEM certificates and binds tickets to that store" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let ca_pem = tls.cert_pem(pki.root)
+            // A distinct second CA that did not sign `pki.leaf`.
+            let day: i64 = 86_400_000_000_000
+            let validity = tls.CertValidity {
+                not_before: std.time.Timestamp { ns: test_now().ns - day }
+                not_after: std.time.Timestamp { ns: test_now().ns + day }
+            }
+            let other_key: [u8; 32] = [0x33; 32]
+            let other_ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "Other Root", key: other_key, validity, serial: [9; 16] })?
+            let other_pem = tls.cert_pem(other_ca)
+
+            // Malformed PEM armor fails at construction time with tls.Error.Cert.
+            let bad_pem = try {
+                let s = Session.with_ca_pem(SessionOptions {}, b"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n")?
+                s.close()
+                false
+            } catch {
+                tls.Error.Cert { .. } => true
+                tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } | std.sys.IoError { .. } => false
+            }
+            assert bad_pem
+
+            // Trusted PEM succeeds.
+            let ln1 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            let p1 = std.sys.Net.local_port(ln1) ?? 0
+            let (_, res1) = all { serve_record_tls(ln1, pki, "h2"), fetch_with_ca_pem(p1, ca_pem) }
+            std.sys.Net.close(move ln1) ?? ()
+            assert res1 == .Ok(200)
+
+            // Untrusted (other) PEM is rejected with a cert error.
+            let ln2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            let p2 = std.sys.Net.local_port(ln2) ?? 0
+            let (saw_alert, res2) = all { serve_expect_fatal_alert(ln2, pki), fetch_with_ca_pem(p2, other_pem) }
+            std.sys.Net.close(move ln2) ?? ()
+            assert saw_alert && res2 is .Err(.Connection { error: .Tls { error: .Tls { error: .Cert { .. } } } })
+
+            // A ticket bound to another trust store is never offered under `ca_pem`.
+            let other_store = tls.TrustStore.from_pem(other_pem)?
+            let ln3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            let p3 = std.sys.Net.local_port(ln3) ?? 0
+            let (saw_psk, ok3) = all { serve_record_psk(ln3, pki, 1), fetch_pem_ticket_mismatch(p3, ca_pem, other_store.fingerprint()) }
+            std.sys.Net.close(move ln3) ?? ()
+            assert ok3 && saw_psk == [false]
+        }
+    }
+}
+
+/// Accepts one TCP connection and holds it silent until `release` receives a signal.
+priv fn serve_stall(listener: std.os.Fd, release: std.sync.Channel<u64>) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return
+    let _ = release.recv() ?? 0
+    std.sys.Net.close(move fd) ?? ()
+}
+
+/// Accepts one TCP connection, reads the HTTP CONNECT head, and replies 407.
+priv fn serve_proxy_407(listener: std.os.Fd) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return
+    defer { std.sys.Net.close(move fd) ?? () }
+    let rx = std.bytes.Bytes.new()
+    while !rx.view_of().ends_with("\r\n\r\n") {
+        if (std.sys.Net.recv_upto(fd, mut rx, 4096) ?? 0) == 0 { return }
+    }
+    std.sys.Net.send(fd, b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n") ?? ()
+}
+
+/// Accepts one TCP connection and immediately closes it without speaking.
+priv fn serve_eof(listener: std.os.Fd) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return
+    std.sys.Net.close(move fd) ?? ()
+}
+
+priv fn fetch_error_real(move options: SessionOptions, url: str) -> Option<RequestError>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let s = Session.with_roots(move options, tls.TrustStore.new()) ?? return .None
+    defer { s.close() }
+    match (try s.get(url)) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+priv fn fetch_stall_err(port: u16, done: std.sync.Sink<u64>) -> Option<RequestError>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    defer { let _ = done.send(1) }
+    fetch_error_real(SessionOptions { timeout_ms: 80 }, "https://$HOST:$port/")
+}
+
+test "RequestError predicates classify real timeout, DNS, cert, and proxy errors and reject other errors" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+
+            // 1. Real timeout from a silent peer.
+            let ln_t = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            let pt = std.sys.Net.local_port(ln_t) ?? 0
+            let ch = std.sync.Channel.new<u64>(2)
+            let sink = ch.sink()
+            let (_, opt_timeout) = all { serve_stall(ln_t, ch), fetch_stall_err(pt, sink) }
+            sink.release()
+            ch.release()
+            std.sys.Net.close(move ln_t) ?? ()
+            let err_timeout = opt_timeout ?? { assert false; return }
+            assert err_timeout.is_timeout() && !err_timeout.is_dns() && !err_timeout.is_cert() && !err_timeout.is_proxy()
+
+            // 2. Real certificate verification failure against an untrusted root.
+            let ln_c = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            let pc = std.sys.Net.local_port(ln_c) ?? 0
+            let (_, opt_cert) = all { serve_expect_fatal_alert(ln_c, pki), fetch_error_real(SessionOptions { timeout_ms: 8000 }, "https://$HOST:$pc/") }
+            std.sys.Net.close(move ln_c) ?? ()
+            let err_cert = opt_cert ?? { assert false; return }
+            assert err_cert.is_cert() && !err_cert.is_timeout() && !err_cert.is_dns() && !err_cert.is_proxy()
+
+            // 3. Real proxy failure (407 Proxy Authentication Required).
+            let ln_p = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            defer { std.sys.Net.close(move ln_p) ?? () }
+            let pp = std.sys.Net.local_port(ln_p) ?? 0
+            let proxy = Proxy.parse("http://127.0.0.1:$pp")?
+            let (_, opt_proxy) = all { serve_proxy_407(ln_p), fetch_error_real(SessionOptions { timeout_ms: 8000, proxy: .Some(proxy.clone()) }, "https://$HOST:443/") }
+            let err_proxy = opt_proxy ?? { assert false; return }
+            assert err_proxy.is_proxy() && !err_proxy.is_timeout() && !err_proxy.is_dns() && !err_proxy.is_cert()
+
+            // 4. Real abrupt EOF (CutShort) is none of the four.
+            let ln_e = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            let pe = std.sys.Net.local_port(ln_e) ?? 0
+            let (_, opt_eof) = all { serve_eof(ln_e), fetch_error_real(SessionOptions { timeout_ms: 8000 }, "https://$HOST:$pe/") }
+            std.sys.Net.close(move ln_e) ?? ()
+            let err_eof = opt_eof ?? { assert false; return }
+            assert !err_eof.is_timeout() && !err_eof.is_dns() && !err_eof.is_cert() && !err_eof.is_proxy()
+        }
+
+        // 5. Real DNS failure under ProxyOnlyDns.
+        provide { ProxyOnlyDns, CertClock } {
+            let opt_dns = fetch_error_real(SessionOptions { timeout_ms: 8000 }, "https://missing.invalid/")
+            let err_dns = opt_dns ?? { assert false; return }
+            assert err_dns.is_dns() && !err_dns.is_timeout() && !err_dns.is_cert() && !err_dns.is_proxy()
+        }
+
+        // 6. Negative cases across remaining RequestError variants, plus Io TimedOut.
+        let negatives: Vec<RequestError> = [
+            .BadUrl { url: "ftp://a/" }
+            .NotHttps { url: "http://a:81/" }
+            .BadMethod { method: "GE T" }
+            .BadHeader { name: "Host" }
+            .TooManyRedirects
+            .Body { error: .Broken }
+            .H1 { error: .Malformed }
+            .H2 { error: .Reset { code: 1 } }
+            .Connection { error: .NoRandom }
+            .Connection { error: .Io { error: std.sys.IoError { kind: .BrokenPipe, path: "" } } }
+            .Connection { error: .Tls { error: .Tls { error: .Alert { code: 40, at: .ServerHello } } } }
+            .Connection { error: .Tls { error: .Delegated { error: .Expired } } }
+        ]
+        for err in negatives {
+            assert !err.is_timeout() && !err.is_dns() && !err.is_cert() && !err.is_proxy()
+        }
+        let io_to = RequestError.Connection { error: .Io { error: std.sys.IoError { kind: .TimedOut, path: "" } } }
+        assert io_to.is_timeout() && !io_to.is_dns() && !io_to.is_cert() && !io_to.is_proxy()
+    }
+}
+
+priv fn serve_big_windows_then_reset(ln: std.os.Fd, pki: TestPki, gate: std.sync.Channel<u64>) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(ln) ?? return
+    defer { std.sys.Net.close(move fd) ?? () }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let .Some(session) = test_accept(fd, pki, "h2", mut rx, mut tx) else { return }
+    let out = std.bytes.Bytes.new()
+    push_frame_header(mut out, 6, FRAME_SETTINGS, 0, 0)
+    out.push_u16_be(SETTINGS_INITIAL_WINDOW_SIZE)
+    out.push_u32_be(10_000_000)
+    push_window_update(mut out, 0, 10_000_000)
+    push_reset(1, H2_REFUSED_STREAM, mut out)
+    let _ = send_tls(fd, mut session, mut out, mut tx)
+    let _ = gate.recv() ?? 0
+    session.abort()
+}
+
+priv fn upload_into_reset(port: u16, pki: TestPki, done: std.sync.Sink<u64>) -> (bool, bool, u64)
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    defer { let _ = done.send(1) }
+    let roots = test_roots(pki) ?? return (false, false, 0)
+    let url = http.parse_url("https://$HOST:$port/upload") ?? return (false, false, 0)
+    let link = open_link(SessionOptions { profile: .Chrome154, timeout_ms: 4000 }, url, roots, .None, deadline_in(4000)) ?? return (false, false, 0)
+    let f = HeaderFacts {
+        profile: .Chrome154, mode: .Navigate, method: "POST", site: .SameOrigin,
+        url, page: .None, tainted: false, cookie: .None, body_len: 10_000_000, http2: true,
+    }
+    let body = Vec.filled<u8>(10_000_000, 'x')
+    let res = try link_open_head(mut link, f, [], move body, deadline_in(250))
+    let is_reset = res is .Err(Lost { error: .H2 { error: .Reset { .. } }, .. })
+    let u = link.usable
+    let left = link.tx.len()
+    close_link(move link)
+    (is_reset, u, left)
+}
+
+test "a link with half a request still unsent after a reset is not used again" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
+            defer { std.sys.Net.close(move ln) ?? () }
+            let port = std.sys.Net.local_port(ln) ?? 0
+            let ch = std.sync.Channel.new<u64>(2)
+            let sink = ch.sink()
+            let (_, (got_reset, usable_after, tx_left)) = all {
+                serve_big_windows_then_reset(ln, pki, ch),
+                upload_into_reset(port, pki, sink),
+            }
+            sink.release()
+            ch.release()
+            assert got_reset
+            assert !usable_after || tx_left == 0
+        }
+    }
+}

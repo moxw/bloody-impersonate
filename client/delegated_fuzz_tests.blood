@@ -1,0 +1,192 @@
+/// Structure-aware fuzz and property tests for RFC 9345 delegated credentials:
+/// mutated credentials, extensions, SPKIs, and signed-byte tamper resistance.
+/// Tests: client/delegated.blood, client/flight.blood.
+namespace bloody_impersonate
+
+test "dc_parse_spki never traps on mutated or random SPKIs and always rejects rsaEncryption" (seed: u64) {
+    let s = seed ^ 0x7f4a7c159e3779b9
+    if s == 0 { s = 1 }
+    let bases: Vec<Vec<u8>> = [
+        dc_p256_spki(DC_KEY_P256)
+        dc_p384_spki(DC_KEY_P384)
+        std.enc.hex_decode_vec(OSSL_PSS_SPKI)?
+        std.enc.hex_decode_vec(OSSL_PSS_UNRES_SPKI)?
+        std.enc.hex_decode_vec(OSSL_RSA_SPKI)?
+        // Ed25519 SPKI from OSSL_DC_ED25519 (starts at offset 9, len 0x2c = 44 bytes).
+        std.slice.to_vec(std.enc.hex_decode_vec(OSSL_DC_ED25519)?.view_of()[9..53])
+    ]
+    // Baseline sanity: rsaEncryption is always rejected.
+    assert (try dc_parse_spki(bases[4])).err() == .Some(DelegatedRejected { error: .BadPublicKey })
+    assert (try dc_parse_spki(b"")).err() == .Some(DelegatedRejected { error: .BadPublicKey })
+
+    for _ in 0u64..80 {
+        let base: view Vec<u8> = bases[fuzz_prng(mut s) % bases.len()]
+        let m = fuzz_mutate_bytes(base.view_of(), mut s)
+        if (try dc_parse_spki(m)) is .Ok(key) {
+            // rsaEncryption (.Rsae) must NEVER be returned by dc_parse_spki (RFC 9345 §4).
+            assert !(key is tls.PublicKey.Rsa { form: .Rsae, .. })
+        }
+    }
+}
+
+test "no mutation of any signed byte of a DelegatedCredential or leaf is ever accepted" (seed: u64) {
+    let s = seed ^ 0x369dea0f31a53f85
+    if s == 0 { s = 1 }
+    let leaf = std.enc.hex_decode_vec(OSSL_DC_LEAF)?
+    let dc_p384 = std.enc.hex_decode_vec(OSSL_DC_P384)?
+    let dc_ed = std.enc.hex_decode_vec(OSSL_DC_ED25519)?
+    let now = std.time.Timestamp { ns: (OSSL_DC_NB + 3600) * 1_000_000_000 }
+    let fx = Profile.Firefox160.hello()
+    let ed_spec = HelloSpec {
+        cipher_suites: [0x1301]
+        extensions: [
+            .SignatureAlgorithms { schemes: [0x0403] }
+            .DelegatedCredentials { schemes: [0x0503, 0x0807] }
+        ]
+    }
+    // Both baselines must pass before we mutate them.
+    let _: DelegatedKey = verify_delegated_credential(dc_p384, leaf, fx, now)?
+    let _: DelegatedKey = verify_delegated_credential(dc_ed, leaf, ed_spec, now)?
+
+    // Signed prefix of dc_p384: 4(valid_time) + 2(dc_alg) + 3(spki_len) + spki + 2(alg).
+    let p384_spki_len = std.bytes.load_u24_be(dc_p384, 6).to_u64()
+    let p384_signed_end = 4 + 2 + 3 + p384_spki_len + 2
+    // Signed prefix of dc_ed.
+    let ed_spki_len = std.bytes.load_u24_be(dc_ed, 6).to_u64()
+    let ed_signed_end = 4 + 2 + 3 + ed_spki_len + 2
+
+    // Partition exhaustive byte-by-byte verification across seeds (every byte hit across default 8 seeds,
+    // plus random bit mask per seed).
+    let stride: u64 = 8
+    let start = seed % stride
+    let bit = (1u8 << (fuzz_prng(mut s) % 8).to_u8())
+
+    // 1. Every byte of dc_p384 (both signed prefix AND signature tail).
+    let i = start
+    while i < dc_p384.len() {
+        let mut_dc = dc_p384.clone()
+        mut_dc[i] ^= bit
+        let ok: Option<DelegatedKey> = try verify_delegated_credential(mut_dc, leaf, fx, now)
+        assert ok is .None
+        i += stride
+    }
+
+    // 2. Every byte of dc_ed (both signed prefix AND signature tail).
+    i = start
+    while i < dc_ed.len() {
+        let mut_dc = dc_ed.clone()
+        mut_dc[i] ^= bit
+        let ok: Option<DelegatedKey> = try verify_delegated_credential(mut_dc, leaf, ed_spec, now)
+        assert ok is .None
+        i += stride
+    }
+
+    // 3. Random single-bit flips in the signed prefix (explicitly targeting valid_time, dc_alg, spki, alg)
+    //    and in the leaf DER itself (which is also covered by the RFC 9345 signature!).
+    for _ in 0u64..20 {
+        let m1 = dc_p384.clone()
+        let at1 = fuzz_prng(mut s) % p384_signed_end
+        m1[at1] ^= (1u8 << (fuzz_prng(mut s) % 8).to_u8())
+        let ok1: Option<DelegatedKey> = try verify_delegated_credential(m1, leaf, fx, now)
+        assert ok1 is .None
+
+        let m2 = dc_ed.clone()
+        let at2 = fuzz_prng(mut s) % ed_signed_end
+        m2[at2] ^= (1u8 << (fuzz_prng(mut s) % 8).to_u8())
+        let ok2: Option<DelegatedKey> = try verify_delegated_credential(m2, leaf, ed_spec, now)
+        assert ok2 is .None
+
+        let m_leaf = leaf.clone()
+        let atl = fuzz_prng(mut s) % m_leaf.len()
+        m_leaf[atl] ^= (1u8 << (fuzz_prng(mut s) % 8).to_u8())
+        let ok_l: Option<DelegatedKey> = try verify_delegated_credential(dc_p384, m_leaf, fx, now)
+        assert ok_l is .None
+    }
+}
+
+test "mutated delegated credentials, Certificate extensions, and CertificateVerify never trap or forge" (seed: u64) {
+    let s = seed ^ 0xc6a4a7935bd1e995
+    if s == 0 { s = 1 }
+    let ca = std.enc.hex_decode_vec(OSSL_DC_CA)?
+    let leaf = std.enc.hex_decode_vec(OSSL_DC_LEAF)?
+    let dc_p384 = std.enc.hex_decode_vec(OSSL_DC_P384)?
+    let cv_p384 = std.enc.hex_decode_vec(OSSL_CV_P384)?
+    let dc_ed = std.enc.hex_decode_vec(OSSL_DC_ED25519)?
+    let cv_ed = std.enc.hex_decode_vec(OSSL_CV_ED25519)?
+    let roots = tls.TrustStore.new()
+    roots.insert_der(ca)?
+    let name = tls.ServerName.parse("example.com")?
+    let now = std.time.Timestamp { ns: (OSSL_DC_NB + 3600) * 1_000_000_000 }
+    let spec = HelloSpec {
+        cipher_suites: [0x1301]
+        extensions: [
+            .SignatureAlgorithms { schemes: [0x0403, 0x0503] }
+            .DelegatedCredentials { schemes: [0x0403, 0x0503, 0x0807] }
+            .StatusRequest
+            .SignedCertificateTimestamp
+        ]
+    }
+    let valid_ext_p384 = dc_ext_block(dc_p384)
+    let valid_ext_ed = dc_ext_block(dc_ed)
+    let valid_cert_p384 = certificate_body(leaf, valid_ext_p384)
+    let dc_key_p384 = verify_delegated_credential(dc_p384, leaf, spec, now)?
+    let dc_key_ed = verify_delegated_credential(dc_ed, leaf, spec, now)?
+
+    for _ in 0u64..25 {
+        // 1. Mutated DelegatedCredential wire body directly.
+        let src_dc: view Vec<u8> = if fuzz_prng(mut s) % 2 == 0 { dc_p384 } else { dc_ed }
+        let m_dc = fuzz_mutate_bytes(src_dc.view_of(), mut s)
+        let r_dc: Option<DelegatedKey> = try verify_delegated_credential(m_dc, leaf, spec, now)
+        if r_dc is .Some(_) { assert std.bytes.eq(m_dc, src_dc.view_of()) }
+
+        // 2. Mutated extension block inside Certificate message.
+        let src_ext: view Vec<u8> = if fuzz_prng(mut s) % 2 == 0 { valid_ext_p384 } else { valid_ext_ed }
+        let m_ext = fuzz_mutate_bytes(src_ext.view_of(), mut s)
+        let _: Option<VerifiedCert> = try read_certificate(certificate_body(leaf, m_ext), spec, name, roots, now)
+
+        // 3. Mutated full Certificate message body.
+        let m_cert = fuzz_mutate_bytes(valid_cert_p384.view_of(), mut s)
+        let _: Option<VerifiedCert> = try read_certificate(m_cert, spec, name, roots, now)
+
+        // 4. Mutated CertificateVerify against active DelegatedKey must never accept forged signatures.
+        let use_ed = fuzz_prng(mut s) % 2 == 0
+        let base_cv: view Vec<u8> = if use_ed { cv_ed } else { cv_p384 }
+        let m_cv = fuzz_mutate_bytes(base_cv.view_of(), mut s)
+        let dk: DelegatedKey = if use_ed {
+            DelegatedKey { scheme: dc_key_ed.scheme, key: dc_key_ed.key, spki: dc_key_ed.spki.clone() }
+        } else {
+            DelegatedKey { scheme: dc_key_p384.scheme, key: dc_key_p384.key, spki: dc_key_p384.spki.clone() }
+        }
+        if m_cv.len() >= 4 {
+            let r_cv: Option<()> = try read_certificate_verify(m_cv, spec, leaf, .Some(dk), .Sha256, "openssl-dc-transcript")
+            if r_cv is .Some(_) {
+                // read_certificate_verify expects take_messages to have validated the 4-byte handshake header.
+                assert std.bytes.eq(m_cv.view_of()[4..m_cv.len()], base_cv.view_of()[4..base_cv.len()])
+            }
+        }
+    }
+
+    // 5. TlsClient failing on a mutated delegated credential must stay permanently failed.
+    let tx = std.bytes.Bytes.new()
+    let c = TlsClient.start(Profile.Firefox160.hello(), "example.com", test_seed(seed + 77), mut tx)?
+    c.phase = .Certificate
+    c.keyed = true
+    c.secrets.server = [5; 48]
+    c.secrets.client = [6; 48]
+    install(mut c.read, c.suite, c.secrets.server)
+    install(mut c.write, c.suite, c.secrets.client)
+    let srv = tls.HalfConn.from_secret(.Aes128GcmSha256, c.secrets.server[0..32])
+    let bad_dc = dc_p384.clone()
+    bad_dc[fuzz_prng(mut s) % bad_dc.len()] ^= 1
+    let cbody = certificate_body(leaf, dc_ext_block(bad_dc))
+    let cmsg = std.bytes.Bytes.new()
+    cmsg.push_byte(HS_CERTIFICATE)
+    let cl = open_len(mut cmsg, 3); cmsg.push_bytes(cbody); close_len(mut cmsg, cl, 3)
+    let rx = std.bytes.Bytes.new()
+    srv.seal(.Handshake, cmsg, mut rx)
+    srv.wipe()
+    let res = try c.advance(roots, now, mut rx, mut std.bytes.Bytes.new(), mut tx)
+    assert res.is_err()
+    assert_tls_stays_failed(mut c, roots, now)
+    c.close(mut tx)
+}

@@ -1,0 +1,340 @@
+namespace bloody_impersonate
+
+priv fn facts(profile: Profile, mode: RequestMode, method: str, page: str, http2: bool) -> HeaderFacts fails { http.BadUrl } {
+    let url = http.parse_url("https://localhost:4711/api")?
+    let from: Option<http.Url> = if page.is_empty() { .None } else { .Some(http.parse_url(page)?) }
+    HeaderFacts {
+        profile, mode, method: method.clone(), site: site_between(from, url), url, page: from, tainted: false,
+        cookie: if page.is_empty() { .None } else { .Some("a=1; bb=2") }, body_len: if method == "POST" { 5 } else { 0 }, http2,
+    }
+}
+
+priv fn names(headers: Vec<Header>) -> str { std.text.join([h.name.clone() for h in headers], " ") }
+
+// Every expectation is what Brave 158 or Firefox 161 sent, less Brave's own Sec-GPC.
+test "headers come in the order the browsers were seen to use" {
+    let custom: Vec<Header> = [Header { name: "content-type", value: "application/json" }, Header { name: "x-custom", value: "1" }]
+    let form: Vec<Header> = [Header { name: "content-type", value: "application/x-www-form-urlencoded" }]
+    let page = "https://localhost:4711/"
+
+    assert names(request_headers(facts(.Chrome154, .Navigate, "GET", "", false)?, []))
+        == "Host Connection sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform Upgrade-Insecure-Requests User-Agent Accept Sec-Fetch-Site Sec-Fetch-Mode Sec-Fetch-User Sec-Fetch-Dest Accept-Encoding Accept-Language"
+    assert names(request_headers(facts(.Chrome154, .Fetch, "POST", page, false)?, custom))
+        == "Host Connection Content-Length x-custom sec-ch-ua-platform User-Agent sec-ch-ua content-type sec-ch-ua-mobile Accept Origin Sec-Fetch-Site Sec-Fetch-Mode Sec-Fetch-Dest Referer Accept-Encoding Accept-Language Cookie"
+    assert names(request_headers(facts(.Chrome154, .Navigate, "POST", page, true)?, form))
+        == "content-length cache-control sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform upgrade-insecure-requests content-type user-agent origin accept sec-fetch-site sec-fetch-mode sec-fetch-user sec-fetch-dest referer accept-encoding accept-language cookie priority"
+
+    assert names(request_headers(facts(.Firefox160, .Navigate, "GET", "", false)?, []))
+        == "Host User-Agent Accept Accept-Language Accept-Encoding Connection Upgrade-Insecure-Requests Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site Sec-Fetch-User Priority"
+    assert names(request_headers(facts(.Firefox160, .Fetch, "POST", page, false)?, custom))
+        == "Host User-Agent Accept Accept-Language Accept-Encoding Referer content-type x-custom Content-Length Origin Connection Cookie Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site Priority"
+    assert names(request_headers(facts(.Firefox160, .Navigate, "POST", page, true)?, form))
+        == "user-agent accept accept-language accept-encoding content-type content-length origin referer cookie upgrade-insecure-requests sec-fetch-dest sec-fetch-mode sec-fetch-site sec-fetch-user priority te"
+}
+
+priv fn value_of(headers: Vec<Header>, name: str) -> str {
+    for h in headers { if h.name == name { return h.value.clone() } }
+    "-"
+}
+
+test "profile-specific navigation headers match curl-impersonate signatures" {
+    let page = "https://localhost:4711/"
+
+    // Chrome 131 Android: Android platform, mobile flag, zstd and priority.
+    let android = request_headers(facts(.Chrome131Android, .Navigate, "GET", "", true)?, [])
+    assert value_of(android, "sec-ch-ua-platform") == "\"Android\""
+    assert value_of(android, "sec-ch-ua-mobile") == "?1"
+    assert value_of(android, "user-agent").contains("Android 10; K")
+    assert value_of(android, "priority") == "u=0, i"
+
+    // Edge 101: Microsoft Edge brand, Windows platform, no image/avif, no zstd, no priority.
+    let edge = request_headers(facts(.Edge101, .Navigate, "GET", "", true)?, [])
+    assert value_of(edge, "sec-ch-ua").contains("Microsoft Edge")
+    assert value_of(edge, "sec-ch-ua-platform") == "\"Windows\""
+    assert value_of(edge, "user-agent").contains("Edg/101.0.1210.47")
+    assert !value_of(edge, "accept").contains("image/avif")
+    assert value_of(edge, "accept-encoding") == "gzip, deflate, br"
+    assert value_of(edge, "priority") == "-"
+
+    // Chrome 100 / 110 / 123 omit Priority; 123 adds zstd.
+    assert value_of(request_headers(facts(.Chrome100, .Navigate, "GET", "", true)?, []), "priority") == "-"
+    assert value_of(request_headers(facts(.Chrome110, .Navigate, "GET", "", true)?, []), "accept-encoding") == "gzip, deflate, br"
+    assert value_of(request_headers(facts(.Chrome123, .Navigate, "GET", "", true)?, []), "accept-encoding") == "gzip, deflate, br, zstd"
+    assert value_of(request_headers(facts(.Chrome123, .Navigate, "GET", "", true)?, []), "priority") == "-"
+
+    // Firefox 133, 135, 144 and Tor 14.5 send q=0.5 Accept-Language; Tor adds Sec-GPC: 1.
+    for p in [Profile.Firefox133, Profile.Firefox135, Profile.Firefox144, Profile.Tor145] {
+        assert value_of(request_headers(facts(p, .Navigate, "GET", "", true)?, []), "accept-language") == "en-US,en;q=0.5"
+    }
+    let tor = request_headers(facts(.Tor145, .Navigate, "GET", "", true)?, [])
+    assert names(tor) == "user-agent accept accept-language accept-encoding sec-gpc upgrade-insecure-requests sec-fetch-dest sec-fetch-mode sec-fetch-site sec-fetch-user priority te"
+    assert value_of(tor, "sec-gpc") == "1"
+
+    // Safari 17.x order omits Priority; Safari 18+ puts Referer after Accept and Cookie after Accept-Encoding.
+    let s17 = request_headers(facts(.Safari170, .Navigate, "GET", "", true)?, [])
+    assert names(s17) == "accept sec-fetch-site accept-encoding sec-fetch-mode user-agent accept-language sec-fetch-dest"
+    let s27 = request_headers(facts(.Safari270, .Navigate, "GET", page, true)?, [])
+    assert names(s27) == "sec-fetch-dest user-agent accept referer sec-fetch-site sec-fetch-mode accept-language priority accept-encoding cookie"
+    assert value_of(s27, "accept-encoding") == "gzip, deflate, br, zstd"
+    let s27_ios = request_headers(facts(.Safari270Ios, .Navigate, "GET", "", true)?, [])
+    assert names(s27_ios) == "sec-fetch-dest user-agent accept sec-fetch-site sec-fetch-mode accept-language priority accept-encoding upgrade-insecure-requests"
+    assert value_of(s27_ios, "upgrade-insecure-requests") == "1"
+    assert value_of(request_headers(facts(.Safari2601, .Navigate, "GET", "", true)?, []), "accept-encoding") == "gzip, deflate, br"
+}
+
+test "Referer, Origin and Sec-Fetch-Site follow the page a request comes from" {
+    for (page, site, referer, origin) in [
+        ("https://localhost:4711/a?b=c", "same-origin", "https://localhost:4711/a?b=c", "-")
+        ("https://localhost/a", "same-site", "https://localhost/", "https://localhost")
+        ("https://example.com/a", "cross-site", "https://example.com/", "https://example.com")
+    ] {
+        let h = request_headers(facts(.Chrome154, .Fetch, "GET", page, true)?, [])
+        assert value_of(h, "sec-fetch-site") == site && value_of(h, "referer") == referer && value_of(h, "origin") == origin
+    }
+    assert site_of("a.b.example.com") == "example.com" && site_of("a.shop.co.uk") == "shop.co.uk"
+    assert site_of("127.0.0.1") == "127.0.0.1" && site_of("example.com") == "example.com"
+}
+
+test "a caller's header replaces the browser's own in place, or drops it" {
+    let mine: Vec<Header> = [Header { name: "User-Agent", value: "me" }, Header { name: "accept-language", value: "" }, Header { name: "X-One", value: "1" }]
+    let h = request_headers(facts(.Firefox160, .Navigate, "GET", "", true)?, mine)
+    assert names(h) == "user-agent accept accept-encoding x-one upgrade-insecure-requests sec-fetch-dest sec-fetch-mode sec-fetch-site sec-fetch-user priority te"
+    assert h[0].value == "me"
+}
+
+test "headers that would break the framing are refused" {
+    for (name, value, bad) in [
+        ("x-ok", "fine", false), ("Host", "a", true), ("content-LENGTH", "1", true), ("Transfer-Encoding", "chunked", true)
+        ("x y", "1", true), ("", "1", true), ("x", "a\r\nb: c", true), ("x", "a\x00", true)
+        ("Proxy-Authorization", "Basic YTpi", true)
+    ] { assert unsendable([Header { name: name.clone(), value: value.clone() }]).is_some() == bad }
+}
+
+priv fn facts_at(
+    profile: Profile,
+    mode: RequestMode,
+    method: str,
+    target: str,
+    page: str,
+    cookie: Option<str>,
+    body_len: u64,
+    http2: bool,
+) -> HeaderFacts fails { http.BadUrl } {
+    let url = http.parse_url(target)?
+    let from: Option<http.Url> = if page.is_empty() { .None } else { .Some(http.parse_url(page)?) }
+    HeaderFacts {
+        profile, mode, method: method.clone(), site: site_between(from, url), url, page: from, tainted: false,
+        cookie: cookie.clone(), body_len, http2,
+    }
+}
+
+priv fn hdrs(pairs: [(str, str)]) -> Vec<Header> {
+    [Header { name: k.clone(), value: v.clone() } for (k, v) in pairs]
+}
+
+// Captured 2026-12-26 from Brave 158.1.100.59 (Chromium 158, 3 runs each on H2 and H1; Brave's
+// own Sec-GPC omitted) and Firefox 161.0 (3 runs each on H2 and H1).
+test "captured Brave 158 header orders and H1 casing match across page loads, forms, fetch and preflight" {
+    let o1 = "https://localhost:6300/api"
+    let o3 = "https://127.0.0.1:6302/api"
+    let pg = "https://localhost:6300/page/api?q=1"
+    let ck: Option<str> = .Some("p1=1; s2=v2")
+    let none_ck: Option<str> = .None
+    let json = hdrs([("Content-Type", "application/json")])
+    let form_url = hdrs([("Content-Type", "application/x-www-form-urlencoded")])
+    let form_mp = hdrs([("Content-Type", "multipart/form-data; boundary=----B")])
+    let pre_post = hdrs([("Access-Control-Request-Method", "POST"), ("Access-Control-Request-Headers", "content-type")])
+    let pre_put = hdrs([("access-control-request-method", "PUT")])
+    let custom_auth = hdrs([("X-Custom", "1"), ("Authorization", "Bearer tok")])
+    let lower_case = hdrs([("accept", "text/plain"), ("content-type", "application/json"), ("x-lower", "1")])
+
+    let cases: Vec<(str, HeaderFacts, Vec<Header>, str)> = [
+        // brave_h2 / brave_h1: typed page load (no cookie)
+        ("brave_h2 nav_typed_nocookie", facts_at(.Chrome154, .Navigate, "GET", o1, "", none_ck, 0, true)?, [],
+            "sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform upgrade-insecure-requests user-agent accept sec-fetch-site sec-fetch-mode sec-fetch-user sec-fetch-dest accept-encoding accept-language priority")
+        ("brave_h1 nav_typed_nocookie", facts_at(.Chrome154, .Navigate, "GET", o1, "", none_ck, 0, false)?, [],
+            "Host Connection sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform Upgrade-Insecure-Requests User-Agent Accept Sec-Fetch-Site Sec-Fetch-Mode Sec-Fetch-User Sec-Fetch-Dest Accept-Encoding Accept-Language")
+        // brave_h2 / brave_h1: link navigation (same-origin, cross-site)
+        ("brave_h2 nav_link_so", facts_at(.Chrome154, .Navigate, "GET", o1, pg, ck, 0, true)?, [],
+            "sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform upgrade-insecure-requests user-agent accept sec-fetch-site sec-fetch-mode sec-fetch-user sec-fetch-dest referer accept-encoding accept-language cookie priority")
+        ("brave_h1 nav_link_cs", facts_at(.Chrome154, .Navigate, "GET", o3, pg, ck, 0, false)?, [],
+            "Host Connection sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform Upgrade-Insecure-Requests User-Agent Accept Sec-Fetch-Site Sec-Fetch-Mode Sec-Fetch-User Sec-Fetch-Dest Referer Accept-Encoding Accept-Language Cookie")
+        // brave_h2 / brave_h1: form POST urlencoded & multipart (same-origin & cross-site)
+        ("brave_h2 form_url_so", facts_at(.Chrome154, .Navigate, "POST", o1, pg, ck, 3, true)?, form_url.clone(),
+            "content-length cache-control sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform upgrade-insecure-requests content-type user-agent origin accept sec-fetch-site sec-fetch-mode sec-fetch-user sec-fetch-dest referer accept-encoding accept-language cookie priority")
+        ("brave_h1 form_mp_cs", facts_at(.Chrome154, .Navigate, "POST", o3, pg, ck, 133, false)?, form_mp.clone(),
+            "Host Connection Content-Length Cache-Control sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform Upgrade-Insecure-Requests Content-Type User-Agent Origin Accept Sec-Fetch-Site Sec-Fetch-Mode Sec-Fetch-User Sec-Fetch-Dest Referer Accept-Encoding Accept-Language Cookie")
+        // brave_h2 / brave_h1: fetch GET, HEAD, POST (JSON, empty), PUT (empty), DELETE (no body, with body), PATCH (no body, with body), direct OPTIONS
+        ("brave_h2 f_so_get", facts_at(.Chrome154, .Fetch, "GET", o1, pg, ck, 0, true)?, [],
+            "sec-ch-ua-platform user-agent sec-ch-ua sec-ch-ua-mobile accept sec-fetch-site sec-fetch-mode sec-fetch-dest referer accept-encoding accept-language cookie priority")
+        ("brave_h1 f_cs_head", facts_at(.Chrome154, .Fetch, "HEAD", o3, pg, none_ck, 0, false)?, [],
+            "Host Connection sec-ch-ua-platform User-Agent sec-ch-ua sec-ch-ua-mobile Accept Origin Sec-Fetch-Site Sec-Fetch-Mode Sec-Fetch-Dest Referer Accept-Encoding Accept-Language")
+        ("brave_h2 f_so_post_nobody", facts_at(.Chrome154, .Fetch, "POST", o1, pg, ck, 0, true)?, [],
+            "content-length sec-ch-ua-platform user-agent sec-ch-ua sec-ch-ua-mobile accept origin sec-fetch-site sec-fetch-mode sec-fetch-dest referer accept-encoding accept-language cookie priority")
+        ("brave_h1 f_so_put_empty", facts_at(.Chrome154, .Fetch, "PUT", o1, pg, ck, 0, false)?, [],
+            "Host Connection Content-Length sec-ch-ua-platform User-Agent sec-ch-ua sec-ch-ua-mobile Accept Origin Sec-Fetch-Site Sec-Fetch-Mode Sec-Fetch-Dest Referer Accept-Encoding Accept-Language Cookie")
+        ("brave_h2 f_so_del_nobody", facts_at(.Chrome154, .Fetch, "DELETE", o1, pg, ck, 0, true)?, [],
+            "sec-ch-ua-platform user-agent sec-ch-ua sec-ch-ua-mobile accept origin sec-fetch-site sec-fetch-mode sec-fetch-dest referer accept-encoding accept-language cookie priority")
+        ("brave_h1 edge_del_ct_nobody", facts_at(.Chrome154, .Fetch, "DELETE", o1, pg, ck, 0, false)?, json.clone(),
+            "Host Connection sec-ch-ua-platform User-Agent sec-ch-ua Content-Type sec-ch-ua-mobile Accept Origin Sec-Fetch-Site Sec-Fetch-Mode Sec-Fetch-Dest Referer Accept-Encoding Accept-Language Cookie")
+        ("brave_h2 f_so_del_body", facts_at(.Chrome154, .Fetch, "DELETE", o1, pg, ck, 4, true)?, json.clone(),
+            "content-length sec-ch-ua-platform user-agent sec-ch-ua content-type sec-ch-ua-mobile accept origin sec-fetch-site sec-fetch-mode sec-fetch-dest referer accept-encoding accept-language cookie priority")
+        ("brave_h2 edge_patch_nobody", facts_at(.Chrome154, .Fetch, "PATCH", o1, pg, ck, 0, true)?, [],
+            "sec-ch-ua-platform user-agent sec-ch-ua sec-ch-ua-mobile accept origin sec-fetch-site sec-fetch-mode sec-fetch-dest referer accept-encoding accept-language cookie priority")
+        ("brave_h2 edge_patch_body", facts_at(.Chrome154, .Fetch, "PATCH", o1, pg, ck, 1, true)?, json.clone(),
+            "content-length sec-ch-ua-platform user-agent sec-ch-ua content-type sec-ch-ua-mobile accept origin sec-fetch-site sec-fetch-mode sec-fetch-dest referer accept-encoding accept-language cookie priority")
+        ("brave_h2 edge_opt_so", facts_at(.Chrome154, .Fetch, "OPTIONS", o1, pg, ck, 0, true)?, [],
+            "sec-ch-ua-platform user-agent sec-ch-ua sec-ch-ua-mobile accept origin sec-fetch-site sec-fetch-mode sec-fetch-dest referer accept-encoding accept-language cookie priority")
+        // brave_h1: custom headers (X-Custom + Authorization, and lowercase caller casing preserved on H1)
+        ("brave_h1 f_redir_auth_init", facts_at(.Chrome154, .Fetch, "GET", o1, pg, ck, 0, false)?, custom_auth,
+            "Host Connection X-Custom sec-ch-ua-platform Authorization User-Agent sec-ch-ua sec-ch-ua-mobile Accept Sec-Fetch-Site Sec-Fetch-Mode Sec-Fetch-Dest Referer Accept-Encoding Accept-Language Cookie")
+        ("brave_h1 edge_lower_case", facts_at(.Chrome154, .Fetch, "POST", o1, pg, ck, 2, false)?, lower_case,
+            "Host Connection Content-Length x-lower sec-ch-ua-platform User-Agent sec-ch-ua content-type sec-ch-ua-mobile accept Origin Sec-Fetch-Site Sec-Fetch-Mode Sec-Fetch-Dest Referer Accept-Encoding Accept-Language Cookie")
+        // brave_h2 / brave_h1: CORS preflight OPTIONS (omits sec-ch-ua* and Cookie, Accept/Origin before User-Agent, Mode before Site)
+        ("brave_h2 preflight_post_json", facts_at(.Chrome154, .Fetch, "OPTIONS", o3, pg, ck, 0, true)?, pre_post.clone(),
+            "accept access-control-request-method access-control-request-headers origin user-agent sec-fetch-mode sec-fetch-site sec-fetch-dest referer accept-encoding accept-language priority")
+        ("brave_h1 preflight_post_json", facts_at(.Chrome154, .Fetch, "OPTIONS", o3, pg, ck, 0, false)?, pre_post,
+            "Host Connection Accept Access-Control-Request-Method Access-Control-Request-Headers Origin User-Agent Sec-Fetch-Mode Sec-Fetch-Site Sec-Fetch-Dest Referer Accept-Encoding Accept-Language")
+        ("brave_h1 preflight_put_lower", facts_at(.Chrome154, .Fetch, "OPTIONS", o3, pg, ck, 0, false)?, pre_put,
+            "Host Connection Accept Access-Control-Request-Method Origin User-Agent Sec-Fetch-Mode Sec-Fetch-Site Sec-Fetch-Dest Referer Accept-Encoding Accept-Language")
+    ]
+    for (label, f, extra, want) in cases {
+        std.test.assert_eq(label, names(request_headers(f, extra)), want)
+    }
+}
+
+test "captured Firefox 161 header orders and H1 casing match across page loads, forms, fetch and preflight" {
+    let o1 = "https://localhost:6360/api"
+    let o3 = "https://127.0.0.1:6362/api"
+    let pg = "https://localhost:6360/page/api?q=1"
+    let ck: Option<str> = .Some("p1=1; s2=v2")
+    let none_ck: Option<str> = .None
+    let json = hdrs([("Content-Type", "application/json")])
+    let form_mp = hdrs([("Content-Type", "multipart/form-data; boundary=----B")])
+    let custom_post = hdrs([
+        ("X-Zeta", "z"), ("X-Alpha", "a"), ("Authorization", "Bearer tok"),
+        ("Content-Type", "application/json"), ("X-Mixed-Case", "Val"),
+    ])
+    let lower_hdrs = hdrs([
+        ("content-type", "application/json"), ("authorization", "Bearer x"),
+        ("accept", "text/plain"), ("cache-control", "no-cache"),
+        ("x-lower-case", "1"), ("X-UPPER-CASE", "2"),
+    ])
+    let pre_post = hdrs([("Access-Control-Request-Method", "POST"), ("Access-Control-Request-Headers", "content-type")])
+    let pre_put = hdrs([("access-control-request-method", "PUT")])
+
+    let cases: Vec<(str, HeaderFacts, Vec<Header>, str)> = [
+        // firefox_h2 / firefox_h1: typed page load, link, form POST
+        ("firefox_h2 nav_typed_nocookie", facts_at(.Firefox160, .Navigate, "GET", o1, "", none_ck, 0, true)?, [],
+            "user-agent accept accept-language accept-encoding upgrade-insecure-requests sec-fetch-dest sec-fetch-mode sec-fetch-site sec-fetch-user priority te")
+        ("firefox_h1 nav_link_so", facts_at(.Firefox160, .Navigate, "GET", o1, pg, ck, 0, false)?, [],
+            "Host User-Agent Accept Accept-Language Accept-Encoding Connection Referer Cookie Upgrade-Insecure-Requests Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site Sec-Fetch-User Priority")
+        ("firefox_h1 form_mp_cs", facts_at(.Firefox160, .Navigate, "POST", o3, pg, ck, 163, false)?, form_mp,
+            "Host User-Agent Accept Accept-Language Accept-Encoding Content-Type Content-Length Origin Connection Referer Cookie Upgrade-Insecure-Requests Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site Sec-Fetch-User Priority")
+        // firefox_h2 / firefox_h1: fetch GET, HEAD, POST (JSON, empty str with CT, empty without CT), PUT (empty), DELETE, PATCH, direct OPTIONS
+        ("firefox_h2 f_so_get", facts_at(.Firefox160, .Fetch, "GET", o1, pg, ck, 0, true)?, [],
+            "user-agent accept accept-language accept-encoding referer cookie sec-fetch-dest sec-fetch-mode sec-fetch-site priority te")
+        ("firefox_h1 f_cs_head", facts_at(.Firefox160, .Fetch, "HEAD", o3, pg, none_ck, 0, false)?, [],
+            "Host User-Agent Accept Accept-Language Accept-Encoding Referer Origin Connection Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site Priority")
+        ("firefox_h2 f_so_post_empty_str", facts_at(.Firefox160, .Fetch, "POST", o1, pg, ck, 0, true)?, json.clone(),
+            "user-agent accept accept-language accept-encoding referer content-type content-length origin cookie sec-fetch-dest sec-fetch-mode sec-fetch-site priority te")
+        ("firefox_h2 f_so_post_nobody", facts_at(.Firefox160, .Fetch, "POST", o1, pg, ck, 0, true)?, [],
+            "user-agent accept accept-language accept-encoding referer origin cookie sec-fetch-dest sec-fetch-mode sec-fetch-site priority content-length te")
+        ("firefox_h1 f_so_put_empty", facts_at(.Firefox160, .Fetch, "PUT", o1, pg, ck, 0, false)?, [],
+            "Host User-Agent Accept Accept-Language Accept-Encoding Referer Origin Connection Cookie Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site Priority Content-Length")
+        ("firefox_h2 f_so_del_nobody", facts_at(.Firefox160, .Fetch, "DELETE", o1, pg, ck, 0, true)?, [],
+            "user-agent accept accept-language accept-encoding referer origin cookie sec-fetch-dest sec-fetch-mode sec-fetch-site priority te")
+        ("firefox_h1 edge_del_ct_nobody", facts_at(.Firefox160, .Fetch, "DELETE", o1, pg, ck, 0, false)?, json.clone(),
+            "Host User-Agent Accept Accept-Language Accept-Encoding Referer Content-Type Origin Connection Cookie Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site Priority")
+        ("firefox_h2 edge_patch_nobody", facts_at(.Firefox160, .Fetch, "PATCH", o1, pg, ck, 0, true)?, [],
+            "user-agent accept accept-language accept-encoding referer origin cookie sec-fetch-dest sec-fetch-mode sec-fetch-site priority te")
+        ("firefox_h2 edge_patch_body", facts_at(.Firefox160, .Fetch, "PATCH", o1, pg, ck, 1, true)?, json,
+            "user-agent accept accept-language accept-encoding referer content-type content-length origin cookie sec-fetch-dest sec-fetch-mode sec-fetch-site priority te")
+        ("firefox_h1 edge_opt_so", facts_at(.Firefox160, .Fetch, "OPTIONS", o1, pg, ck, 0, false)?, [],
+            "Host User-Agent Accept Accept-Language Accept-Encoding Referer Origin Connection Cookie Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site Priority")
+        // firefox_h2 / firefox_h1: custom headers stay in exact caller insertion order (incl. Content-Type & Authorization);
+        // overriding built-in Accept on H1 keeps Firefox's "Accept" casing while custom headers keep caller casing.
+        ("firefox_h2 f_so_custom_post", facts_at(.Firefox160, .Fetch, "POST", o1, pg, ck, 7, true)?, custom_post.clone(),
+            "user-agent accept accept-language accept-encoding referer x-zeta x-alpha authorization content-type x-mixed-case content-length origin cookie sec-fetch-dest sec-fetch-mode sec-fetch-site priority te")
+        ("firefox_h1 f_so_custom_post", facts_at(.Firefox160, .Fetch, "POST", o1, pg, ck, 7, false)?, custom_post,
+            "Host User-Agent Accept Accept-Language Accept-Encoding Referer X-Zeta X-Alpha Authorization Content-Type X-Mixed-Case Content-Length Origin Connection Cookie Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site Priority")
+        ("firefox_h1 edge_lower_hdrs", facts_at(.Firefox160, .Fetch, "POST", o1, pg, ck, 2, false)?, lower_hdrs,
+            "Host User-Agent Accept Accept-Language Accept-Encoding Referer content-type authorization cache-control x-lower-case X-UPPER-CASE Content-Length Origin Connection Cookie Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site Priority")
+        // firefox_h2 / firefox_h1: CORS preflight OPTIONS (Access-Control-Request-* before Referer/Origin, omits Cookie)
+        ("firefox_h2 preflight_post_json", facts_at(.Firefox160, .Fetch, "OPTIONS", o3, pg, ck, 0, true)?, pre_post.clone(),
+            "user-agent accept accept-language accept-encoding access-control-request-method access-control-request-headers referer origin sec-fetch-dest sec-fetch-mode sec-fetch-site priority te")
+        ("firefox_h1 preflight_post_json", facts_at(.Firefox160, .Fetch, "OPTIONS", o3, pg, ck, 0, false)?, pre_post,
+            "Host User-Agent Accept Accept-Language Accept-Encoding Access-Control-Request-Method Access-Control-Request-Headers Referer Origin Connection Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site Priority")
+        ("firefox_h1 preflight_put_lower", facts_at(.Firefox160, .Fetch, "OPTIONS", o3, pg, ck, 0, false)?, pre_put,
+            "Host User-Agent Accept Accept-Language Accept-Encoding Access-Control-Request-Method Referer Origin Connection Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site Priority")
+    ]
+    for (label, f, extra, want) in cases {
+        std.test.assert_eq(label, names(request_headers(f, extra)), want)
+    }
+}
+
+// Captured 2026-12-26 from Brave 158 and Firefox 161: default Referrer-Policy
+// (strict-origin-when-cross-origin), schemeful same-site, https -> http downgrade, and
+// cross-origin redirect returning to the page's origin (f_redir_cs_back_so_get).
+test "default Referrer-Policy, schemeful same-site, and downgrade rules match Brave 158 and Firefox 161" {
+    let pg = "https://localhost:6300/page/links?q=1"
+    for p in [Profile.Chrome154, Profile.Firefox160] {
+        // nav_https_to_http: https -> http omits Referer and is cross-site even on the same host.
+        let down_get = request_headers(facts_at(p, .Navigate, "GET", "http://localhost:80/target", pg, .None, 0, false)?, [])
+        assert value_of(down_get, "Host") == "localhost"
+        assert value_of(down_get, "Referer") == "-"
+        assert value_of(down_get, "Sec-Fetch-Site") == "cross-site"
+
+        // form_https_to_http: https -> http Navigate POST omits Referer and sends Origin: null.
+        let down_post = request_headers(facts_at(p, .Navigate, "POST", "http://127.0.0.1:6303/target", pg, .None, 3, false)?, [])
+        assert value_of(down_post, "Referer") == "-"
+        assert value_of(down_post, "Origin") == "null"
+        assert value_of(down_post, "Sec-Fetch-Site") == "cross-site"
+
+        // nav_link_sub: a.localhost -> b.localhost is cross-site with origin-only Referer.
+        let sub = request_headers(facts_at(p, .Navigate, "GET", "https://b.localhost:6300/t", "https://a.localhost:6300/p?q=1", .None, 0, true)?, [])
+        assert value_of(sub, "sec-fetch-site") == "cross-site"
+        assert value_of(sub, "referer") == "https://a.localhost:6300/"
+
+        // f_redir_cs_back_so_get: P1 -> P3 -> P1 keeps origin-only Referer and Origin: null.
+        let back_f = HeaderFacts {
+            profile: p, mode: .Fetch, method: "GET",
+            url: http.parse_url("https://localhost:6300/target")?,
+            page: .Some(http.parse_url(pg)?),
+            site: .CrossSite, tainted: true, cookie: .None, body_len: 0, http2: true,
+        }
+        let back = request_headers(back_f, [])
+        assert value_of(back, "sec-fetch-site") == "cross-site"
+        assert value_of(back, "referer") == "https://localhost:6300/"
+        assert value_of(back, "origin") == "null"
+    }
+}
+
+// From the same captures: what each browser sent to where a redirect took it.
+test "headers move after a redirect the way the browsers were seen to move them" {
+    let form: Vec<Header> = [Header { name: "content-type", value: "application/x-www-form-urlencoded" }]
+    let json: Vec<Header> = [Header { name: "content-type", value: "application/json" }]
+    let custom: Vec<Header> = [Header { name: "x-custom", value: "1" }]
+    let none: Vec<Header> = []
+    let home = "https://localhost:4711/"
+    let away = "https://example.com/"
+    for (profile, mode, method, page, http2, posted, extra, want) in [
+        // Typed, then 302.
+        (Profile.Chrome154, RequestMode.Navigate, "GET", "", true, false, none.clone(), "upgrade-insecure-requests user-agent accept sec-fetch-site sec-fetch-mode sec-fetch-user sec-fetch-dest sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform accept-encoding accept-language priority")
+        // A form, by 303 and by 307.
+        (.Chrome154, .Navigate, "GET", home.clone(), true, true, none.clone(), "cache-control upgrade-insecure-requests user-agent accept sec-fetch-site sec-fetch-mode sec-fetch-user sec-fetch-dest sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform referer accept-encoding accept-language cookie priority")
+        (.Chrome154, .Navigate, "POST", home.clone(), true, true, form.clone(), "content-length cache-control upgrade-insecure-requests content-type user-agent origin accept sec-fetch-site sec-fetch-mode sec-fetch-user sec-fetch-dest sec-ch-ua sec-ch-ua-mobile sec-ch-ua-platform referer accept-encoding accept-language cookie priority")
+        (.Chrome154, .Fetch, "GET", away.clone(), true, false, custom.clone(), "x-custom sec-ch-ua-platform user-agent sec-ch-ua sec-ch-ua-mobile accept sec-fetch-site sec-fetch-mode sec-fetch-dest origin referer accept-encoding accept-language cookie priority")
+        (.Chrome154, .Fetch, "POST", away.clone(), true, true, json.clone(), "content-length sec-ch-ua-platform user-agent sec-ch-ua content-type sec-ch-ua-mobile accept origin sec-fetch-site sec-fetch-mode sec-fetch-dest referer accept-encoding accept-language cookie priority")
+        (.Firefox160, .Navigate, "GET", home.clone(), false, false, none.clone(), "Host User-Agent Accept Accept-Language Accept-Encoding Referer Connection Cookie Upgrade-Insecure-Requests Sec-Fetch-Dest Sec-Fetch-Mode Sec-Fetch-Site Sec-Fetch-User Priority")
+        (.Firefox160, .Navigate, "POST", home.clone(), true, true, form.clone(), "user-agent accept accept-language accept-encoding content-type content-length referer origin cookie upgrade-insecure-requests sec-fetch-dest sec-fetch-mode sec-fetch-site sec-fetch-user priority te")
+        (.Firefox160, .Fetch, "POST", home.clone(), true, true, json.clone(), "user-agent accept accept-language accept-encoding content-type content-length referer origin cookie sec-fetch-dest sec-fetch-mode sec-fetch-site priority te")
+        (.Firefox160, .Fetch, "POST", away.clone(), true, true, json.clone(), "user-agent accept accept-language accept-encoding content-type content-length origin referer cookie sec-fetch-dest sec-fetch-mode sec-fetch-site priority te")
+        (.Firefox160, .Fetch, "GET", away.clone(), true, false, custom.clone(), "user-agent accept accept-language accept-encoding origin x-custom referer cookie sec-fetch-dest sec-fetch-mode sec-fetch-site priority te")
+    ] {
+        let f = facts(profile, mode, method, page, http2)?
+        f.redirected = true
+        f.posted = posted
+        assert names(request_headers(f, extra)) == want
+    }
+}

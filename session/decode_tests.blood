@@ -1,0 +1,155 @@
+namespace bloody_impersonate
+
+// Independent test vectors for "hello bloody world" (18 B) and "a" * 64 (64 B):
+// gzip and zlib/raw deflate from Python 3.14 (gzip, zlib), brotli from Node.js zlib.brotliCompressSync,
+// zstd from the zstd CLI.
+priv const VEC_GZ_MSG: str = "1f8b08000000000002ffcb48cdc9c95748cac9cf4fa95428cf2fca490100c0ef6c0b12000000"
+priv const VEC_GZ_REP: str = "1f8b08000000000002ff4b4ca40c00005565b48940000000"
+priv const VEC_GZ_EMPTY: str = "1f8b08000000000002ff03000000000000000000"
+priv const VEC_ZLIB_MSG: str = "789ccb48cdc9c95748cac9cf4fa95428cf2fca49010042260706"
+priv const VEC_ZLIB_REP: str = "789c4b4ca40c0000148d1841"
+priv const VEC_RAW_MSG: str = "cb48cdc9c95748cac9cf4fa95428cf2fca490100"
+priv const VEC_RAW_REP: str = "4b4ca40c0000"
+priv const VEC_BR_MSG: str = "8b088068656c6c6f20626c6f6f647920776f726c6403"
+priv const VEC_BR_REP: str = "1b3f00f825c2e28c00c000"
+priv const VEC_ZSTD_MSG: str = "28b52ffd045891000068656c6c6f20626c6f6f647920776f726c64a5cac5c5"
+priv const VEC_ZSTD_REP: str = "28b52ffd04584500001061610100930016e22293aa"
+// Applied gzip then br (so Content-Encoding: gzip, br), and zstd then gzip (zstd, gzip).
+priv const VEC_GZIP_BR: str = "8b12801f8b08000000000002ffcb48cdc9c95748cac9cf4fa95428cf2fca490100c0ef6c0b1200000003"
+priv const VEC_ZSTD_GZIP: str = "1f8b08000000000002ffd3d8aaff972562220343466a4e4ebe42524e7e7e4aa542797e514ecad253478f0200204244dc1f000000"
+
+test "every coding, alias, case, blank and stacked chain decodes to the original bytes" {
+    let want = "hello bloody world"
+    let cases: Vec<(str, str)> = [
+        ("gzip", VEC_GZ_MSG)
+        ("GZIP", VEC_GZ_MSG)
+        ("  x-gzip , identity ", VEC_GZ_MSG)
+        ("deflate", VEC_ZLIB_MSG)
+        ("DEFLATE", VEC_RAW_MSG)
+        ("br", VEC_BR_MSG)
+        ("zstd", VEC_ZSTD_MSG)
+        ("gzip, br", VEC_GZIP_BR)
+        (" , ZSTD ,  , X-GZIP , ", VEC_ZSTD_GZIP)
+    ]
+    for (enc, hex) in cases {
+        let got = decode_body(enc, std.text.from_hex(hex)?, 64)?
+        assert std.bytes.eq(got, want)
+    }
+    // Identity and blank encodings pass plain bytes through unchanged.
+    assert std.bytes.eq(decode_body("", std.bytes.of_str(want), 18)?, want)
+    assert std.bytes.eq(decode_body(" , IDENTITY , ", std.bytes.of_str(want), 18)?, want)
+    // Empty bodies stay empty, and a valid compressed empty body fits max = 0.
+    assert decode_body("gzip, br", [], 0)?.is_empty()
+    assert decode_body("gzip", std.text.from_hex(VEC_GZ_EMPTY)?, 0)?.is_empty()
+}
+
+test "unknown codings, broken data and output over max are distinct errors" {
+    // Unknown codings.
+    for enc in ["lzma", "gzip, compress", "br gzip"] {
+        assert (try decode_body(enc, std.bytes.of_str("x"), 64)) == .Err(DecodeError.Unknown)
+    }
+    // Broken / truncated streams for each coding, plus bad Adler-32 in zlib and wrong stack order.
+    let bad_zlib_adler = "789ccb48cdc9c95748cac9cf4fa95428cf2fca49010042260707"
+    for (enc, hex) in [
+        ("gzip", "1f8b0800")
+        ("gzip", "deadbeef")
+        ("deflate", "789c0000")
+        ("deflate", bad_zlib_adler)
+        ("br", "ffff")
+        ("zstd", "28b52ffd00")
+        ("br, gzip", VEC_GZIP_BR)
+    ] {
+        assert (try decode_body(enc, std.text.from_hex(hex)?, 64)) == .Err(DecodeError.Broken)
+    }
+    // Stacked layer cap.
+    assert (try decode_body("gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip", std.text.from_hex(VEC_GZ_MSG)?, 64)) == .Err(DecodeError.Broken)
+    // Output over max (64 B uncompressed vs max = 63; succeeds at 64), and intermediate cap on a stack.
+    for (enc, hex) in [
+        ("gzip", VEC_GZ_REP)
+        ("deflate", VEC_ZLIB_REP)
+        ("deflate", VEC_RAW_REP)
+        ("br", VEC_BR_REP)
+        ("zstd", VEC_ZSTD_REP)
+    ] {
+        assert (try decode_body(enc, std.text.from_hex(hex)?, 63)) == .Err(DecodeError.TooLarge)
+        assert decode_body(enc, std.text.from_hex(hex)?, 64)?.len() == 64
+    }
+    assert (try decode_body("gzip, br", std.text.from_hex(VEC_GZIP_BR)?, 30)) == .Err(DecodeError.TooLarge)
+    assert (try decode_body("identity", std.bytes.of_str("four"), 3)) == .Err(DecodeError.TooLarge)
+}
+
+/// Feeds `wire` to a `StreamDecoder` in chunks of `step` bytes (`0` = all at once) and returns
+/// `(decoded_bytes, max_bytes_per_pull)`.
+priv fn run_stream_decode(enc: str, wire: [u8], step: u64) -> (Vec<u8>, u64) fails { DecodeError } {
+    let sd = new_stream_decoder(enc)
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let max_step: u64 = 0
+    let saw = false
+    loop {
+        let before = out.len()
+        let res = stream_decoder_pull(mut sd, at == wire.len(), saw, mut out)?
+        let got = out.len() - before
+        if got > max_step { max_step = got }
+        match res {
+            .Produced => ()
+            .Done => break (std.bytes.Bytes.into_vec(move out), max_step)
+            .NeedWire => {
+                if at < wire.len() {
+                    let take = if step == 0 { wire.len() - at } else { std.num.min(step, wire.len() - at) }
+                    stream_decoder_feed(mut sd, wire[at..at + take])
+                    at += take
+                    saw = true
+                }
+            }
+        }
+    }
+}
+
+test "incremental stream decoder decodes every coding and stack byte-by-byte and bounds expansion" {
+    let want = "hello bloody world"
+    for (enc, hex) in [
+        ("gzip", VEC_GZ_MSG)
+        ("  X-GZIP , identity ", VEC_GZ_MSG)
+        ("deflate", VEC_ZLIB_MSG)
+        ("DEFLATE", VEC_RAW_MSG)
+        ("br", VEC_BR_MSG)
+        ("zstd", VEC_ZSTD_MSG)
+        ("gzip, br", VEC_GZIP_BR)
+        ("zstd, gzip", VEC_ZSTD_GZIP)
+    ] {
+        let wire = std.text.from_hex(hex)?
+        for step in [0u64, 1, 5] {
+            let (got, _) = run_stream_decode(enc, wire.view_of(), step)?
+            assert std.bytes.eq(got.view_of(), want)
+        }
+    }
+    // Empty wire bodies stay empty for every coding, and valid compressed empty bodies finish cleanly.
+    for enc in ["gzip", "zstd", "br", "deflate"] {
+        let (got, _) = run_stream_decode(enc, b"", 0)?
+        assert got.is_empty()
+    }
+    let (empty_gz, _) = run_stream_decode("gzip", std.text.from_hex(VEC_GZ_EMPTY)?.view_of(), 1)?
+    assert empty_gz.is_empty()
+
+    // Unknown codings and damaged/truncated streams fail clearly.
+    assert (try run_stream_decode("lzma", b"x", 0)) == .Err(DecodeError.Unknown)
+    assert (try run_stream_decode("gzip", std.text.from_hex("1f8b0800")?.view_of(), 1)) == .Err(DecodeError.Broken)
+    assert (try run_stream_decode("zstd", std.text.from_hex("28b52ffd00")?.view_of(), 1)) == .Err(DecodeError.Broken)
+    assert (try run_stream_decode("deflate", std.text.from_hex("789c0000")?.view_of(), 1)) == .Err(DecodeError.Broken)
+    assert (try run_stream_decode("br", std.text.from_hex("ffff")?.view_of(), 1)) == .Err(DecodeError.Broken)
+
+    // Bounded expansion: 256 KiB of repeated bytes compresses tiny, but each pull emits <= STREAM_DECODE_STEP.
+    let big = Vec.filled<u8>(STREAM_DECODE_STEP * 4, 'a')
+    for (enc, compressed) in [
+        ("gzip", std.compress.gzip.compress(big.view_of()))
+        ("deflate", std.compress.deflate.deflate_zlib(big.view_of()))
+        ("deflate", std.compress.deflate.deflate(big.view_of()))
+        ("zstd", std.compress.zstd.compress(big.view_of()))
+    ] {
+        assert compressed.len() < 4096
+        let (got, max_step) = run_stream_decode(enc, compressed.view_of(), 0)?
+        assert got.len() == big.len() && max_step > 0 && max_step <= STREAM_DECODE_STEP
+        assert std.bytes.eq(got.view_of(), big.view_of())
+    }
+}

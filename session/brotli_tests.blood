@@ -1,0 +1,314 @@
+/// Tests for the incremental RFC 7932 Brotli streaming decoder: static dictionary extraction,
+/// all 121 word transforms, independent libbrotlienc vectors at multiple qualities/windows/modes,
+/// byte-by-byte and random-split differential tests against `pkg/brotli`, bit flips, and bombs.
+namespace bloody_impersonate
+
+// Independent test vectors produced by Node.js zlib.brotliCompressSync (Google libbrotlienc).
+priv const BR_VEC_EMPTY: str = "33"
+priv const BR_VEC_X: str = "210000045803"
+priv const BR_VEC_XYZZY: str = "40001078797a7a7903"
+priv const BR_VEC_10X10Y: str = "620200bf145656901000c003"
+priv const BR_VEC_RAND: str = "f0071075cd254b84e2eaf2a68120674334b26e4be2995473767ff1cc75998d1eabcedb9739656eca98c3710b6efa89a43b2f146e3b1a47c51424caf617e8dc823a1a1ce60a1687c941a33eafbba02896f3b08a2d4f181f71d3644df1158581ff767bdb9408cb99a2a83c03251dadbc2b63ffc09f5e576a9998424b71dd79c0e9c14c7003"
+priv const BR_VEC_HTML_Q0_W10: str = "8304010080aaaaaaeaff7415b7532484856b460004408087a65e3223206f91074b08c8a39aaa98ab86e9e6ba849a67420264def3980079c984bb0304402e473fe4c50f17cbc3352132ffefaa7fcfbdd53da3babc8de1ae78b1b0b0b0b1b1aa9719d5c1870f3f0683c138ce64550d0683c1603098439d11a9288dc261a19d64ef097ef874f1e2e679f7e6d515a86c0da32a5b0386bbf5b3065dc3a8422e19cd3a1b649d42d8142d46e8a3af0e063fc15db12181bfc708592118fe760bd2af29c93a1b649444827f6e7a2fb78caa53768b46788b903d648550b14f3a2325ea94d1c03aa513e8041c42e98d1620bde5da81f4a258741986e82d6485b0451ee1ece9d9f9123a8510f81a417897b9760984b7d63bb8726ba39382eaa34c2d18edc604468f082ae7905684d45a9738711b0c2e85b7443b89d352656b5ae04e42c4803ca384a0224f98569015c2a66831421f7d7530f8a92d0decbef143595012184d22ea90d9509cc8da3b50688c3f72dce21378071173890e9a97688c6fa1816370dc221c43b3682ee13d25290efcc1d1c05e77d727172b107c38ec201e76a9d8c30e1c3f7cbf47f8fbe133fcfff6f371ff00ff3e7d79dc3fc0fc75fefde7e3bc9f7fcd3f28098c92decb2da344656bd8"
+priv const BR_VEC_HTML_Q4_W17: str = "8148100020fed79a2afbb22a4991b65f773ce9edde3f5c0a821195ed7860197bc29cd0a575076e512bc0e65950907c5f706a696407e9010698f0030ad4cde712645a109f2d6dcb27a0209976ad31af9a9d0b7682a07092ec665dc374993246c7ffc56ddb0f1c623f44deb3a103dfe7765e46c6a8f108914fe86254d6a32399eed00d1bed2d23b5be69a660e556ba4332d04cfa41210dfd8146e4adca1c22af7b965d1702fc18b16a63777bf76013972923a884e3cfab54e63ad0de5aef609f743ff0eda8b30e93b9a203c7a562daed86cee9d6d66030d86c9a012f0062c100f8650580ba1a216dab0e774e0f8add439ff505528b89ef3a14004fd2bc49d9185f77ca720313b2a5565cb0317e1d026b54e115d6206ae20c33b9b5479081bcb7de38855671f98876f9d8e9d9f2114e95ef7dc6f7f20eff0f9fbfab17b0122654f7d926e2aafaaa3eaab15bd2245b69d71a02"
+priv const BR_VEC_HTML_Q11_W24: str = "1f0902001c09364ef1e149bb23249985e7ff6f92deffac01348502196b3a45da293b597533f53576f02630ef3dea5ea03eaef20f1270893492ead5e72591b2ae9131c7d9856ee52f188f30b846c7cf7727421a5aa7dd4e9b830944f470ab1fe22e4b3bb0f1488fd36429823777bf28123139737a6f118e0ea21518241d413103403583c7fc458e470982431b94a5a84f500215729615f108ad2d0540a9a16dd0c6bcc714792d9b17e67e38c62c90ca9f29cb9969d0b542a129338d4b171de4b2b1b560500cf6b728b179e675dcdefbc0c6d2220ad217a3685a9a3a6df0b6262382c1efef02932be94268d62e0a"
+priv const BR_VEC_HTML_Q11_W10_FONT: str = "a1481000e048b0718a0f4fda1d21c9acff794afaf22d03a84b68f158d329a4bd6627ab6ea6bec60ede04e6bd47dd0bd4c755fe41022e9146d26df5790531738a59de15ed42b7ea178c4318dca3e3165f27423eb4cefa0332073310d1c3ad7e90f479d9818d473a9cce82b4d91f4c70222667d6e06cc2d161b60283a411145300f466f098bf505c1a1f62d948ee048d092aa042c6b2221ea1b5e5015069681b7609de638abc96cd0b96713846354866cf94e54c35e85aa1509519c73d2f5274d9d89a20d10cf6373132f1aeebb883f3838da58138cc344ca2796deb74a16e4b2382c1efef12932bd785d0ac4d14"
+priv const BR_VEC_MIXED_Q11_W10: str = "a15843006a75c09bb14e19348d1c3050259fb5438b6f404e25798db80ac0214b60605d82bebd792f78801395a40427382d94396f66cc7b0c74f6d6d44dff617f6ffcbbb52991a72c81c4b238eb7c2c9a2d52a6fa6dddf111133972eb15b4b5206b19549104a629fe68811f0375b3bdce228ce8339c6e03990b874f5773fd24223a2f5b6d5b7f7ba374351fe247568faa705bdd158371edc4e5378c1d224c3bdb729f83b800ab08d4be358b5cdebd03696ba639d81755fa8728567192d416e99e2bef440c2d1f3ef0c8b294deb691b9bc7a20616afb9244a5da24ecad5b8f83b5af8f3d1df3d2c8385483ad3be9b0ba59e2dd163ba98abf43941f03e3f34e5ec7d7e458c945410a5788ccf2931bfcbc142996d54a2fa8a620f1766765d41857421f5c2f1f5b4b32de4f57709a704ae61bd04f93db570985f57ddf3c6da3a05496f175f89c52d109ff668ef425b089139f2f367363008dffc5c32d954c7ae87be0a03815d261a9190ee7536b0117fa2294863000123040b5ad4da0ad09c0003d9dcd13fc616b1149af6c887802d0a6a4248442fd4a15be29d03b915f0b1b593f7da22b9696db9b06162adaa1b899fd5b3236513cb3a1e50440fdf4c8cbb9201d88b4f5d76f24233a56876f76b829d5806cecd76e6f74c1de2d764581874b5c06643d28b5f8ec6d74598292c869d329d099157bb9378757c7943187373abd8b929e0fd7c60cd1842230621497eb1751b9d5800f168691b022f8b1b89f54d40afee16d198ae390a6be4e6d9e4775d5fe96f64672190cf0ffd0d36121a8c95431da5a4eaf01f9c45f6d650b9708447e16d2ea737581f6f1ec460066faf48541501e94da06a68a9a91634bc7b7141c9209b563d9515dd5f384ab6d4106036cedf7d64d839a16c7df8ef82935201651a77788cedab824ce8991d3cbdc4654ce6360f1c1c3e0ba1298ca69d72d31ed77545e6e4ca0b56139e4e1cdeee8aea520f1706140175f41371431abdbda9cb7ccea2e13435d6f0cbb227b5e3d7e4a28047fb2378c31f1c953df6776af633290bff9ed81422ab59aff9197d3d21440e3e7fefa626623d48bbfd9c98fed112e0948fc2ca4d5f7b48e76b55da8f9cd2b32416576e8b277a2193ab070fe485722496c0eb56c67544fa32ef659c9d4b0be70b8693d01b038fc70204c0ba22a597778159e5171899d1011cd6633a2739f40e30bf60697651899bc2e8312db615f6cfadb195abd2a8bda3b688c9edaca526ff7e674d1453491ce4effb6312feebabc03f13bd41ec52d4a7a5d3d7f492bad077c68184ae251667e2ceddec7e5d5b65b6803b9242af00373755a99066bfd2fed2da6d7413cf874949fd857f757b86420b334"
+priv const BR_VEC_MIXED_Q6_W16: str = "620d01800cd0b940adcb5e30870b241f80d62eb0b14d298bb3ac8b2c8830c03ca72cd4bd5afe16e4daf68942f6bc85051bd2f308c8f2b2d5401852fe6835750121aeee42e07edec15e1027ef10885ba0a78f3fc43b08f4db9271e1010b0b8520bd9d678a8db22ec2c64558de02f440787b82812db23ef28321cea01004cc69be15f254d9fb30d601d9a958bc611adbe9dbe9f94d69bc2109bafa2e14525611750b3020a3b27b6aedfce50f1a6e196d7befc88c82c6e1a5bdfb8f28422c26ca41ce8509139dd75bbf5ed3e27059e9847955674e341c2e7fbb23471572f455316e1a4e2c78f377fb8a4706972644cba66d2abbf2cd97c5630e1174524743a5febaa2e4af0f179b0a0274f8a12e9aa3ed6559ffdf5e2c887352a1f9c30c6776ef3f2515370ee8da7947e1d1734b9dbcfc9d56d53da96b0a066391b10acf7cb8cd8f1b6a36538df0642682f29eaebc284d1feb72d08b4052624b00fbb31fc20157240015e203fc03600181fe0014f07607f880403f0f000ab80404f8f843050583838305c01098a78f0798a92706090b0a019178e16d613cdc6716523481052515d64f6c5cbffd8547cba969e91e9a55d539be70f0fc158d8c4550d107919b34d4b8bff1e73d231e94db22c4a53c75aaeb72fdcb0335a60860146d58d31f5bf4f475fe824f8190ce2d54a36524bdf4ddbfcd7336316c4ab89f92414d4efcc7a7a345513e06e248376bade19294df2fafb6e4782930824163e5deeb0f31f9b543ea66880802667ee8dae9734a49fba8bebd67380605a7f8dcdeedfb989e7a23f520909c4056f072edd7cbe291161bad282f467c31b6e3c54f77b9e20a43580c0b715fde00e61393db3c34b7fff60f01232f54dd2234a5a4757aebecf5570c0a765165fde8dc989edae3a54ff78c04b2fc36da41cea9232da7dbff5ed1638ab199a9f8d977c7e6dc7c5c3e024409193c2275ac9b864b5ffc58bd1680e2532203d44ceabaaa3fdeeccc4a7290a1477ad8ea8db71525bf3c59911664c20b074d5507ebf3fe65d7f6281a3907a191f3cb6e5cbefe95543caa69e91a4d44c72bbe70f0f8392e6bda48d107468d25c27ab9f1e76d79da50b356880b2db13ccff9e29787c2f83e714520228685b86fe715955bdf33737cfb098d515056d7060c4a6a1d5f3979ff138f8e5d52d514e1599555bb3ff3e199144d84df4137c2bd3069e874fdc70b665c288f994600327f32abeae3fc0e4412950c1e6960db319e58f4b47ace25454ceb16a666d130109ff9efddac288404db176eac37dd5191fef5e9489a970627dad55a7bb0b920e17365d79411c207859a4564eef2fd9f8cf2c62175d7701c1a41e9b5b3c7ef0905f59df6fa30721421ceddb94f6fab3326dacdd48368f1a5b8ae577fbd2a4c1e6830115714a26200"
+// 51-byte Brotli stream expanding to 524,288 'a' bytes (10,280x expansion).
+priv const BR_VEC_BOMB_512K: str = "f4ff1ff04b84c5638140ee7d80feff037e0980382c02d0bd0fd0ff7fc02f0110870500baf701f5ff1ff82500e2b00040f73e00"
+
+priv fn run_brotli_stream(wire: [u8], in_step: u64, out_step: u64) -> (Vec<u8>, u64) fails { DecodeError } {
+    let d = new_brotli_decoder()
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let max_made: u64 = 0
+    while at < wire.len() {
+        let take = if in_step == 0 { wire.len() - at } else { std.num.min(in_step, wire.len() - at) }
+        let slice = wire[at..at + take]
+        let off: u64 = 0
+        loop {
+            let (used, made) = brotli_push_bounded(mut d, slice[off..slice.len()], out_step, mut out)?
+            if made > max_made { max_made = made }
+            off += used
+            if off == slice.len() {
+                if made == 0 || out_step == 0 { break }
+                let (_, more) = brotli_push_bounded(mut d, b"", out_step, mut out)?
+                if more > max_made { max_made = more }
+                if more == 0 { break }
+            }
+        }
+        at += take
+    }
+    loop {
+        let (made, done) = brotli_finish(mut d, out_step, mut out)?
+        if made > max_made { max_made = made }
+        if done { break }
+    }
+    (out, max_made)
+}
+
+/// Small LSB-first bit writer used to craft synthetic Brotli test streams.
+priv struct BrBitWriter {
+    priv out: Vec<u8>
+    priv buf: u64
+    priv count: u64
+}
+
+@overflow(wrap)
+priv fn br_bw_put(mut w: BrBitWriter, val: u64, n: u64) {
+    if n == 0 { return }
+    w.buf |= (val & ((1u64 << n) - 1)) << w.count
+    w.count += n
+    while w.count >= 8 {
+        w.out.push((w.buf & 0xff).to_u8())
+        w.buf >>= 8
+        w.count -= 8
+    }
+}
+
+priv fn br_bw_finish(mut w: BrBitWriter) -> Vec<u8> {
+    if w.count > 0 { w.out.push((w.buf & 0xff).to_u8()) }
+    std.mem.replace(mut w.out, [])
+}
+
+priv fn br_dict_cmd_for_len(len: u64) -> (u64, u64, u64) {
+    if len <= 9 { return (128 + (len - 2), 0, 0) }
+    if len <= 11 { return (192, 1, len - 10) }
+    if len <= 13 { return (193, 1, len - 12) }
+    if len <= 17 { return (194, 2, len - 14) }
+    if len <= 21 { return (195, 2, len - 18) }
+    (196, 3, len - 22)
+}
+
+priv fn br_encode_dist0(dist: u64) -> (u64, u64, u64) {
+    let d = dist + 3
+    let msb = 63 - d.leading_zeros()
+    let nb = msb - 1
+    let half = (d >> nb) & 1
+    let hcode = ((nb - 1) << 1) | half
+    let extra = d - ((2 + half) << nb)
+    (16 + hcode, nb, extra)
+}
+
+test "embedded Brotli static dictionary matches RFC 7932 Appendix A SHA-256" {
+    assert BR_STATIC_DICT.len() == BR_DICT_LEN
+    // RFC 7932 Appendix A published SHA-256 of the 122,784-byte static dictionary.
+    let hash = std.crypto.sha256(BR_STATIC_DICT)
+    let hex = std.enc.hex_str(hash)
+    assert hex == "20e42eb1b511c21806d4d227d07e5dd06877d8ce7b3a817f378f313653f35c70"
+}
+
+/// Builds a tiny Brotli stream invoking every one of the 121 RFC 7932 §8 transforms on a single
+/// dictionary word of length `len` and index `word_idx`, so both `brotli.decompress` and our
+/// streaming decoder can be compared differentially on all 121 transforms.
+priv fn craft_all_transforms_stream(len: u64, word_idx: u64) -> Vec<u8> {
+    let w = BrBitWriter { out: [], buf: 0, count: 0 }
+    // WBITS = 10 -> window = 1008.
+    br_bw_put(mut w, 0x21, 7)
+    let off = BR_DICT_OFF[len].to_u64() + word_idx * len
+    let word = BR_STATIC_DICT[off..off + len]
+    let total_out: u64 = 0
+    let tmp: [u8; 40] = [0u8; 40]
+    for tr in 0u64..121 { total_out += br_apply_transform(tr, word, mut tmp) }
+
+    // One compressed meta-block emitting all 121 transformed words.
+    br_bw_put(mut w, 1, 1) // ISLAST = 1
+    br_bw_put(mut w, 0, 1) // ISLASTEMPTY = 0
+    br_bw_put(mut w, 0, 2) // MNIBBLES = 4
+    br_bw_put(mut w, total_out - 1, 16)
+    br_bw_put(mut w, 0, 3)  // NBLTYPESL/I/D = 1
+    br_bw_put(mut w, 0, 10) // NPOSTFIX=0, NDIRECT=0, lit_mode=0, NTREESL=1, NTREESD=1
+    // Literal tree: 1 symbol (0).
+    br_bw_put(mut w, 1, 2); br_bw_put(mut w, 0, 2); br_bw_put(mut w, 0, 8)
+    // Command tree: 1 symbol for (insert=0, copy=len).
+    let (cmd, c_eb, c_ev) = br_dict_cmd_for_len(len)
+    br_bw_put(mut w, 1, 2); br_bw_put(mut w, 0, 2); br_bw_put(mut w, cmd, 10)
+    // Distance tree (alphabet 64): flat 6-bit code for all 64 symbols via single-symbol CL tree (cl[6] = 1).
+    // CL_ORDER = [1,2,3,4,0,5,17,6,16,7,8,9,10,11,12,13,14,15]: 7 zeros, cl[6]=1 (0x7), then 10 zeros.
+    br_bw_put(mut w, 0, 2)
+    br_bw_put(mut w, 0, 14) // 7 zeros for indices 0..7
+    br_bw_put(mut w, 7, 4)  // cl[6] = 1 (space drops 32 -> 16, so remaining 10 CL entries still follow)
+    br_bw_put(mut w, 0, 20) // 10 zeros for indices 8..18
+
+    let produced: u64 = 0
+    let ndbits = BR_DICT_BITS[len].to_u64()
+    for tr in 0u64..121 {
+        if c_eb > 0 { br_bw_put(mut w, c_ev, c_eb) }
+        let maxdist = std.num.min(produced, 1008)
+        let word_id = (tr << ndbits) | word_idx
+        let dist = maxdist + 1 + word_id
+        let (dc, ndistbits, extra) = br_encode_dist0(dist)
+        let code_rev = std.compress.deflate.reverse_bits(dc.to_u32(), 6).to_u64()
+        br_bw_put(mut w, code_rev, 6)
+        br_bw_put(mut w, extra, ndistbits)
+        produced += br_apply_transform(tr, word, mut tmp)
+    }
+    br_bw_finish(mut w)
+}
+
+test "all 121 RFC 7932 word transforms (ASCII and UTF-8) match pkg/brotli differentially" {
+    // Length 4 word 0 ("time" = ASCII) and a UTF-8 word in length 6 (word 950+: Cyrillic/Chinese/Arabic in dict).
+    for (len, idx) in [(4u64, 0u64), (10, 0), (6, 900)] {
+        let wire = craft_all_transforms_stream(len, idx)
+        let want = brotli.decompress(wire.view_of(), 100_000)?
+        let (got, _) = run_brotli_stream(wire.view_of(), 7, 19)?
+        assert got == want
+    }
+}
+
+test "incremental Brotli matches pkg/brotli across qualities, windows, modes, metadata and byte splits" {
+    // Also craft a stream with a metadata meta-block before the payload.
+    let meta = BrBitWriter { out: [], buf: 0, count: 0 }
+    br_bw_put(mut meta, 0, 1)    // WBITS = 16
+    br_bw_put(mut meta, 0, 1)    // ISLAST = 0
+    br_bw_put(mut meta, 3, 2)    // MNIBBLES = 0 (metadata)
+    br_bw_put(mut meta, 0, 1)    // RESERVED = 0
+    br_bw_put(mut meta, 1, 2)    // MSKIPBYTES = 1
+    br_bw_put(mut meta, 2, 8)    // MSKIPLEN = 3
+    br_bw_put(mut meta, 0, 1)    // pad to byte boundary (1+1+2+1+2+8=15 -> +1=16)
+    br_bw_put(mut meta, 0xaa, 8); br_bw_put(mut meta, 0xbb, 8); br_bw_put(mut meta, 0xcc, 8)
+    // Uncompressed meta-block "hi!" (MLEN = 3, ISLAST = 0, MNIBBLES = 4, ISUNCOMPRESSED = 1).
+    br_bw_put(mut meta, 0, 1); br_bw_put(mut meta, 0, 2); br_bw_put(mut meta, 2, 16); br_bw_put(mut meta, 1, 1)
+    br_bw_put(mut meta, 0, 4) // pad 20->24
+    br_bw_put(mut meta, 104, 8); br_bw_put(mut meta, 105, 8); br_bw_put(mut meta, 33, 8)
+    br_bw_put(mut meta, 3, 2) // ISLAST=1, ISLASTEMPTY=1
+    let meta_wire = br_bw_finish(mut meta)
+    assert std.bytes.eq(run_brotli_stream(meta_wire.view_of(), 1, 1)?.0.view_of(), "hi!")
+    assert brotli.decompress(meta_wire.view_of(), 64)? == run_brotli_stream(meta_wire.view_of(), 1, 1)?.0
+
+    let vectors: Vec<str> = [
+        BR_VEC_EMPTY, BR_VEC_X, BR_VEC_XYZZY, BR_VEC_10X10Y, BR_VEC_RAND,
+        BR_VEC_HTML_Q0_W10, BR_VEC_HTML_Q4_W17, BR_VEC_HTML_Q11_W24, BR_VEC_HTML_Q11_W10_FONT,
+        BR_VEC_MIXED_Q11_W10, BR_VEC_MIXED_Q6_W16,
+    ]
+    for hex in vectors {
+        let wire = std.text.from_hex(hex)?
+        let want = brotli.decompress(wire.view_of(), 1_000_000)?
+        // Small vectors: split at every byte and tiny output cap; larger vectors: 1-byte and random chunks.
+        let steps: Vec<u64> = if wire.len() <= 600 { [0, 1, 7] } else { [0, 1, 31] }
+        for in_step in steps {
+            for out_step in [0u64, 17] {
+                let (got, max_made) = run_brotli_stream(wire.view_of(), in_step, out_step)?
+                assert got == want
+                if out_step > 0 { assert max_made <= out_step }
+            }
+        }
+    }
+}
+
+test "incremental Brotli refuses truncation, trailing garbage, large-window, and matches pkg/brotli on bit flips" {
+    // Truncation at every prefix and trailing garbage on small streams.
+    for hex in [BR_VEC_EMPTY, BR_VEC_X, BR_VEC_XYZZY, BR_VEC_10X10Y, BR_VEC_RAND] {
+        let wire = std.text.from_hex(hex)?
+        for cut in 0u64..wire.len() {
+            assert (try run_brotli_stream(wire.view_of()[0..cut], 1, 0)) == .Err(DecodeError.Broken)
+        }
+        let extra = wire.clone()
+        extra.push(0x00)
+        assert (try run_brotli_stream(extra.view_of(), 1, 0)) == .Err(DecodeError.Broken)
+    }
+
+    // Large-window WBITS code (`1, 000, 001` = 0x11) and non-zero final padding bits (`0xff`) fail Broken.
+    assert (try run_brotli_stream(b"\x11\x03", 1, 0)) == .Err(DecodeError.Broken)
+    assert (try run_brotli_stream(b"\xff", 1, 0)) == .Err(DecodeError.Broken)
+
+    // Bit-flip differential fuzzing against `pkg/brotli`: never traps, never disagrees on success/output.
+    let targets: Vec<Vec<u8>> = [
+        std.text.from_hex(BR_VEC_X)?
+        std.text.from_hex(BR_VEC_10X10Y)?
+        std.text.from_hex(BR_VEC_RAND)?
+        std.text.from_hex(BR_VEC_HTML_Q11_W24)?
+        std.text.from_hex(BR_VEC_MIXED_Q11_W10)?
+    ]
+    let seed: u64 = 0x13579bdf2468
+    for base in targets {
+        for _ in 0u64..60 {
+            let mut_wire = base.clone()
+            let bi = df_lcg(mut seed) % mut_wire.len()
+            let bit = df_lcg(mut seed) % 8
+            mut_wire[bi] = mut_wire[bi] ^ (1u8 << bit.to_u8())
+            let ref_res: Result<Vec<u8>, DecodeError> = try {
+                let v = try { brotli.decompress(mut_wire.view_of(), 262_144)? } catch { _ => fail DecodeError.Broken }
+                v
+            }
+            let got_res: Result<(Vec<u8>, u64), DecodeError> = try run_brotli_stream(mut_wire.view_of(), 5, 512)
+            match (ref_res, got_res) {
+                (.Ok(want), .Ok((got, _))) => assert got == want
+                (.Err(_), .Err(_)) => ()
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "Brotli decompression bomb (51 B -> 512 KiB) stays strictly bounded per read step" {
+    let wire = std.text.from_hex(BR_VEC_BOMB_512K)?
+    assert wire.len() == 51
+    let (got, max_made) = run_brotli_stream(wire.view_of(), 0, 4096)?
+    assert got.len() == 524_288 && max_made == 4096
+    for b in got { assert b == 'a' }
+}
+
+test "Brotli fast-path edge splits and tiny meta-blocks with many simple/complex prefix trees stay exact" {
+    // Fast-loop margins: 16 B input and 64 B output across mixed/HTML vectors.
+    for hex in [BR_VEC_HTML_Q11_W24, BR_VEC_MIXED_Q6_W16, BR_VEC_MIXED_Q11_W10] {
+        let wire = std.text.from_hex(hex)?
+        let want = brotli.decompress(wire.view_of(), 1_000_000)?
+        for in_step in [15u64, 16, 17] {
+            for out_step in [63u64, 64, 65] {
+                let (got, max_made) = run_brotli_stream(wire.view_of(), in_step, out_step)?
+                assert got == want && max_made <= out_step
+            }
+        }
+    }
+
+    // Hostile-shaped Brotli stream: tiny meta-blocks with 256 2-symbol simple command trees each.
+    let ws = BrBitWriter { out: Vec.with_capacity<u8>(16_384), buf: 0, count: 0 }
+    br_bw_put(mut ws, 0, 1) // WBITS=16
+    for _ in 0u64..16 {
+        br_bw_put(mut ws, 0, 1); br_bw_put(mut ws, 0, 2); br_bw_put(mut ws, 0, 16); br_bw_put(mut ws, 0, 1)
+        br_bw_put(mut ws, 0, 1)
+        br_bw_put(mut ws, 1, 1); br_bw_put(mut ws, 7, 3); br_bw_put(mut ws, 127, 7)
+        br_bw_put(mut ws, 1, 2); br_bw_put(mut ws, 0, 2); br_bw_put(mut ws, 0, 9)
+        br_bw_put(mut ws, 1, 2); br_bw_put(mut ws, 0, 2); br_bw_put(mut ws, 0, 5)
+        br_bw_put(mut ws, 0, 2)
+        br_bw_put(mut ws, 0, 1); br_bw_put(mut ws, 0, 10)
+        br_bw_put(mut ws, 1, 2); br_bw_put(mut ws, 0, 2); br_bw_put(mut ws, 97, 8)
+        for _ in 0u64..256 {
+            br_bw_put(mut ws, 1, 2); br_bw_put(mut ws, 1, 2)
+            br_bw_put(mut ws, 8, 10); br_bw_put(mut ws, 9, 10)
+        }
+        br_bw_put(mut ws, 1, 2); br_bw_put(mut ws, 0, 2); br_bw_put(mut ws, 0, 6)
+        br_bw_put(mut ws, 0, 1)
+    }
+    br_bw_put(mut ws, 3, 2)
+    let simple_trees = br_bw_finish(mut ws)
+    let want_s = brotli.decompress(simple_trees.view_of(), 256)?
+    let (got_s, _) = run_brotli_stream(simple_trees.view_of(), 64, 4096)?
+    assert got_s == want_s && got_s.len() == 16
+
+    // Hostile-shaped Brotli stream: tiny meta-blocks with 255 minimal complex command trees each.
+    let wc = BrBitWriter { out: Vec.with_capacity<u8>(16_384), buf: 0, count: 0 }
+    br_bw_put(mut wc, 0, 1) // WBITS=16
+    for _ in 0u64..8 {
+        br_bw_put(mut wc, 0, 1); br_bw_put(mut wc, 0, 2); br_bw_put(mut wc, 0, 16); br_bw_put(mut wc, 0, 1)
+        br_bw_put(mut wc, 0, 1)
+        br_bw_put(mut wc, 1, 1); br_bw_put(mut wc, 7, 3); br_bw_put(mut wc, 127, 7)
+        br_bw_put(mut wc, 1, 2); br_bw_put(mut wc, 0, 2); br_bw_put(mut wc, 0, 9)
+        br_bw_put(mut wc, 1, 2); br_bw_put(mut wc, 0, 2); br_bw_put(mut wc, 0, 5)
+        br_bw_put(mut wc, 0, 2)
+        br_bw_put(mut wc, 0, 1); br_bw_put(mut wc, 0, 10)
+        br_bw_put(mut wc, 1, 2); br_bw_put(mut wc, 0, 2); br_bw_put(mut wc, 97, 8)
+        br_bw_put(mut wc, 1, 2); br_bw_put(mut wc, 0, 2); br_bw_put(mut wc, 8, 10)
+        for _ in 0u64..255 {
+            br_bw_put(mut wc, 0, 2); br_bw_put(mut wc, 7, 4); br_bw_put(mut wc, 0, 34)
+        }
+        br_bw_put(mut wc, 1, 2); br_bw_put(mut wc, 0, 2); br_bw_put(mut wc, 0, 6)
+    }
+    br_bw_put(mut wc, 3, 2)
+    let complex_trees = br_bw_finish(mut wc)
+    let want_c = brotli.decompress(complex_trees.view_of(), 256)?
+    let (got_c, _) = run_brotli_stream(complex_trees.view_of(), 64, 4096)?
+    assert got_c == want_c && got_c.len() == 8
+}

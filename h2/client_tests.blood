@@ -1,0 +1,372 @@
+namespace bloody_impersonate
+
+/// Sends one request to `pkg/http`'s server connection and answers the response. The server says
+/// back the method, path and body length, then `down` bytes.
+priv fn converse(mut c: H2Client, mut server: http.H2Conn, mut up: std.bytes.Bytes, method: str, move body: Vec<u8>, down: u64) -> Option<Response>
+    fails { H2Error, http.H2Error } {
+    let to_client = std.bytes.Bytes.new()
+    c.send(request_fields("masp", method, HOST, "/p?q=1", [Header { name: "cookie", value: "a=1; b=2" }]), .None, move body, mut up)
+    for _ in 0u64..10000 {
+        let at: u64 = 0
+        while server.receive(up, mut at, mut to_client)? is .Some(event) {
+            if event is http.H2Event.Message { stream, message } {
+                let said = std.bytes.Bytes.new()
+                for h in message.headers {
+                    if std.bytes.eq(h.name, ":method") || std.bytes.eq(h.name, ":path") || std.bytes.eq(h.name, "cookie") { said.push_bytes(h.value) }
+                }
+                said.push_u64(message.body.len())
+                for i in 0u64..down { said.push_byte((i % 251).to_u8()) }
+                server.respond(stream, http.H2Message.response(200, said), mut to_client)?
+            }
+        }
+        up.consume(at)
+        if c.advance(mut to_client, mut up)? is .Some(r) { return .Some(r) }
+    }
+    .None
+}
+
+test "requests and responses larger than every window pass through one connection" {
+    for p in [Profile.Chrome154, Profile.Firefox160, Profile.Safari260] {
+        let up = std.bytes.Bytes.new()
+        let down = std.bytes.Bytes.new()
+        let server = http.H2Conn.open(.Server, http.H2Config { max_body: 4_000_000, max_send_body: 40_000_000, max_send_buffered: 40_000_000 }, mut down)
+        let c = H2Client.start(p.h2(), 40_000_000, mut up)
+        // Settings cross with the first request.
+        assert c.advance(mut down, mut up)? is .None
+        for (method, sent, got) in [("GET", 0u64, 0u64), ("POST", 5, 100), ("POST", 300_000, 5), ("GET", 0, 17_000_000)] {
+            let r = converse(mut c, mut server, mut up, method, Vec.filled<u8>(sent, 7), got)? ?? fail H2Error.TooLarge
+            // Each cookie arrives as a field of its own.
+            let said = "$method/p?q=1a=1b=2$sent"
+            assert r.status == 200
+            assert r.body.len() == said.len() + got && std.bytes.eq(r.body.view_of()[0..said.len()], said)
+            assert c.ready()
+        }
+    }
+}
+
+/// A client with one GET out on stream 1.
+priv fn waiting(max_body: u64) -> H2Client {
+    let out = std.bytes.Bytes.new()
+    let c = H2Client.start(Profile.Chrome154.h2(), max_body, mut out)
+    c.send(request_fields("masp", "GET", HOST, "/", []), .None, [], mut out)
+    c.greeted = true
+    c
+}
+
+priv fn frame(kind: u8, flags: u8, stream: u32, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_frame_header(mut out, body.len, kind, flags, stream)
+    out.push_bytes(body)
+    out
+}
+
+/// What the client makes of these frames, all at once.
+priv fn answer(max_body: u64, frames: Vec<std.bytes.Bytes>) -> Option<Response> fails { H2Error } {
+    let c = waiting(max_body)
+    let rx = std.bytes.Bytes.new()
+    for f in frames { rx.push_bytes(f) }
+    c.advance(mut rx, mut std.bytes.Bytes.new())?
+}
+
+/// The code the client gives up with, or `None` when it goes on.
+priv fn refusal(frames: Vec<std.bytes.Bytes>) -> Option<u32> {
+    let end = try answer(100, frames)
+    if end is .Err(H2Error.Protocol { code }) { .Some(code) } else { .None }
+}
+
+test "interim responses, padding, trailers and split blocks are read" {
+    let r = answer(100, [
+        frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\x08\x03103")
+        frame(FRAME_HEADERS, 0, 1, b"\x88\x00\x01")
+        frame(FRAME_CONTINUATION, FLAG_END_HEADERS, 1, b"x\x01y")
+        frame(FRAME_DATA, FLAG_PADDED, 1, b"\x02hi\x00\x00")
+        frame(99, 255, 1, b"unknown")
+        frame(FRAME_DATA, 0, 1, b"!")
+        frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, b"\x00\x01t\x01v")
+    ])? ?? fail H2Error.TooLarge
+    assert r.status == 200 && std.bytes.eq(r.body, "hi!")
+    assert r.header("x") == .Some("y") && r.header("t") is .None
+}
+
+test "a server that breaks the protocol is refused with the right code" {
+    let ok = frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\x88")
+    // DATA before HEADERS, on no stream, and on one never opened.
+    assert refusal([frame(FRAME_DATA, 0, 1, b"x")]) == .Some(H2_PROTOCOL_ERROR)
+    assert refusal([ok.clone(), frame(FRAME_DATA, 0, 0, b"x")]) == .Some(H2_PROTOCOL_ERROR)
+    assert refusal([ok.clone(), frame(FRAME_DATA, 0, 3, b"x")]) == .Some(H2_PROTOCOL_ERROR)
+    // Padding longer than its frame.
+    assert refusal([ok.clone(), frame(FRAME_DATA, FLAG_PADDED, 1, b"\x02x")]) == .Some(H2_PROTOCOL_ERROR)
+    // Something between the parts of a block, and a part with no start.
+    assert refusal([frame(FRAME_HEADERS, 0, 1, b"\x88"), frame(FRAME_PING, 0, 0, b"12345678")]) == .Some(H2_PROTOCOL_ERROR)
+    assert refusal([frame(FRAME_CONTINUATION, FLAG_END_HEADERS, 1, b"\x88")]) == .Some(H2_PROTOCOL_ERROR)
+    // No status, a bad one, and a pseudo-header after the first field.
+    assert refusal([frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\x00\x01x\x01y")]) == .Some(H2_PROTOCOL_ERROR)
+    assert refusal([frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\x08\x022x")]) == .Some(H2_PROTOCOL_ERROR)
+    assert refusal([frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\x88\x88")]) == .Some(H2_PROTOCOL_ERROR)
+    assert refusal([frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\xff\xff\xff")]) == .Some(H2_COMPRESSION_ERROR)
+    assert refusal([frame(FRAME_PUSH_PROMISE, FLAG_END_HEADERS, 1, b"\x00\x00\x00\x02\x82")]) == .Some(H2_PROTOCOL_ERROR)
+    assert refusal([frame(FRAME_SETTINGS, 0, 0, b"12345")]) == .Some(H2_FRAME_SIZE_ERROR)
+    assert refusal([frame(FRAME_SETTINGS, 0, 0, b"\x00\x04\xff\xff\xff\xff")]) == .Some(H2_FLOW_CONTROL_ERROR)
+    assert refusal([frame(FRAME_WINDOW_UPDATE, 0, 0, b"\x00\x00\x00\x00")]) == .Some(H2_PROTOCOL_ERROR)
+    assert refusal([frame(FRAME_WINDOW_UPDATE, 0, 0, b"\x7f\xff\xff\xff")]) == .Some(H2_FLOW_CONTROL_ERROR)
+    assert refusal([frame(FRAME_DATA, 0, 1, Vec.filled<u8>(16385, 0))]) == .Some(H2_FRAME_SIZE_ERROR)
+    // Empty frames for ever.
+    assert refusal([frame(FRAME_PING, 0, 0, b"12345678") for _ in 0u64..1002]) == .Some(H2_ENHANCE_YOUR_CALM)
+    assert refusal([ok.clone()]) is .None
+    // Push is not the server's to allow.
+    assert refusal([frame(FRAME_SETTINGS, 0, 0, b"\x00\x02\x00\x00\x00\x01")]) == .Some(H2_PROTOCOL_ERROR)
+}
+
+test "a server speaks SETTINGS first" {
+    let c = waiting(100)
+    c.greeted = false
+    let end = try c.advance(mut frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, b"\x88"), mut std.bytes.Bytes.new())
+    assert end == .Err(H2Error.Protocol { code: H2_PROTOCOL_ERROR })
+    assert !c.ready()
+}
+
+test "fields that would mean something else in HTTP/1.1 are refused" {
+    let head = FLAG_END_HEADERS | FLAG_END_STREAM
+    let bad: Vec<Vec<u8>> = [
+        b"\x88\x00\x01X\x01y", b"\x88\x00\x03a b\x01y", b"\x88\x00\x00\x01y", b"\x88\x00\x01x\x03a\x0ab", b"\x88\x00\x01x\x03a\x0db", b"\x88\x00\x01x\x03a\x00b"
+        b"\x88\x00\x0aconnection\x01y", b"\x88\x00\x11transfer-encoding\x07chunked", b"\x08\x03101"
+    ]
+    for block in bad { assert refusal([frame(FRAME_HEADERS, head, 1, block)]) == .Some(H2_PROTOCOL_ERROR) }
+    let ok = frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\x88")
+    assert refusal([ok, frame(FRAME_HEADERS, head, 1, b"\x00\x01X\x01y")]) == .Some(H2_PROTOCOL_ERROR)
+    // Blanks around a value are not part of it (RFC 9110 §5.5).
+    let r = answer(100, [frame(FRAME_HEADERS, head, 1, b"\x88\x00\x01x\x04 y\x09 ")])? ?? fail H2Error.TooLarge
+    assert r.header("x") == .Some("y")
+}
+
+test "a body is as long as its content-length" {
+    let head = frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\x88\x0f\x0d\x013")
+    let data = [frame(FRAME_DATA, FLAG_END_STREAM, 1, b) for b in ["abc", "ab", "abcd"]]
+    assert refusal([head.clone(), data[0].clone()]) is .None
+    assert refusal([head.clone(), data[1].clone()]) == .Some(H2_PROTOCOL_ERROR)
+    assert refusal([head.clone(), data[2].clone()]) == .Some(H2_PROTOCOL_ERROR)
+    // No body at all, a bad number, and two that differ.
+    let whole = FLAG_END_HEADERS | FLAG_END_STREAM
+    assert refusal([frame(FRAME_HEADERS, whole, 1, b"\x88\x0f\x0d\x013")]) == .Some(H2_PROTOCOL_ERROR)
+    assert refusal([frame(FRAME_HEADERS, whole, 1, b"\x88\x0f\x0d\x01x")]) == .Some(H2_PROTOCOL_ERROR)
+    assert refusal([frame(FRAME_HEADERS, whole, 1, b"\x88\x0f\x0d\x010\x0f\x0d\x011")]) == .Some(H2_PROTOCOL_ERROR)
+    // 304, and the answer to HEAD, say how long the body would have been.
+    assert refusal([frame(FRAME_HEADERS, whole, 1, b"\x8b\x0f\x0d\x013")]) is .None
+    let out = std.bytes.Bytes.new()
+    let c = H2Client.start(Profile.Chrome154.h2(), 100, mut out)
+    c.greeted = true
+    c.send(request_fields("masp", "HEAD", HOST, "/", []), .None, [], mut out)
+    assert c.advance(mut frame(FRAME_HEADERS, whole, 1, b"\x88\x0f\x0d\x013"), mut out)?.is_some()
+}
+
+test "a reset ends the request and a body over the limit is not kept" {
+    let ok = frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\x88")
+    assert (try answer(100, [frame(FRAME_RST_STREAM, 0, 1, b"\x00\x00\x00\x07")])) == .Err(H2Error.Reset { code: 7 })
+    assert (try answer(3, [ok.clone(), frame(FRAME_DATA, 0, 1, b"four")])) == .Err(H2Error.TooLarge)
+}
+
+test "GOAWAY fails only a request the server never saw" {
+    let c = waiting(100)
+    let rx = frame(FRAME_GOAWAY, 0, 0, b"\x00\x00\x00\x01\x00\x00\x00\x00")
+    assert c.advance(mut rx, mut std.bytes.Bytes.new())? is .None
+    rx.push_bytes(frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, b"\x89"))
+    let r = c.advance(mut rx, mut std.bytes.Bytes.new())? ?? fail H2Error.TooLarge
+    assert r.status == 204 && !c.ready()
+    assert (try answer(100, [frame(FRAME_GOAWAY, 0, 0, b"\x00\x00\x00\x00\x00\x00\x00\x02")])) == .Err(H2Error.GoAway { code: 2 })
+}
+
+test "ALPS settings count before the first request" {
+    let out = std.bytes.Bytes.new()
+    let c = H2Client.start(Profile.Chrome154.h2(), 100, mut out)
+    // An ACCEPT_CH frame, then SETTINGS_INITIAL_WINDOW_SIZE = 3.
+    let frames = frame(0x89, 0, 0, b"ignored")
+    frames.push_bytes(frame(FRAME_SETTINGS, 0, 0, b"\x00\x04\x00\x00\x00\x03"))
+    c.apply_alps(frames)?
+    let cut: Option<()> = try c.apply_alps(frames.view_range(0, frames.len() - 1))
+    assert cut is .None
+    c.send(request_fields("masp", "POST", HOST, "/", []), .None, [1, 2, 3, 4, 5], mut out)
+    // The last frame is DATA with the three bytes the stream may carry.
+    assert std.bytes.eq(out.view_range(out.len() - 12, out.len()), b"\x00\x00\x03\x00\x00\x00\x00\x00\x01\x01\x02\x03")
+}
+
+test "a bogus large content-length does not pre-allocate megabytes" {
+    let enc = hpack_encoder(.Chromium)
+    let hdr = std.bytes.Bytes.new()
+    hpack_block(mut enc, [Header { name: ":status", value: "200" }, Header { name: "content-length", value: "67108864" }], mut hdr)
+    let c = waiting(67_108_864)
+    let rx = frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, hdr)
+    rx.push_bytes(frame(FRAME_DATA, 0, 1, b"tiny"))
+    let b0 = std.perf.heap_bytes()
+    let res = c.advance(mut rx, mut std.bytes.Bytes.new())?
+    let allocated = std.perf.heap_bytes() - b0
+    assert res is .None && allocated < 65536
+}
+
+test "apply_alps refuses trailing bytes and malformed SETTINGS frames" {
+    let out = std.bytes.Bytes.new()
+    let c = H2Client.start(Profile.Chrome154.h2(), 100, mut out)
+    // Truncated 5-byte trailing header.
+    assert (try c.apply_alps(b"\x00\x00\x00\x04\x00")) is .Err(H2Error.Protocol { code: c1 }) && c1 == H2_FRAME_SIZE_ERROR
+    // SETTINGS on non-zero stream.
+    assert (try c.apply_alps(frame(FRAME_SETTINGS, 0, 1, b"\x00\x04\x00\x00\x00\x03"))) is .Err(H2Error.Protocol { code: c2 }) && c2 == H2_PROTOCOL_ERROR
+    // SETTINGS ACK with body.
+    assert (try c.apply_alps(frame(FRAME_SETTINGS, FLAG_ACK, 0, b"\x00\x04\x00\x00\x00\x03"))) is .Err(H2Error.Protocol { code: c3 }) && c3 == H2_FRAME_SIZE_ERROR
+    // Empty SETTINGS ACK in ALPS.
+    assert (try c.apply_alps(frame(FRAME_SETTINGS, FLAG_ACK, 0, b""))) is .Err(H2Error.Protocol { code: c4 }) && c4 == H2_PROTOCOL_ERROR
+}
+
+test "SETTINGS enforces stream window overflow and ENABLE_PUSH bounds" {
+    // An upload the connection's window holds back: WINDOW_UPDATE lifts its own window near
+    // WINDOW_MAX, then SETTINGS raises INITIAL_WINDOW_SIZE past that (§6.9.2).
+    let out = std.bytes.Bytes.new()
+    let c = H2Client.start(Profile.Chrome154.h2(), 100, mut out)
+    c.send(request_fields("masp", "POST", HOST, "/", []), .None, Vec.filled<u8>(70_000, 'x'), mut out)
+    let rx = frame(FRAME_SETTINGS, 0, 0, "")
+    rx.push_bytes(frame(FRAME_WINDOW_UPDATE, 0, 1, b"\x7f\xff\x00\x00"))
+    rx.push_bytes(frame(FRAME_SETTINGS, 0, 0, b"\x00\x04\x7f\xff\xff\xff"))
+    assert (try c.advance(mut rx, mut out)) == .Err(H2Error.Protocol { code: H2_FLOW_CONTROL_ERROR })
+    // SETTINGS_ENABLE_PUSH = 2 (§6.5.2).
+    assert refusal([frame(FRAME_SETTINGS, 0, 0, b"\x00\x02\x00\x00\x00\x02")]) == .Some(H2_PROTOCOL_ERROR)
+}
+
+test "a reset after data gives its window credit back once" {
+    let spec = H2Spec {
+        settings: [Setting { id: SETTINGS_INITIAL_WINDOW_SIZE, value: 65535 }]
+        window_update: 0
+        pseudo_order: "masp"
+        priority: .None
+        fetch_priority: .None
+        hpack: Profile.Chrome154.h2().hpack
+    }
+    let out = std.bytes.Bytes.new()
+    let c = H2Client.start(spec, std.u64.MAX, mut out)
+    c.greeted = true
+    c.send(request_fields("masp", "GET", HOST, "/rst", []), .None, [], mut out)
+    out.clear()
+
+    // HEADERS (200) + 16384-byte DATA (no END_STREAM) + RST_STREAM(CANCEL).
+    let rx = frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\x88")
+    rx.push_bytes(frame(FRAME_DATA, 0, 1, Vec.filled<u8>(16384, 'x')))
+    rx.push_bytes(frame(FRAME_RST_STREAM, 0, 1, b"\x00\x00\x00\x08"))
+    let res = try c.advance(mut rx, mut out)
+    assert res == .Err(H2Error.Reset { code: H2_CANCEL })
+    assert c.released <= c.unreturned
+}
+
+test "a body where none may be is refused" {
+    // 1. 204 No Content carrying a DATA body must fail with PROTOCOL_ERROR.
+    let out = std.bytes.Bytes.new()
+    let c = H2Client.start(Profile.Chrome154.h2(), 1_048_576, mut out)
+    c.greeted = true
+    c.send(request_fields("masp", "GET", HOST, "/empty", []), .None, [], mut out)
+    out.clear()
+    // HPACK static index 9 = `:status: 204` (0x89), without END_STREAM, followed by DATA + END_STREAM.
+    let rx = frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\x89")
+    rx.push_bytes(frame(FRAME_DATA, FLAG_END_STREAM, 1, b"unexpected"))
+    let res204 = try c.advance(mut rx, mut out)
+    assert res204 == .Err(H2Error.Protocol { code: H2_PROTOCOL_ERROR })
+
+    // 2. HEAD response carrying a DATA body must also fail with PROTOCOL_ERROR.
+    let out2 = std.bytes.Bytes.new()
+    let c2 = H2Client.start(Profile.Chrome154.h2(), 1_048_576, mut out2)
+    c2.greeted = true
+    c2.send(request_fields("masp", "HEAD", HOST, "/head", []), .None, [], mut out2)
+    out2.clear()
+    let rx2 = frame(FRAME_HEADERS, FLAG_END_HEADERS, 1, b"\x88")
+    rx2.push_bytes(frame(FRAME_DATA, FLAG_END_STREAM, 1, b"unexpected"))
+    let res_head = try c2.advance(mut rx2, mut out2)
+    assert res_head == .Err(H2Error.Protocol { code: H2_PROTOCOL_ERROR })
+}
+
+/// Parses `(kind, flags, stream, payload_len, u32_body_or_0)` from raw HTTP/2 frames.
+priv fn scan_h2_frames(raw: [u8]) -> Vec<(u8, u8, u32, u64, u32)> {
+    let out: Vec<(u8, u8, u32, u64, u32)> = []
+    let at: u64 = 0
+    while at + FRAME_HEADER_LEN <= raw.len {
+        let len = std.bytes.load_u24_be(raw, at).to_u64()
+        let end = at + FRAME_HEADER_LEN + len
+        if end > raw.len { break }
+        let sid = std.bytes.load_u32_be(raw, at + 5) & 0x7fffffff
+        let word = if len >= 4 { std.bytes.load_u32_be(raw, at + FRAME_HEADER_LEN) } else { 0 }
+        out.push((raw[at + 3], raw[at + 4], sid, len, word))
+        at = end
+    }
+    out
+}
+
+test "WINDOW_UPDATE thresholds match Brave 158 (half) and Firefox 161 (third)" {
+    // Feed 12 MiB (768 * 16384 B) on one stream and check exact connection/stream increments.
+    let chunk: Vec<u8> = Vec.filled<u8>(16384, 0x41)
+    let cases: Vec<(Profile, u32, Vec<u32>, Vec<u32>)> = [
+        (Profile.Chrome154, 1, [7864320], [3145728, 3145728, 3145728, 3145728])
+        (Profile.Firefox160, 3, [4194304, 4194304, 4194304], [4194304, 4194304, 4194304])
+    ]
+    for (prof, sid, want_conn, want_stream) in cases {
+        let out = std.bytes.Bytes.new()
+        let c = H2Client.start(prof.h2(), 20_000_000, mut out)
+        c.greeted = true
+        c.send(request_fields(prof.h2().pseudo_order, "GET", HOST, "/dl", []), .None, [], mut out)
+        out.clear()
+        let rx = frame(FRAME_HEADERS, FLAG_END_HEADERS, sid, b"\x88")
+        assert c.advance(mut rx, mut out)? is .None
+        for _ in 0u64..768 {
+            rx.push_bytes(frame(FRAME_DATA, 0, sid, chunk))
+            assert c.advance(mut rx, mut out)? is .None
+        }
+        let conn_wus: Vec<u32> = []
+        let strm_wus: Vec<u32> = []
+        for (kind, _, s, _, inc) in scan_h2_frames(out) {
+            if kind == FRAME_WINDOW_UPDATE {
+                if s == 0 { conn_wus.push(inc) } else { strm_wus.push(inc) }
+            }
+        }
+        assert conn_wus == want_conn
+        assert strm_wus == want_stream
+    }
+}
+
+test "upload DATA frame sizes match Brave 158 (16375) and Firefox 161 (16000 cap)" {
+    let payload: Vec<u8> = Vec.filled<u8>(1_048_576, 0x55)
+    let cases: Vec<(Profile, u64, u64, u64)> = [
+        // Brave 158 1 MiB upload capture: 64 * 16375 + 576 = 1,048,576 (each + 9B hdr = 16384B TLS record).
+        (Profile.Chrome154, 64, 16375, 576)
+        // Firefox 161 1 MiB upload capture: DATA payloads capped at 16000 (65 * 16000 + 8576 = 1,048,576).
+        (Profile.Firefox160, 65, 16000, 8576)
+    ]
+    for (prof, full_count, full_len, tail_len) in cases {
+        let out = std.bytes.Bytes.new()
+        let c = H2Client.start(prof.h2(), 1_000_000, mut out)
+        // Server SETTINGS initial_window_size = 2 MiB + connection WINDOW_UPDATE = 4 MiB.
+        let srv = frame(FRAME_SETTINGS, 0, 0, b"\x00\x04\x00\x20\x00\x00")
+        srv.push_bytes(frame(FRAME_WINDOW_UPDATE, 0, 0, b"\x00\x40\x00\x00"))
+        assert c.advance(mut srv, mut out)? is .None
+        out.clear()
+        c.send(request_fields(prof.h2().pseudo_order, "POST", HOST, "/upload", []), .None, payload.clone(), mut out)
+        let data_lens: Vec<u64> = [len for (kind, _, _, len, _) in scan_h2_frames(out) if kind == FRAME_DATA]
+        assert data_lens.len() == full_count + 1
+        for i in 0u64..full_count { assert data_lens[i] == full_len }
+        assert data_lens[full_count] == tail_len
+    }
+}
+
+test "a new initial window leaves a stream with nothing left to send alone (RFC 9113 §6.9.2)" {
+    let c = waiting(1024)
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(frame(FRAME_WINDOW_UPDATE, 0, 1, b"\x00\x00\x03\xe8"))
+    rx.push_bytes(frame(FRAME_SETTINGS, 0, 0, b"\x00\x04\x7f\xff\xff\xff"))
+    rx.push_bytes(frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, b"\x88"))
+    let out = std.bytes.Bytes.new()
+    let res = try c.advance(mut rx, mut out)
+    assert res is .Ok(.Some(r)) && r.status == 200
+}
+
+test "frames for a stream that is over are dropped, as browsers do" {
+    let c = waiting(1024)
+    let rx = frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, b"\x88")
+    let out = std.bytes.Bytes.new()
+    let resp = c.advance(mut rx, mut out)?
+    assert resp is .Some(_) && c.ready()
+    let bad = frame(FRAME_DATA, 0, 1, b"late")
+    let res = try c.advance(mut bad, mut out)
+    assert res == .Ok(.None) && c.ready()
+}

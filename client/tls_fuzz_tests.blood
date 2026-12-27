@@ -1,0 +1,291 @@
+/// Structure-aware fuzz and property tests for TLS flight parsers and TlsClient.advance.
+/// Tests: client/flight.blood, client/tls.blood.
+namespace bloody_impersonate
+
+/// A valid TLS 1.3 ServerHello body matching `spec` and `session_id` (for mutation fuzzing).
+priv fn sample_server_hello(session_id: [u8; 32], retry: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HS_SERVER_HELLO)
+    let msg = open_len(mut out, 3)
+    out.push_u16_be(TLS_1_2)
+    if retry {
+        out.push_bytes(std.crypto.sha256("HelloRetryRequest"))
+    } else {
+        let rnd: [u8; 32] = [0x42; 32]
+        out.push_bytes(rnd)
+    }
+    out.push_byte(32)
+    out.push_bytes(session_id)
+    out.push_u16_be(0x1301)
+    out.push_byte(0)
+    let exts = open_len(mut out, 2)
+    // supported_versions = 0x0304
+    out.push_u16_be(EXT_SUPPORTED_VERSIONS)
+    out.push_u16_be(2)
+    out.push_u16_be(TLS_1_3)
+    // key_share
+    out.push_u16_be(EXT_KEY_SHARE)
+    if retry {
+        out.push_u16_be(2)
+        out.push_u16_be(GROUP_P256)
+    } else {
+        out.push_u16_be(36)
+        out.push_u16_be(GROUP_X25519)
+        out.push_u16_be(32)
+        let pubk: [u8; 32] = [9; 32]
+        out.push_bytes(pubk)
+    }
+    close_len(mut out, exts, 2)
+    close_len(mut out, msg, 3)
+    out.into_vec()
+}
+
+test "server flight parsers never trap on mutated or random handshake messages" (seed: u64) {
+    let s = seed ^ 0xa54ff53a5f1d36f1
+    if s == 0 { s = 1 }
+    let pki = test_pki()?
+    let roots = test_roots(pki)?
+    let host_name = tls.ServerName.parse(HOST)?
+    let spec = Profile.Firefox160.hello()
+    let sid: [u8; 32] = [0x11; 32]
+
+    let sh_base = sample_server_hello(sid, false)
+    let hrr_base = sample_server_hello(sid, true)
+    let ee_base: Vec<u8> = std.slice.to_vec(b"\x08\x00\x00\x0b\x00\x09\x00\x10\x00\x05\x00\x03\x02h2")
+    let cert_base = certificate_body(pki.leaf, b"\x00\x05\x00\x01\x01")
+    let z_base = compressed_message(CERT_ZLIB, 100, std.compress.deflate.deflate_zlib(Vec.filled<u8>(100, 0x33)))
+    let zs_base = compressed_message(CERT_ZSTD, 100, std.compress.zstd.compress(Vec.filled<u8>(100, 0x33)))
+    let cv_base = signed_verify("transcript")
+
+    for _ in 0u64..25 {
+        let m_sh = fuzz_mutate_bytes(if fuzz_prng(mut s) % 2 == 0 { sh_base.view_of() } else { hrr_base.view_of() }, mut s)
+        let _: Option<Option<ServerHelloParts>> = try read_server_hello(m_sh, spec, sid)
+
+        let m_ee = fuzz_mutate_bytes(ee_base.view_of(), mut s)
+        let _: Option<Negotiated> = try read_encrypted_extensions(m_ee, spec, host_name)
+
+        let m_cert = fuzz_mutate_bytes(cert_base.view_of(), mut s)
+        let _: Option<VerifiedCert> = try read_certificate(m_cert, spec, host_name, roots, test_now())
+
+        let cbase: view Vec<u8> = if fuzz_prng(mut s) % 2 == 0 { z_base } else { zs_base }
+        let m_cc = fuzz_mutate_bytes(cbase.view_of(), mut s)
+        let _: Option<Vec<u8>> = try read_compressed_certificate(m_cc, spec)
+        // Also test Brotli decompression with random payloads.
+        let rlen = fuzz_prng(mut s) % 64
+        let raw_br: Vec<u8> = [(fuzz_prng(mut s) & 255).to_u8() for _ in 0..rlen]
+        let _: Option<Vec<u8>> = try read_compressed_certificate(compressed_message(CERT_BROTLI, fuzz_prng(mut s) % 512, raw_br), spec)
+
+        let m_cv = fuzz_mutate_bytes(cv_base.view_of(), mut s)
+        let _: Option<()> = try read_certificate_verify(m_cv, spec, pki.leaf, .None, .Sha256, "transcript")
+    }
+    assert true
+}
+
+/// Captures just the first server flight (ServerHello .. Finished) and a fresh matching TlsClient.
+priv fn capture_handshake_records(p: Profile, seed_n: u64) -> (TlsClient, tls.TrustStore, Vec<Vec<u8>>)
+    fails { tls.CertWriteError, tls.CertRejected, tls.ServerConfigError, tls.Error, HelloError } {
+    let pki = test_pki()?
+    let roots = test_roots(pki)?
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    let server = test_server(pki, [], [])?
+    let hs = server.handshake(test_seed(seed_n + 1000))
+    server.close()
+    let c = try { TlsClient.start(p.hello(), HOST, test_seed(seed_n), mut to_server)? } catch {
+        err => {
+            let _ = hs.abort()
+            fail err
+        }
+    }
+    let progress = try { hs.step(mut to_server, mut to_client)? } catch {
+        err => {
+            c.close(mut std.bytes.Bytes.new())
+            fail err
+        }
+    }
+    match move progress {
+        .Established { session, .. } => session.abort()
+        .NeedMore { hs: next } => { let _ = next.abort() }
+    }
+    let records: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at + 5 <= to_client.len() {
+        let len = std.bytes.load_u16_be(to_client, at + 3).to_u64()
+        let end = at + 5 + len
+        if end > to_client.len() { break }
+        records.push(std.slice.to_vec(to_client.view_range(at, end)))
+        at = end
+    }
+    (c, roots, records)
+}
+
+test "TlsClient.advance never traps on mutated handshake records split at arbitrary bytes" (seed: u64) {
+    let s = seed ^ 0x510e527fade682d1
+    if s == 0 { s = 1 }
+    let p = PROFILES[fuzz_prng(mut s) % PROFILES.len()]
+    let (c, roots, records) = capture_handshake_records(p, seed)?
+    let wire = std.bytes.Bytes.new()
+    let mode = fuzz_prng(mut s) % 8
+    if mode == 0 && records.len() > 0 {
+        // Drop one record.
+        let drop = fuzz_prng(mut s) % records.len()
+        for i in 0u64..records.len() { if i != drop { wire.push_bytes(records[i]) } }
+    } else if mode == 1 && records.len() >= 2 {
+        // Swap two records.
+        let a = fuzz_prng(mut s) % records.len()
+        let b = (a + 1) % records.len()
+        for i in 0u64..records.len() {
+            let idx = if i == a { b } else if i == b { a } else { i }
+            wire.push_bytes(records[idx])
+        }
+    } else if mode == 2 && records.len() > 0 {
+        // Duplicate one record.
+        let dup = fuzz_prng(mut s) % records.len()
+        for i in 0u64..records.len() {
+            wire.push_bytes(records[i])
+            if i == dup { wire.push_bytes(records[i]) }
+        }
+    } else if mode == 3 && records.len() > 0 {
+        // Insert an unencrypted record after ServerHello (keys changed!).
+        wire.push_bytes(records[0])
+        let kind_b: u8 = [20u8, 21u8, 22u8, 23u8][fuzz_prng(mut s) % 4]
+        wire.push_byte(kind_b)
+        wire.push_bytes(b"\x03\x03\x00\x04test")
+        for i in 1u64..records.len() { wire.push_bytes(records[i]) }
+    } else if mode == 4 {
+        // Insert empty record of arbitrary type.
+        let kind_b: u8 = [20u8, 21u8, 22u8, 23u8][fuzz_prng(mut s) % 4]
+        wire.push_byte(kind_b)
+        wire.push_bytes(b"\x03\x03\x00\x00")
+        for r in records { wire.push_bytes(r) }
+    } else if mode == 5 {
+        // Flip bytes in one record.
+        let target = if records.len() > 0 { fuzz_prng(mut s) % records.len() } else { 0 }
+        for i in 0u64..records.len() {
+            if i == target {
+                wire.push_bytes(fuzz_mutate_bytes(records[i].view_of(), mut s))
+            } else {
+                wire.push_bytes(records[i])
+            }
+        }
+    } else if mode == 6 {
+        // Flood of ChangeCipherSpec before ServerHello.
+        for _ in 0u64..40 { wire.push_bytes(b"\x14\x03\x03\x00\x01\x01") }
+        for r in records { wire.push_bytes(r) }
+    } else {
+        // Pure garbage record stream.
+        let raw = fuzz_mutate_bytes(b"", mut s)
+        wire.push_bytes(raw)
+    }
+    // Deliver split at random byte boundaries.
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < wire.len() {
+        let left = wire.len() - at
+        let step = 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 64)
+        rx.push_bytes(wire.view_range(at, at + step))
+        at += step
+        let res = try c.advance(roots, test_now(), mut rx, mut plain, mut tx)
+        if res.is_err() || (res is .Ok(.PeerClosed)) { break }
+    }
+    c.close(mut tx)
+    assert true
+}
+
+/// Builds a connected client + a raw server `HalfConn` under the same application key so we can
+/// craft arbitrary hostile encrypted post-handshake records (tickets, key updates, alerts, empty
+/// records, coalesced records, plaintext after keys change).
+priv fn connected_with_server_half(seed_n: u64) -> (TlsClient, tls.HalfConn, [u8; 48], tls.TrustStore)
+    fails { HelloError, TlsError } {
+    let tx = std.bytes.Bytes.new()
+    let c = TlsClient.start(Profile.Chrome154.hello(), HOST, test_seed(seed_n), mut tx)?
+    c.phase = .Finished
+    c.keyed = true
+    c.secrets.server = [3; 48]
+    install(mut c.read, c.suite, c.secrets.server)
+    install(mut c.write, c.suite, c.secrets.client)
+    let mac: [u8; 32] = [0; 32]
+    finished_into(c.secrets.server, .Sha256, c.messages, mut mac)
+    let msg = std.bytes.Bytes.new()
+    msg.push_bytes(b"\x14\x00\x00\x20")
+    msg.push_bytes(mac)
+    let hs_srv = tls.HalfConn.from_secret(.Aes128GcmSha256, c.secrets.server[0..32])
+    let rx = std.bytes.Bytes.new()
+    hs_srv.seal(.Handshake, msg, mut rx)
+    hs_srv.wipe()
+    let roots = tls.TrustStore.new()
+    let status = try { c.advance(roots, test_now(), mut rx, mut std.bytes.Bytes.new(), mut tx)? } catch {
+        err => {
+            c.close(mut tx)
+            fail err
+        }
+    }
+    if !(status is .Open) {
+        c.close(mut tx)
+        fail .Closed
+    }
+    let app_secret = c.secrets.server
+    let srv = tls.HalfConn.from_secret(.Aes128GcmSha256, app_secret[0..32])
+    (c, srv, app_secret, roots)
+}
+
+test "TlsClient.advance refuses floods and protocol violations after handshake" (seed: u64) {
+    let s = seed ^ 0x9b05688c2b3e6c1f
+    if s == 0 { s = 1 }
+    let (c, srv, srv_secret, roots) = connected_with_server_half(seed)?
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let attack = seed % 11
+    let must_fail = true
+    if attack == 0 {
+        // Flood of 34 NewSessionTickets.
+        for _ in 0u64..34 { srv.seal(.Handshake, b"\x04\x00\x00\x04\x00\x00\x00\x01", mut rx) }
+    } else if attack == 1 {
+        // Flood of 34 KeyUpdates (each rotating server key).
+        for _ in 0u64..34 {
+            let req: [u8; 5] = [HS_KEY_UPDATE, 0, 0, 1, (fuzz_prng(mut s) & 1).to_u8()]
+            srv.seal(.Handshake, req, mut rx)
+            update_secret(mut srv_secret, .Sha256)
+            install(mut srv, .Aes128GcmSha256, srv_secret)
+        }
+    } else if attack == 2 {
+        // Flood of 34 warning user_canceled alerts.
+        for _ in 0u64..34 { srv.seal(.Alert, b"\x01\x5a", mut rx) }
+    } else if attack == 3 {
+        // Flood of 34 empty ApplicationData records.
+        for _ in 0u64..34 { srv.seal(.ApplicationData, b"", mut rx) }
+    } else if attack == 4 {
+        // ChangeCipherSpec after Connected is forbidden (§5).
+        rx.push_bytes(b"\x14\x03\x03\x00\x01\x01")
+    } else if attack == 5 {
+        // Unencrypted Handshake record after keys are active.
+        tls.push_plain_record(.Handshake, TLS_1_2, b"\x04\x00\x00\x01\x00", mut rx)
+    } else if attack == 6 {
+        // Coalesced KeyUpdate + NewSessionTicket in one record (§5.1 key boundary).
+        srv.seal(.Handshake, b"\x18\x00\x00\x01\x00\x04\x00\x00\x01\x00", mut rx)
+    } else if attack == 7 {
+        // Warning alert other than user_canceled or close_notify is fatal (§6).
+        srv.seal(.Alert, b"\x01\x28", mut rx)
+    } else if attack == 8 {
+        // Unencrypted Alert record after keys are active.
+        tls.push_plain_record(.Alert, TLS_1_2, b"\x01\x00", mut rx)
+    } else if attack == 9 {
+        // Invalid alert level on close_notify (§6).
+        let bad_lvl: u8 = if fuzz_prng(mut s) % 2 == 0 { 0 } else { 99 }
+        srv.seal(.Alert, [bad_lvl, 0], mut rx)
+    } else {
+        // Invalid KeyUpdate payload (request_update = 2 or wrong length).
+        if fuzz_prng(mut s) % 2 == 0 {
+            srv.seal(.Handshake, b"\x18\x00\x00\x01\x02", mut rx)
+        } else {
+            srv.seal(.Handshake, b"\x18\x00\x00\x02\x00\x00", mut rx)
+        }
+    }
+    let res = try c.advance(roots, test_now(), mut rx, mut plain, mut tx)
+    srv.wipe()
+    c.close(mut tx)
+    if must_fail { assert res.is_err() }
+}

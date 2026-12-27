@@ -1,0 +1,934 @@
+/// Local HTTPS fingerprint-capture server: an offline stand-in for `tls.peet.ws/api/all` that
+/// reports each client's TLS ClientHello (JA3, JA3N, JA4), HTTP/2 opening (Akamai fingerprint),
+/// and wire-order request headers as JSON.
+///
+/// `blood run bloody_impersonate.capture.main -- [--raw DIR] PORT [CERT.pem KEY.pem]`
+///
+/// Tests: tools/capture_tests.blood.
+namespace bloody_impersonate.tools
+
+priv const HS_CLIENT_HELLO: u8 = 1
+priv const READ_SIZE: u64 = 65536
+
+priv fn octets_to_str(src: [u8]) -> str {
+    std.text.from_utf8_slice(src) ?? {
+        let out: str = ""
+        for b in src { std.text.push_scalar(mut out, b.to_u32()) }
+        out
+    }
+}
+
+priv fn watch(fd: std.os.Fd) -> std.sys.Poller needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let p = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    p
+}
+
+priv const CAPTURE_WORKERS: u64 = 16
+priv const CAPTURE_QUEUE_CAP: u64 = 32
+priv const MAX_HELLO_BYTES: u64 = 65536
+priv const MAX_TLS_RECORD_PLAIN: u64 = 16384
+priv const MAX_H2_OPENING_BYTES: u64 = 65536
+priv const MAX_H1_HEAD: u64 = 65536
+priv const MAX_H2_REQUESTS: u64 = 1000
+priv const HANDSHAKE_TIMEOUT_MS: u64 = 5000
+priv const FIRST_REQ_TIMEOUT_MS: u64 = 5000
+priv const IDLE_TIMEOUT_MS: u64 = 2000
+priv const CLOSE_FLUSH_MS: u64 = 500
+priv const CONN_LIFETIME_MS: u64 = 30000
+
+priv struct CaptureFailed { priv text: str }
+
+@derive(Eq, Show)
+priv struct CaptureArgs {
+    priv port: u16
+    priv cert_path: Option<str>
+    priv key_path: Option<str>
+    priv raw_dir: Option<str>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct CaptureSetting {
+    priv id: u16
+    priv value: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct CapturePriority {
+    priv depends_on: u32
+    priv exclusive: bool
+    priv weight: u16
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct CapturePriorityFrame {
+    priv stream: u32
+    priv depends_on: u32
+    priv exclusive: bool
+    priv weight: u16
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CaptureTls {
+    priv ja3: str
+    priv ja3_hash: str
+    priv ja3n_hash: str
+    priv ja4: str
+    priv ja4_r: str
+    priv ciphers: Vec<u16>
+    priv extensions: Vec<u16>
+    priv groups: Vec<u16>
+    priv alpn: Vec<str>
+    priv sni: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CaptureH2 {
+    priv akamai_fingerprint: str
+    priv akamai_fingerprint_hash: str
+    priv settings: Vec<CaptureSetting>
+    priv window_update: u32
+    priv priorities: Vec<CapturePriorityFrame>
+    priv first_stream: u32
+    priv priority: Option<CapturePriority>
+    priv pseudo_header_order: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CaptureResponse {
+    priv http_version: str
+    priv method: str
+    priv path: str
+    priv tls: Option<CaptureTls>
+    priv http2: Option<CaptureH2>
+    priv headers: Vec<str>
+}
+
+pub fn bloody_impersonate.capture.main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let parsed = try parse_capture_args(std.os.args())
+        let cfg = match parsed {
+            .Ok(v) => v
+            .Err(why) => {
+                std.sys.Stdio.eprintln(why.text)
+                std.sys.Stdio.eprintln("usage: [--raw DIR] PORT [CERT.pem KEY.pem]")
+                return 2
+            }
+        }
+        try {
+            run_capture_server(cfg)?
+            0
+        } catch {
+            why => {
+                std.sys.Stdio.eprintln(why.text)
+                1
+            }
+        }
+    }
+}
+
+/// Parses `[--raw DIR] PORT [CERT.pem KEY.pem]` with `--raw DIR` allowed in any position.
+priv fn parse_capture_args(args: Vec<str>) -> CaptureArgs fails { CaptureFailed } {
+    let raw_dir: Option<str> = .None
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--raw" {
+            if i + 1 >= args.len() { fail CaptureFailed { text: "--raw requires a directory" } }
+            raw_dir = .Some(args[i + 1].clone())
+            i += 2
+        } else if arg.starts_with("-") {
+            fail CaptureFailed { text: "unknown option: $arg" }
+        } else {
+            pos.push(arg.clone())
+            i += 1
+        }
+    }
+    if pos.len() != 1 && pos.len() != 3 {
+        fail CaptureFailed { text: "expected PORT or PORT CERT.pem KEY.pem" }
+    }
+    let port_n = std.num.parse_u64(pos[0]) ?? fail CaptureFailed { text: "bad port: ${pos[0]}" }
+    if port_n > 65535 { fail CaptureFailed { text: "port out of range: ${pos[0]}" } }
+    let cert_path: Option<str> = if pos.len() == 3 { .Some(pos[1].clone()) } else { .None }
+    let key_path: Option<str> = if pos.len() == 3 { .Some(pos[2].clone()) } else { .None }
+    CaptureArgs { port: port_n.to_u16(), cert_path, key_path, raw_dir }
+}
+
+/// Captures the exact TLS records carrying the first ClientHello across fragments (RFC 8446 §5.1).
+priv struct HelloSniffer {
+    priv raw: std.bytes.Bytes
+    priv rec_hdr: [u8; 5]
+    priv rec_hdr_len: u64
+    priv rec_left: u64
+    priv hs_hdr: [u8; 4]
+    priv hs_hdr_len: u64
+    priv frag_bytes: u64
+    priv expected_msg_len: u64
+    priv complete: bool
+    priv done: bool
+}
+
+priv fn sniffer_new() -> HelloSniffer {
+    HelloSniffer {
+        raw: std.bytes.Bytes.new()
+        rec_hdr: [0; 5]
+        rec_hdr_len: 0
+        rec_left: 0
+        hs_hdr: [0; 4]
+        hs_hdr_len: 0
+        frag_bytes: 0
+        expected_msg_len: 0
+        complete: false
+        done: false
+    }
+}
+
+/// Feeds incoming TCP bytes into `s`, keeping only the TLS records of the initial ClientHello,
+/// bounded by `MAX_HELLO_BYTES`.
+priv fn sniffer_feed(mut s: HelloSniffer, chunk: [u8]) {
+    let at: u64 = 0
+    while !s.done && at < chunk.len {
+        if s.rec_left == 0 {
+            let take = std.num.min(5 - s.rec_hdr_len, chunk.len - at)
+            for i in 0..take { s.rec_hdr[s.rec_hdr_len + i] = chunk[at + i] }
+            s.rec_hdr_len += take
+            at += take
+            if s.rec_hdr_len == 5 {
+                let rtype = s.rec_hdr[0]
+                let rlen = std.bytes.load_u16_be(s.rec_hdr, 3).to_u64()
+                if rtype != 22 || rlen == 0 || rlen > MAX_TLS_RECORD_PLAIN || s.raw.len() + 5 + rlen > MAX_HELLO_BYTES {
+                    s.done = true
+                    return
+                }
+                s.raw.push_bytes(s.rec_hdr)
+                s.rec_left = rlen
+                s.rec_hdr_len = 0
+            }
+        } else {
+            let take = std.num.min(s.rec_left, chunk.len - at)
+            let part = chunk[at..at + take]
+            s.raw.push_bytes(part)
+            if s.hs_hdr_len < 4 {
+                let htake = std.num.min(4 - s.hs_hdr_len, take)
+                for i in 0..htake { s.hs_hdr[s.hs_hdr_len + i] = part[i] }
+                s.hs_hdr_len += htake
+                if s.hs_hdr_len == 4 {
+                    if s.hs_hdr[0] != HS_CLIENT_HELLO {
+                        s.done = true
+                        return
+                    }
+                    let body_len = (s.hs_hdr[1].to_u64() << 16) | (s.hs_hdr[2].to_u64() << 8) | s.hs_hdr[3].to_u64()
+                    s.expected_msg_len = 4 + body_len
+                    if s.expected_msg_len > MAX_HELLO_BYTES {
+                        s.done = true
+                        return
+                    }
+                }
+            }
+            s.frag_bytes += take
+            s.rec_left -= take
+            at += take
+            if s.rec_left == 0 && s.hs_hdr_len == 4 && s.frag_bytes >= s.expected_msg_len {
+                s.complete = s.frag_bytes == s.expected_msg_len
+                s.done = true
+                return
+            }
+        }
+    }
+}
+
+/// Parses a captured ClientHello using the package's `ClientHello.parse`, `ja3*`, and `ja4*`.
+priv fn capture_tls_info(raw_hello: [u8]) -> Option<CaptureTls> {
+    try {
+        let h = bloody_impersonate.ClientHello.parse(raw_hello)?
+        let ja3 = h.ja3_text()?
+        let ja3_hash = h.ja3()?
+        let ja3n_hash = h.ja3n()?
+        let ja4 = h.ja4()?
+        let ja4_r = h.ja4_raw()?
+        let extensions: Vec<u16> = [e.code for e in h.extensions]
+        let groups = h.groups()?
+        let alpn: Vec<str> = [octets_to_str(p) for p in h.alpn()?]
+        let sni = h.server_name()?
+        Option.Some(CaptureTls {
+            ja3, ja3_hash, ja3n_hash, ja4, ja4_r
+            ciphers: h.cipher_suites
+            extensions, groups, alpn, sni
+        })
+    } catch {
+        bloody_impersonate.BadHello { .. } => .None
+    }
+}
+
+/// Builds the JSON-ready HTTP/2 summary from a parsed `H2Opening`.
+priv fn capture_h2_info(o: bloody_impersonate.H2Opening) -> CaptureH2 {
+    let settings: Vec<CaptureSetting> = [CaptureSetting { id: s.id, value: s.value } for s in o.settings]
+    let priorities: Vec<CapturePriorityFrame> = [
+        CapturePriorityFrame { stream: id, depends_on: p.depends_on, exclusive: p.exclusive, weight: p.weight }
+        for (id, p) in o.priorities
+    ]
+    let priority: Option<CapturePriority> = match o.priority {
+        .Some(p) => .Some(CapturePriority { depends_on: p.depends_on, exclusive: p.exclusive, weight: p.weight })
+        .None => .None
+    }
+    let pseudo_header_order: Vec<str> = [h.name.clone() for h in o.headers if h.name.starts_with(":")]
+    CaptureH2 {
+        akamai_fingerprint: o.akamai_text()
+        akamai_fingerprint_hash: o.akamai()
+        settings
+        window_update: o.window_update
+        priorities
+        first_stream: o.first_stream
+        priority
+        pseudo_header_order
+    }
+}
+
+priv fn capture_json(resp: CaptureResponse) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(resp, std.json.PrettyOptions {}, mut out)
+    out.push_byte('\n')
+    out.to_str() ?? std.json.encode(resp)
+}
+
+/// Extracts HTTP/1.x header lines in exact wire order and original casing.
+priv fn h1_headers_in_order(rx: [u8], span: std.bytes.Span) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos = span.off.to_u64()
+    let end = pos + span.len.to_u64()
+    if end > rx.len { return out }
+    while pos < end {
+        let cr = http.line_end_of(rx, pos, end)
+        let colon = pos
+        while colon < cr && rx[colon] != ':' { colon += 1 }
+        if colon < cr {
+            let v0 = colon + 1
+            let v1 = cr
+            while v0 < v1 && http.is_ows(rx[v0]) { v0 += 1 }
+            while v1 > v0 && http.is_ows(rx[v1 - 1]) { v1 -= 1 }
+            let name = octets_to_str(rx[pos..colon])
+            let value = octets_to_str(rx[v0..v1])
+            out.push("$name: $value")
+        }
+        pos = if cr + 2 <= end { cr + 2 } else { end }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+priv enum H1Step { More, Responded, Refused }
+
+/// Parses an HTTP/1.x request head and writes a 200 JSON (or error) response into `out`.
+priv fn capture_h1_step(plain: [u8], mut scan: u64, tls_info: Option<CaptureTls>, mut out: std.bytes.Bytes) -> H1Step {
+    match http.next_head(plain, mut scan, http.ConnLimits { max_head: MAX_H1_HEAD, max_headers: 256, max_body: 0 }) {
+        .More => .More
+        .Refused { status, .. } => {
+            let reason = if status == 501 { "Not Implemented" } else { "Bad Request" }
+            out.push_str("HTTP/1.1 $status $reason\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .Refused
+        }
+        .Whole { head, .. } => {
+            let http_version = if head.minor == 0 { "HTTP/1.0" } else { "HTTP/1.1" }
+            let method = http.method_name(head.method)
+            let path = http.target(plain, head)
+            let headers = h1_headers_in_order(plain, head.headers)
+            let resp = CaptureResponse { http_version, method: method.clone(), path, tls: tls_info.clone(), http2: .None, headers }
+            let body = capture_json(resp)
+            out.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+            if !(head.method is .Head) { out.push_str(body) }
+            .Responded
+        }
+    }
+}
+
+/// Sans-I/O HTTP/2 capture state: sniffs the client opening with `H2Opening.parse` while framing
+/// requests and responses through `http.H2Conn`.
+priv struct CaptureH2State {
+    priv conn: http.H2Conn
+    priv tls_info: Option<CaptureTls>
+    priv raw_opening: std.bytes.Bytes
+    priv opening: Option<CaptureH2>
+    priv opening_done: bool
+    priv requests_answered: u64
+    priv closing: bool
+}
+
+priv fn capture_h2_start(tls_info: Option<CaptureTls>, mut out: std.bytes.Bytes) -> CaptureH2State {
+    let cfg = http.H2Config { max_body: 1_048_576, max_send_body: 1_048_576, max_send_buffered: 2_097_152 }
+    let conn = http.H2Conn.open(.Server, cfg, mut out)
+    CaptureH2State {
+        conn, tls_info: tls_info.clone()
+        raw_opening: std.bytes.Bytes.new()
+        opening: .None
+        opening_done: false
+        requests_answered: 0
+        closing: false
+    }
+}
+
+/// Appends newly decrypted HTTP/2 client bytes into `st.raw_opening` until `H2Opening.parse`
+/// succeeds or `MAX_H2_OPENING_BYTES` is reached.
+priv fn capture_h2_sniff(mut st: CaptureH2State, fresh: [u8]) {
+    if st.opening_done || fresh.len == 0 { return }
+    let room = MAX_H2_OPENING_BYTES - st.raw_opening.len()
+    if room == 0 {
+        st.opening_done = true
+        return
+    }
+    let take = std.num.min(room, fresh.len)
+    st.raw_opening.push_bytes(fresh[0..take])
+    if (try bloody_impersonate.H2Opening.parse(st.raw_opening)).ok() is .Some(o) {
+        st.opening = .Some(capture_h2_info(o))
+        st.opening_done = true
+    } else if st.raw_opening.len() >= MAX_H2_OPENING_BYTES {
+        st.opening_done = true
+    }
+}
+
+/// Feeds decrypted HTTP/2 client bytes to `http.H2Conn`, answering each request with 200 JSON.
+/// Returns `false` once the connection should close.
+priv fn capture_h2_feed(mut st: CaptureH2State, mut plain: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool {
+    let at: u64 = 0
+    let ok: bool = try {
+        while st.conn.receive(plain, mut at, mut out)? is .Some(event) {
+            match event {
+                .Message { stream, message } => {
+                    st.opening_done = true
+                    st.requests_answered += 1
+                    let method: str = ""
+                    let path: str = ""
+                    let headers: Vec<str> = []
+                    for f in message.headers {
+                        let name = octets_to_str(f.name)
+                        let value = octets_to_str(f.value)
+                        if name == ":method" {
+                            method = value.clone()
+                        } else if name == ":path" {
+                            path = value.clone()
+                        }
+                        headers.push("$name: $value")
+                    }
+                    let resp = CaptureResponse {
+                        http_version: "h2"
+                        method: method.clone()
+                        path
+                        tls: st.tls_info.clone()
+                        http2: st.opening.clone()
+                        headers
+                    }
+                    let body = capture_json(resp)
+                    let msg = if method == "HEAD" {
+                        http.H2Message {
+                            headers: [
+                                http.H2Field.new(":status", "200")
+                                http.H2Field.new("content-length", "${body.len()}")
+                                http.H2Field.new("content-type", "application/json")
+                            ]
+                        }
+                    } else {
+                        let m = http.H2Message.response(200, body)
+                        m.headers.push(http.H2Field.new("content-type", "application/json"))
+                        m
+                    }
+                    st.conn.respond(stream, move msg, mut out)?
+                    if st.requests_answered >= MAX_H2_REQUESTS {
+                        st.closing = true
+                        break
+                    }
+                }
+                .GoAway { .. } => {
+                    st.closing = true
+                    break
+                }
+                .Informational { .. } | .Reset { .. } => ()
+            }
+        }
+        true
+    } catch {
+        http.H2Error { .. } => {
+            st.closing = true
+            false
+        }
+    }
+    plain.consume(at)
+    ok && !st.closing
+}
+
+priv struct LocalhostPki {
+    priv ca_der: Vec<u8>
+    priv leaf_der: Vec<u8>
+    priv leaf_key_pem: Vec<u8>
+}
+
+/// Builds a self-signed P-256 CA and a `localhost` leaf certificate using `pkg/tls`.
+priv fn generate_localhost_pki(now: std.time.Timestamp, ca_key: [u8; 32], leaf_key: [u8; 32], ca_serial: [u8; 16], leaf_serial: [u8; 16]) -> LocalhostPki fails { tls.CertWriteError } {
+    let day: i64 = 86_400_000_000_000
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - day }
+        not_after: std.time.Timestamp { ns: now.ns + 7 * day }
+    }
+    let s1 = ca_serial
+    s1[0] = (s1[0] & 0x7f) | 1
+    let s2 = leaf_serial
+    s2[0] = (s2[0] & 0x7f) | 1
+    if std.bytes.eq(s1, s2) { s2[15] ^= 1 }
+    let ca_der = tls.cert_ca_p256(tls.CertAuthority { common_name: "bloody_impersonate capture CA", key: ca_key, validity, serial: s1 })?
+    let leaf_der = tls.cert_leaf_p256("localhost", validity, ca_der, ca_key, leaf_key, s2)?
+    let leaf_key_pem = tls.p256_pkcs8_pem(leaf_key)?
+    LocalhostPki { ca_der, leaf_der, leaf_key_pem }
+}
+
+priv fn capture_tls_server_from_pki(pki: LocalhostPki) -> tls.TlsServer fails { tls.ServerConfigError } {
+    let key = tls.ServerKey.from_pem(pki.leaf_key_pem)?
+    let identity = tls.ServerIdentity { chain: [pki.leaf_der.clone()], key: move key, names: ["localhost"] }
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [move identity]
+        fallback: .Some(0)
+        alpn: ["h2", "http/1.1"]
+    })?
+}
+
+priv fn build_capture_server(cfg: CaptureArgs, now: std.time.Timestamp, mut ca_pem_out: std.bytes.Bytes) -> tls.TlsServer
+    needs { std.sys.Fs, std.sys.Random } fails { CaptureFailed } {
+    if cfg.cert_path is .Some(cert_p) && cfg.key_path is .Some(key_p) {
+        let cert_pem = std.sys.Fs.read(cert_p) ?? fail CaptureFailed { text: "cannot read certificate: $cert_p" }
+        let key_pem = std.sys.Fs.read(key_p) ?? fail CaptureFailed { text: "cannot read private key: $key_p" }
+        let identity = try {
+            tls.ServerIdentity.from_pem(cert_pem, key_pem, ["localhost"])?
+        } catch {
+            err => fail CaptureFailed { text: "invalid certificate or key PEM: ${std.text.show(err)}" }
+        }
+        return try {
+            tls.TlsServer.from_config(tls.ServerConfig {
+                identities: [move identity]
+                fallback: .Some(0)
+                alpn: ["h2", "http/1.1"]
+            })?
+        } catch {
+            err => fail CaptureFailed { text: "invalid TLS server config: ${std.text.show(err)}" }
+        }
+    }
+    for _ in 0u64..8 {
+        let ca_raw = std.sys.Random.bytes(32) ?? fail CaptureFailed { text: "no random bytes" }
+        let leaf_raw = std.sys.Random.bytes(32) ?? fail CaptureFailed { text: "no random bytes" }
+        let s1_raw = std.sys.Random.bytes(16) ?? fail CaptureFailed { text: "no random bytes" }
+        let s2_raw = std.sys.Random.bytes(16) ?? fail CaptureFailed { text: "no random bytes" }
+        let s1: [u8; 16] = [0; 16]
+        let s2: [u8; 16] = [0; 16]
+        let _ = std.slice.copy_bytes(mut s1, s1_raw)
+        let _ = std.slice.copy_bytes(mut s2, s2_raw)
+        let pki = match (try generate_localhost_pki(now, tls.array32(ca_raw), tls.array32(leaf_raw), s1, s2)) {
+            .Ok(v) => v
+            .Err(tls.CertWriteError.BadKey) => continue
+            .Err(_) => fail CaptureFailed { text: "failed to generate localhost certificate" }
+        }
+        ca_pem_out.push_bytes(tls.cert_pem(pki.ca_der))
+        return capture_tls_server_from_pki(pki) ?? fail CaptureFailed { text: "failed to configure generated TLS server" }
+    }
+    fail CaptureFailed { text: "failed to generate P-256 keys" }
+}
+
+priv fn seal_all(mut session: tls.Session, data: [u8], mut tx: std.bytes.Bytes) -> bool {
+    if data.len == 0 { return true }
+    tx.reserve(tls.sealed_len(data.len))
+    session.seal(data, mut tx).is_ok()
+}
+
+priv fn raw_capture_path(dir: str, id: u64, kind: str) -> str {
+    let tag: str = ""
+    std.text.push_u64_pad_start(mut tag, id, 4, std.text.Char('0'))
+    std.path.join(dir, "conn-$tag-$kind.hex")
+}
+
+priv fn save_raw_hex(raw_dir: Option<str>, id: u64, kind: str, data: [u8]) needs { std.sys.Fs, std.sys.Stdio } {
+    if data.len == 0 { return }
+    let .Some(dir) = raw_dir else { return }
+    let path = raw_capture_path(dir, id, kind)
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(std.enc.hex_str(data)))?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot write raw capture: $path")
+    }
+}
+
+priv fn capture_wait(fd: std.os.Fd, mut poller: std.sys.Poller, write: bool, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let token = std.sys.Token { raw: 0 }
+    let events: Vec<std.sys.PollEvent> = []
+    try {
+        if write { std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Writable))? }
+        let ok = loop {
+            let now = std.sys.Clock.now()
+            if now >= deadline { break false }
+            let n = std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))?
+            if n > 0 { break true }
+        }
+        if write { std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable))? }
+        ok
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn capture_flush(fd: std.os.Fd, mut poller: std.sys.Poller, mut tx: std.bytes.Bytes, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let from: u64 = 0
+    while from < tx.len() {
+        let sent = try {
+            Option.Some(std.sys.Net.send_from(fd, tx, from)?)
+        } catch {
+            error => {
+                if !(error.kind is .WouldBlock) { return false }
+                .None
+            }
+        }
+        match sent {
+            .Some(n) => {
+                if n == 0 { return false }
+                from += n
+            }
+            .None => if !capture_wait(fd, mut poller, true, deadline) { return false }
+        }
+    }
+    tx.clear()
+    true
+}
+
+priv fn capture_recv(fd: std.os.Fd, mut poller: std.sys.Poller, mut rx: std.bytes.Bytes, deadline: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let got = try {
+            Option.Some(std.sys.Net.recv_upto(fd, mut rx, READ_SIZE)?)
+        } catch {
+            error => {
+                if !(error.kind is .WouldBlock) { return 0 }
+                .None
+            }
+        }
+        match got {
+            .Some(n) => return n
+            .None => if !capture_wait(fd, mut poller, false, deadline) { return 0 }
+        }
+    }
+}
+
+priv linear struct CaptureJob {
+    priv id: u64
+    priv fd: std.os.Fd
+    priv hs: tls.ServerHandshake
+}
+
+priv fn abort_job(move job: CaptureJob) needs { std.sys.Net } {
+    let CaptureJob { fd, hs, .. } = job
+    let _ = hs.abort()
+    std.sys.Net.close(move fd) ?? ()
+}
+
+priv fn finish_session(move session: tls.Session, clean: bool, fd: std.os.Fd, mut poller: std.sys.Poller, mut tx: std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if clean {
+        session.close_notify(mut tx)
+        let _ = capture_flush(fd, mut poller, mut tx, bloody_impersonate.deadline_in(CLOSE_FLUSH_MS))
+    } else {
+        session.abort()
+    }
+}
+
+priv fn serve_h2_conn(
+    move session: tls.Session,
+    id: u64,
+    tls_info: Option<CaptureTls>,
+    raw_dir: Option<str>,
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+    conn_deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let plain = std.bytes.Bytes.new()
+    let h2_out = std.bytes.Bytes.new()
+    let st = capture_h2_start(tls_info, mut h2_out)
+    let h2_saved = false
+    let clean = true
+    if !seal_all(mut session, h2_out, mut tx) {
+        finish_session(move session, false, fd, mut poller, mut tx)
+        return
+    }
+    h2_out.clear()
+    if !capture_flush(fd, mut poller, mut tx, std.num.min(bloody_impersonate.deadline_in(FIRST_REQ_TIMEOUT_MS), conn_deadline)) {
+        finish_session(move session, false, fd, mut poller, mut tx)
+        return
+    }
+    loop {
+        let peer_closed = false
+        let open_err = false
+        let mark = plain.len()
+        loop {
+            match (try session.open(mut rx, mut plain, mut tx)) {
+                .Ok(.Data) | .Ok(.Handled) => {
+                    if plain.len() > 2_097_152 {
+                        open_err = true
+                        break
+                    }
+                }
+                .Ok(.NeedMore) => break
+                .Ok(.PeerClosed) => {
+                    peer_closed = true
+                    break
+                }
+                .Err(_) => {
+                    open_err = true
+                    break
+                }
+            }
+        }
+        if plain.len() > mark {
+            capture_h2_sniff(mut st, plain.view_range(mark, plain.len()))
+            if !h2_saved && st.opening_done {
+                save_raw_hex(raw_dir, id, "h2", st.raw_opening)
+                h2_saved = true
+            }
+        }
+        if !plain.is_empty() {
+            let keep = capture_h2_feed(mut st, mut plain, mut h2_out)
+            if !h2_out.is_empty() {
+                if !seal_all(mut session, h2_out, mut tx) {
+                    clean = false
+                    break
+                }
+                h2_out.clear()
+            }
+            if !tx.is_empty() && !capture_flush(fd, mut poller, mut tx, std.num.min(bloody_impersonate.deadline_in(FIRST_REQ_TIMEOUT_MS), conn_deadline)) {
+                clean = false
+                break
+            }
+            if !keep { break }
+        } else if !tx.is_empty() {
+            if !capture_flush(fd, mut poller, mut tx, std.num.min(bloody_impersonate.deadline_in(FIRST_REQ_TIMEOUT_MS), conn_deadline)) {
+                clean = false
+                break
+            }
+        }
+        if open_err {
+            clean = false
+            break
+        }
+        if peer_closed { break }
+        let wait_ms = if st.requests_answered > 0 { IDLE_TIMEOUT_MS } else { FIRST_REQ_TIMEOUT_MS }
+        let step_deadline = std.num.min(bloody_impersonate.deadline_in(wait_ms), conn_deadline)
+        if capture_recv(fd, mut poller, mut rx, step_deadline) == 0 { break }
+    }
+    if !h2_saved && !st.raw_opening.is_empty() { save_raw_hex(raw_dir, id, "h2", st.raw_opening) }
+    finish_session(move session, clean, fd, mut poller, mut tx)
+}
+
+priv fn serve_h1_conn(
+    move session: tls.Session,
+    tls_info: Option<CaptureTls>,
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+    conn_deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let plain = std.bytes.Bytes.new()
+    let scan: u64 = 0
+    let req_deadline = std.num.min(bloody_impersonate.deadline_in(FIRST_REQ_TIMEOUT_MS), conn_deadline)
+    let clean = true
+    loop {
+        let peer_closed = false
+        let open_err = false
+        loop {
+            match (try session.open(mut rx, mut plain, mut tx)) {
+                .Ok(.Data) | .Ok(.Handled) => {
+                    if plain.len() > MAX_H1_HEAD + 16384 {
+                        open_err = true
+                        break
+                    }
+                }
+                .Ok(.NeedMore) => break
+                .Ok(.PeerClosed) => {
+                    peer_closed = true
+                    break
+                }
+                .Err(_) => {
+                    open_err = true
+                    break
+                }
+            }
+        }
+        if !tx.is_empty() && !capture_flush(fd, mut poller, mut tx, req_deadline) {
+            clean = false
+            break
+        }
+        if !plain.is_empty() {
+            let resp_out = std.bytes.Bytes.new()
+            let step = capture_h1_step(plain, mut scan, tls_info, mut resp_out)
+            if !(step is .More) {
+                if !seal_all(mut session, resp_out, mut tx) || !capture_flush(fd, mut poller, mut tx, req_deadline) {
+                    clean = false
+                }
+                break
+            }
+            if plain.len() >= MAX_H1_HEAD { break }
+        }
+        if open_err {
+            clean = false
+            break
+        }
+        if peer_closed { break }
+        if capture_recv(fd, mut poller, mut rx, req_deadline) == 0 { break }
+    }
+    finish_session(move session, clean, fd, mut poller, mut tx)
+}
+
+/// Handles one accepted TLS connection end-to-end without ever failing or trapping on bad peers.
+priv fn handle_capture_job(move job: CaptureJob, raw_dir: Option<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let CaptureJob { id, fd, hs } = job
+    let poller = try { watch(fd)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = hs.abort()
+            std.sys.Net.close(move fd) ?? ()
+            return
+        }
+    }
+    defer {
+        std.sys.Poll.close(mut poller) ?? ()
+        std.sys.Net.close(move fd) ?? ()
+    }
+    let conn_deadline = bloody_impersonate.deadline_in(CONN_LIFETIME_MS)
+    let hs_deadline = std.num.min(bloody_impersonate.deadline_in(HANDSHAKE_TIMEOUT_MS), conn_deadline)
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let sniffer = sniffer_new()
+    let established: Option<(tls.Session, tls.ServerPeer)> = loop (hs = hs) {
+        if rx.is_empty() {
+            let mark = rx.len()
+            if capture_recv(fd, mut poller, mut rx, hs_deadline) == 0 {
+                let _ = hs.abort()
+                break .None
+            }
+            sniffer_feed(mut sniffer, rx.view_range(mark, rx.len()))
+        }
+        let progress = try { hs.step(mut rx, mut tx)? } catch {
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
+                if !tx.is_empty() { let _ = capture_flush(fd, mut poller, mut tx, bloody_impersonate.deadline_in(CLOSE_FLUSH_MS)) }
+                break .None
+            }
+        }
+        if !tx.is_empty() && !capture_flush(fd, mut poller, mut tx, hs_deadline) {
+            match move progress {
+                .NeedMore { hs: next } => { let _ = next.abort() }
+                .Established { session, .. } => session.abort()
+            }
+            break .None
+        }
+        match move progress {
+            .Established { session, peer } => break .Some((session, peer))
+            .NeedMore { hs: next } => {
+                let mark = rx.len()
+                if capture_recv(fd, mut poller, mut rx, hs_deadline) == 0 {
+                    let _ = next.abort()
+                    break .None
+                }
+                sniffer_feed(mut sniffer, rx.view_range(mark, rx.len()))
+                continue(next)
+            }
+        }
+    }
+    if sniffer.complete { save_raw_hex(raw_dir, id, "hello", sniffer.raw) }
+    let .Some((session, peer)) = established else { return }
+    let tls_info: Option<CaptureTls> = if sniffer.complete { capture_tls_info(sniffer.raw) } else { .None }
+    if peer.alpn == .Some("h2") {
+        serve_h2_conn(move session, id, tls_info, raw_dir, fd, mut poller, mut rx, mut tx, conn_deadline)
+    } else {
+        serve_h1_conn(move session, tls_info, fd, mut poller, mut rx, mut tx, conn_deadline)
+    }
+}
+
+priv fn worker_loop(ch: std.sync.Channel<CaptureJob>, raw_dir: Option<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    loop {
+        let job = try { ch.recv()? } catch { std.sync.ChannelClosed {} => break () }
+        handle_capture_job(move job, raw_dir)
+    }
+}
+
+priv fn accept_loop(listener: std.os.Fd, move server: tls.TlsServer, move sink: std.sync.Sink<CaptureJob>)
+    needs { std.sys.Net, std.sys.Random } {
+    let next_id: u64 = 1
+    loop {
+        let fd = try { std.sys.Net.accept(listener)? } catch {
+            err => {
+                if err.kind is .WouldBlock || err.kind is .Other { code: 4 } || err.kind is .Other { code: 103 } { continue }
+                break ()
+            }
+        }
+        let seed_bytes = try { std.sys.Random.bytes(32)? } catch {
+            std.os.Errno { .. } => {
+                std.sys.Net.close(move fd) ?? ()
+                continue
+            }
+        }
+        let hs = server.handshake(tls.array32(seed_bytes))
+        let job = CaptureJob { id: next_id, fd, hs }
+        next_id += 1
+        match sink.try_send(move job) {
+            .Ok(()) => ()
+            .Err(.Full { item }) | .Err(.Closed { item }) => abort_job(move item)
+        }
+    }
+    server.close()
+    std.sync.Sink.release(move sink)
+}
+
+priv fn run_capture_server(cfg: CaptureArgs)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { CaptureFailed } {
+    if cfg.raw_dir is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir) ?? fail CaptureFailed { text: "cannot create raw directory: $dir" }
+    }
+    let ca_pem = std.bytes.Bytes.new()
+    let server = build_capture_server(cfg, std.sys.Clock.wall(), mut ca_pem)?
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(cfg.port), std.sys.ListenOptions {})?
+    } catch {
+        _ => {
+            server.close()
+            fail CaptureFailed { text: "cannot listen on 127.0.0.1:${cfg.port}" }
+        }
+    }
+    let actual_port = std.sys.Net.local_port(listener) ?? cfg.port
+    let banner = "listening on https://127.0.0.1:$actual_port\n"
+    if !ca_pem.is_empty() {
+        let tmp_dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let pem_path = std.path.join(tmp_dir, "bloody-impersonate-capture-$actual_port.pem")
+        try {
+            std.sys.Fs.write(pem_path, std.bytes.Bytes.into_vec(move ca_pem))?
+        } catch {
+            _ => {
+                server.close()
+                std.sys.Net.close(move listener) ?? ()
+                fail CaptureFailed { text: "cannot write certificate PEM: $pem_path" }
+            }
+        }
+        banner.push("certificate PEM: $pem_path\n")
+    }
+    if cfg.raw_dir is .Some(dir) { banner.push("raw captures: $dir\n") }
+    std.sys.Stdio.write_out(banner) ?? ()
+    let ch = std.sync.Channel.new<CaptureJob>(CAPTURE_QUEUE_CAP)
+    let sink = ch.sink()
+    let raw_dir = cfg.raw_dir
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0u64..CAPTURE_WORKERS {
+            workers.push_linear(fork { worker_loop(ch, raw_dir) })
+        }
+        accept_loop(listener, move server, move sink)
+        std.Vec.drain_with(move workers) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.close_drain(move ch) { move job => abort_job(move job) }
+    std.sys.Net.close(move listener) ?? ()
+}

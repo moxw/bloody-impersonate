@@ -1,0 +1,59 @@
+/// Expected values come from a separate Python decoder run over the same captures, and the
+/// Firefox and Chrome JA4 suite hashes are the published ones.
+namespace bloody_impersonate
+
+test "fingerprints a captured Firefox hello" {
+    let h = ClientHello.parse(capture(CAPTURE_FIREFOX_161)?)?
+    assert h.record_version is .Some(0x0301)
+    assert h.session_id.len() == 32
+    assert h.server_name()? is .Some(host) && host == "localhost"
+    assert h.ja3_text()? == "771,4865-4867-4866-49195-49199-52393-52392-49196-49200-49171-49172-156-157-47-53,0-23-65281-10-11-35-16-5-34-18-51-43-13-45-28-27-65037,4588-29-23-24-25,0"
+    assert h.ja3()? == "9d42e90b0225e779f03141ddcd699df2"
+    assert h.ja4()? == "t13d1517h2_8daaf6152771_3cbfd9057e0d"
+}
+
+test "Chromium's permutation moves JA3 and leaves JA3N and JA4" {
+    let a = ClientHello.parse(capture(CAPTURE_BRAVE_158_A)?)?
+    let b = ClientHello.parse(capture(CAPTURE_BRAVE_158_B)?)?
+    assert a.ja3()? == "c7ca15bedcdaff36cbbc930fcf916069"
+    assert b.ja3()? == "db02013b854227e09dc28b0f162e93a6"
+    assert a.ja3n()? == b.ja3n()?
+    assert a.ja4()? == "t13d1516h2_8daaf6152771_806a8c22fdea"
+    assert b.ja4()? == a.ja4()?
+}
+
+test "JA4 with nothing to hash" {
+    let bare = ClientHello { record_version: .None, version: TLS_1_2, random: [], session_id: [], cipher_suites: [GREASE], compression: [0], extensions: [] }
+    assert bare.ja4()? == "t12i000000_000000000000_000000000000"
+}
+
+test "JA4 spells a protocol that is not alphanumeric in hex" {
+    assert ja4_alpn([]) == "00"
+    assert ja4_alpn([std.bytes.of_str("http/1.1")]) == "h1"
+    assert ja4_alpn([[0xab, 0x63, 0xcd]]) == "ad"
+}
+
+test "JA4 counts and hashes pre_shared_key (0x0029) per FoxIO JA4 spec" {
+    // RFC 8448 §4 ClientHello: 3 suites, 11 extensions including 0029, no ALPN.
+    // Expected hash computed independently with Python from FoxIO JA4 technical_details/JA4.md.
+    let h = ClientHello.parse(std.text.from_hex(RFC8448_RESUMED_CLIENT_HELLO)?)?
+    assert h.ja4_raw()? == "t13d031100_1301,1302,1303_000a,000d,0015,001c,0029,002a,002b,002d,0033,ff01_0403,0503,0603,0203,0804,0805,0806,0401,0501,0601,0201,0402,0502,0602,0202"
+    assert h.ja4()? == "t13d031100_55b375c5d22e_7366fefaa49a"
+    // A resumed Chrome136 hello has extension count 17 instead of 16, and includes 0029.
+    let t0 = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+    let ticket = make_test_ticket(HOST, .Aes128GcmSha256, 32, 1, t0)?
+    let buf = std.bytes.Bytes.new()
+    Profile.Chrome136.hello().write_resumed_into(HOST, test_seed(1), ticket, t0, mut buf)?
+    let ch = ClientHello.parse(buf)?
+    assert ch.ja4()?.starts_with("t13d1517h2_")
+    assert ch.ja4_raw()?.contains(",0029,")
+    ticket.wipe()
+}
+
+test "JA4 omits trailing underscore when signature_algorithms holds only GREASE" {
+    let h = ClientHello {
+        record_version: .None, version: TLS_1_2, random: [], session_id: [], cipher_suites: [0x1301], compression: [0]
+        extensions: [RawExtension { code: EXT_SIGNATURE_ALGORITHMS, body: std.slice.to_vec(b"\x00\x02\x0a\x0a") }]
+    }
+    assert h.ja4_raw()? == "t12i010100_1301_000d"
+}

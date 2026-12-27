@@ -1,0 +1,170 @@
+/// Structure-aware fuzz and property tests for HPACK/Huffman encoding and H2Opening parsing.
+/// Tests: h2/encode.blood, h2/huffman.blood, h2/spec.blood.
+namespace bloody_impersonate
+
+priv fn fuzz_header_str(mut s: u64, max_len: u64, ascii_only: bool) -> str {
+    let len = fuzz_prng(mut s) % (max_len + 1)
+    let b = std.bytes.Bytes.with_capacity(len)
+    for _ in 0..len {
+        let c: u8 = if ascii_only {
+            let pick = fuzz_prng(mut s) % 30
+            if pick < 26 { (97u64 + pick).to_u8() } else if pick == 26 { '-' } else if pick == 27 { '_' } else if pick == 28 { ':' } else { '0' }
+        } else {
+            // Mix ASCII printable, control-ish, and valid UTF-8 chars.
+            let pick = fuzz_prng(mut s) % 100
+            if pick < 95 { (32 + pick).to_u8() } else { '\t' }
+        }
+        b.push_byte(c)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn fuzz_header_list(mut s: u64) -> Vec<Header> {
+    let count = 1 + fuzz_prng(mut s) % 16
+    let names: Vec<str> = [":method", ":path", ":authority", ":scheme", "cookie", "authorization", "accept", "user-agent", "x-a", "x-b", "x-custom"]
+    let out: Vec<Header> = []
+    for _ in 0..count {
+        let mode = fuzz_prng(mut s) % 10
+        let name: str = if mode < 7 {
+            names[fuzz_prng(mut s) % names.len()].clone()
+        } else if mode == 7 {
+            ""
+        } else {
+            fuzz_header_str(mut s, 32, true)
+        }
+        let value: str = if name == "cookie" {
+            let parts = 1 + fuzz_prng(mut s) % 5
+            let crumbs: Vec<str> = []
+            for _ in 0..parts {
+                let clen = if fuzz_prng(mut s) % 2 == 0 { 12u64 } else { 40u64 }
+                crumbs.push(fuzz_header_str(mut s, clen, false))
+            }
+            std.text.join(crumbs, "; ")
+        } else if fuzz_prng(mut s) % 12 == 0 {
+            // Very long value that may exceed table capacity (4096).
+            std.text.repeat("v", 1000 + fuzz_prng(mut s) % 4000)
+        } else if fuzz_prng(mut s) % 6 == 0 {
+            let vals: Vec<str> = ["", "GET", "POST", "/", "/index.html", "https", "http", "gzip, deflate", "secret-token"]
+            vals[fuzz_prng(mut s) % vals.len()].clone()
+        } else {
+            fuzz_header_str(mut s, 64, false)
+        }
+        out.push(Header { name, value })
+    }
+    out
+}
+
+/// Flattens cookie headers the way `hpack_block` splits them (RFC 9113 §8.2.3).
+priv fn expand_cookies(fields: Vec<Header>) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for f in fields {
+        if f.name == "cookie" {
+            for crumb in f.value.split("; ") { out.push(Header { name: "cookie", value: crumb.clone() }) }
+        } else {
+            out.push(Header { name: f.name.clone(), value: f.value.clone() })
+        }
+    }
+    out
+}
+
+/// Decodes an HPACK block into raw Header pairs without rejoining cookies.
+priv fn decode_raw_headers(mut d: http.Hpack, block: [u8]) -> Vec<Header> fails { http.HpackError, std.Malformed } {
+    let out: Vec<Header> = []
+    for f in d.decode_limits(block, 1000, HEADER_LIST_MAX)? {
+        out.push(Header { name: std.text.from_utf8_slice(f.name)?, value: std.text.from_utf8_slice(f.value)? })
+    }
+    out
+}
+
+test "every byte 0..=255 and random byte sequences survive Huffman coding through http.Hpack" (seed: u64) {
+    let s = seed ^ 0x123456789abcdef1
+    if s == 0 { s = 1 }
+    // Every single byte value 0..=255 individually.
+    for b in 0u64..256 {
+        let raw: Vec<u8> = [b.to_u8()]
+        let coded = std.bytes.Bytes.new()
+        push_huffman(mut coded, raw)
+        assert coded.len() == huffman_len(raw)
+        // Wrap as a single HPACK literal without indexing, new name "a", Huffman value.
+        let block = std.bytes.Bytes.new()
+        block.push_bytes(b"\x00\x01a")
+        push_hpack_int(mut block, 0x80, 7, coded.len())
+        block.push_bytes(coded)
+        let d = http.Hpack.new()
+        let fields = d.decode(block)?
+        assert fields.len() == 1 && fields[0].value == raw
+    }
+    // Random byte strings of length 0..128.
+    for _ in 0u64..40 {
+        let len = fuzz_prng(mut s) % 129
+        let raw: Vec<u8> = Vec.with_capacity(len)
+        for _ in 0..len { raw.push((fuzz_prng(mut s) & 255).to_u8()) }
+        let coded = std.bytes.Bytes.new()
+        push_huffman(mut coded, raw)
+        assert coded.len() == huffman_len(raw)
+        let block = std.bytes.Bytes.new()
+        block.push_bytes(b"\x00\x01a")
+        push_hpack_int(mut block, 0x80, 7, coded.len())
+        block.push_bytes(coded)
+        let d = http.Hpack.new()
+        let fields = d.decode(block)?
+        assert fields.len() == 1 && fields[0].value == raw
+    }
+}
+
+test "HPACK encoder round-trips equal via http.Hpack for both styles across random table resizes" (seed: u64) {
+    let s = seed ^ 0xfedcba9876543211
+    if s == 0 { s = 1 }
+    // `http.Hpack` holds 4096 bytes at most, so only this package's decoder follows larger tables.
+    for (style, most) in [(HpackStyle.Chromium, 4096u64), (HpackStyle.Firefox, 4096u64), (HpackStyle.Chromium, 65536u64), (HpackStyle.Firefox, 65536u64)] {
+        let e = hpack_encoder(style)
+        let d = http.Hpack.new()
+        let d_own = hpack_decoder(65536)
+        for step in 0u64..25 {
+            // 0..3 dynamic table resizes before each block.
+            let resizes = fuzz_prng(mut s) % 4
+            for _ in 0..resizes {
+                let cap: u64 = match fuzz_prng(mut s) % 6 {
+                    0 => 0
+                    1 => 32
+                    2 => 100
+                    3 => 4096
+                    4 => 65536
+                    _ => fuzz_prng(mut s) % 5000
+                }
+                hpack_resize(mut e, std.num.min(cap, most))
+            }
+            let fields: Vec<Header> = if step == 12 {
+                // Saturate the 4096-byte table with tiny entries so dynamic indices exceed 127.
+                [Header { name: "h$i", value: "v" } for i in 0u64..135]
+            } else {
+                fuzz_header_list(mut s)
+            }
+            let out = std.bytes.Bytes.new()
+            hpack_block(mut e, fields, mut out)
+            let want = expand_cookies(fields)
+            if most == 4096 { assert decode_raw_headers(mut d, out)? == want }
+            let got_own = read_fields(mut d_own, out)?
+            assert got_own == want
+            assert e.used <= e.capacity && d_own.used <= d_own.capacity
+        }
+    }
+}
+
+test "H2Opening.parse never traps on mutated or random openings" (seed: u64) {
+    let s = seed ^ 0x3c6ef372fe94f82b
+    if s == 0 { s = 1 }
+    let bases: Vec<Vec<u8>> = [
+        std.text.from_hex(CAPTURE_BRAVE_158_H2)?
+        std.text.from_hex(CAPTURE_FIREFOX_161_H2)?
+    ]
+    for _ in 0u64..60 {
+        let base: view Vec<u8> = bases[fuzz_prng(mut s) % bases.len()]
+        let input = fuzz_mutate_bytes(base.view_of(), mut s)
+        if (try H2Opening.parse(input)) is .Ok(o) {
+            let _ = o.akamai_text()
+            let _ = o.akamai()
+        }
+    }
+    assert true
+}

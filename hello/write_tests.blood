@@ -1,0 +1,435 @@
+namespace bloody_impersonate
+
+test "the same seed writes the same hello and another seed does not" {
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    let c = std.bytes.Bytes.new()
+    Profile.Chrome136.hello().write_into(HOST, test_seed(1), mut a)?
+    Profile.Chrome136.hello().write_into(HOST, test_seed(1), mut b)?
+    Profile.Chrome136.hello().write_into(HOST, test_seed(2), mut c)?
+    assert std.bytes.eq(a, b)
+    assert !std.bytes.eq(a, c)
+}
+
+test "GREASE sits first and last, differs, and agrees between groups and shares" {
+    let ciphers: Vec<u16> = []
+    for n in 0u64..64 {
+        let h = hello_of(.Chrome136, HOST, n)?
+        let last = h.extensions.len() - 1
+        assert is_grease(h.extensions[0].code) && h.extensions[0].body.is_empty()
+        assert is_grease(h.extensions[last].code) && std.bytes.eq(h.extensions[last].body, b"\x00")
+        assert h.extensions[0].code != h.extensions[last].code
+        for i in 1u64..last { assert !is_grease(h.extensions[i].code) }
+        assert h.key_shares()?[0].group == h.groups()?[0]
+        assert is_grease(h.cipher_suites[0]) && is_grease(h.versions()?[0])
+        if !ciphers.contains(h.cipher_suites[0]) { ciphers.push(h.cipher_suites[0]) }
+    }
+    // Sixteen values are possible.
+    assert ciphers.len() > 8
+}
+
+test "every extension Chrome permutes reaches every place" {
+    // 16 extensions over 16 places: 1600 hellos put each in each place about 100 times.
+    let counts: Vec<u64> = Vec.filled<u64>(256, 0)
+    let codes: Vec<u16> = [e.code() for e in Profile.Chrome136.hello().extensions if !(e is .Grease)]
+    assert codes.len() == 16
+    for n in 0u64..1600 {
+        let order = shuffled_order(test_seed(n), [i == 0 || i == 17 for i in 0u64..18])
+        assert order[0] == 0 && order[17] == 17
+        for place in 1u64..17 { counts[16 * (place - 1) + order[place] - 1] += 1 }
+    }
+    for c in counts { assert c > 50 && c < 160 }
+}
+
+test "an address is not a server name" {
+    for host in ["127.0.0.1", "::1"] {
+        let h = hello_of(.Firefox160, host, 1)?
+        assert h.server_name()? is .None
+        assert h.ja4()?.starts_with("t13i1516h2")
+    }
+}
+
+test "refuses a host no hello can carry" {
+    for host in ["", "a..b", "a b"] {
+        let out = std.bytes.Bytes.new()
+        assert (try Profile.Chrome136.hello().write_into(host, test_seed(1), mut out)) is .Err(HelloError.BadServerName)
+        assert out.is_empty()
+    }
+}
+
+test "refuses a share for a group it cannot make" {
+    let spec = HelloSpec { cipher_suites: [0x1301], extensions: [.KeyShare { groups: [GROUP_FFDHE2048], reuse_x25519: false }] }
+    let out = std.bytes.Bytes.new()
+    assert (try spec.write_into(HOST, test_seed(1), mut out)) is .Err(HelloError.UnsupportedGroup { group: GROUP_FFDHE2048 })
+}
+
+test "padding brings Safari 18's hello to 512 bytes" {
+    let out = std.bytes.Bytes.new()
+    Profile.Safari184.hello().write_into(HOST, test_seed(1), mut out)?
+    assert out.len() == 512
+}
+
+test "padding follows BoringSSL at its edges" {
+    for (size, extra, want) in [
+        (255u64, 0u64, 255u64), (256u64, 0u64, 512u64), (507u64, 0u64, 512u64),
+        (508u64, 0u64, 513u64), (511u64, 0u64, 516u64), (512u64, 0u64, 512u64),
+        // With a 225-byte pre_shared_key trailing, 196+225=421 pads by 91 to 512 (RFC 8448 §4).
+        (196u64, 225u64, 287u64), (300u64, 225u64, 300u64),
+    ] {
+        let out = std.bytes.Bytes.zeroed(size)
+        push_padding(mut out, 0, extra)
+        assert out.len() == want
+    }
+}
+
+test "a trailing dot stays out of server_name" {
+    assert hello_of(.Chrome136, "www.example.com.", 1)?.server_name()? is .Some(name) && name == HOST
+}
+
+/// A ticket given under a trust store with nothing in it.
+priv fn make_test_ticket(host: str, suite: tls.CipherSuite, len: u64, age_add: u32, received: std.time.Timestamp) -> Ticket fails { tls.BadServerName } {
+    let bytes = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len { bytes.push_byte(((i + 1) & 0xff).to_u8()) }
+    Ticket {
+        host: host.clone(), suite, alpn: .Some("h2"), lifetime: 3600, received,
+        name: tls.ServerName.parse(host)?, trust: tls.TrustStore.new().fingerprint(), age_add, bytes, psk: psk_bytes([0x42; 48]),
+    }
+}
+
+test "pre_shared_key sits last after Chrome's trailing GREASE and preserves shuffle" {
+    let t0 = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+    let t1 = std.time.Timestamp { ns: t0.ns + 250_000_000 }
+    let ticket = make_test_ticket(HOST, .Aes128GcmSha256, 64, 0xffff_fffe, t0)?
+    let plain = std.bytes.Bytes.new()
+    let resumed = std.bytes.Bytes.new()
+    Profile.Chrome136.hello().write_into(HOST, test_seed(9), mut plain)?
+    Profile.Chrome136.hello().write_resumed_into(HOST, test_seed(9), ticket, t1, mut resumed)?
+    let h0 = ClientHello.parse(plain)?
+    let h1 = ClientHello.parse(resumed)?
+    assert h1.extensions.len() == h0.extensions.len() + 1
+    // Every earlier extension keeps its exact shuffled position, including trailing GREASE.
+    for i in 0u64..h0.extensions.len() { assert h1.extensions[i].code == h0.extensions[i].code }
+    let last = h1.extensions.len() - 1
+    assert is_grease(h1.extensions[last - 1].code)
+    assert h1.extensions[last].code == EXT_PRE_SHARED_KEY
+    let .Some(offered) = h1.pre_shared_key()? else { assert false; return }
+    assert offered.identities.len() == 1 && offered.binders.len() == 1
+    assert offered.identities[0].identity.len() == 64 && offered.binders[0].len() == 32
+    // (250 + 0xfffffffe) mod 2^32 == 248.
+    assert offered.identities[0].obfuscated_age == 248
+    ticket.wipe()
+}
+
+test "Safari 18 padding accounts for pre_shared_key length" {
+    let t0 = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+    // Short ticket: padding still brings the whole ClientHello (including pre_shared_key) to 512.
+    let small = make_test_ticket(HOST, .Aes128GcmSha256, 32, 10, t0)?
+    let out_small = std.bytes.Bytes.new()
+    Profile.Safari184.hello().write_resumed_into(HOST, test_seed(1), small, t0, mut out_small)?
+    assert out_small.len() == 512
+    let hs = ClientHello.parse(out_small)?
+    assert hs.extensions[hs.extensions.len() - 2].code == EXT_PADDING
+    assert hs.extensions[hs.extensions.len() - 1].code == EXT_PRE_SHARED_KEY
+    small.wipe()
+    // Large ticket: hello already >= 512 bytes, so padding is omitted and pre_shared_key is last.
+    let large = make_test_ticket(HOST, .Aes128GcmSha256, 256, 10, t0)?
+    let out_large = std.bytes.Bytes.new()
+    Profile.Safari184.hello().write_resumed_into(HOST, test_seed(1), large, t0, mut out_large)?
+    assert out_large.len() > 512
+    let hl = ClientHello.parse(out_large)?
+    assert hl.extension(EXT_PADDING) is .None
+    assert hl.extensions[hl.extensions.len() - 1].code == EXT_PRE_SHARED_KEY
+    large.wipe()
+}
+
+test "a ticket for another host or past its lifetime is not sent" {
+    let t0 = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+    let ticket = make_test_ticket(HOST, .Aes128GcmSha256, 32, 7, t0)?
+    let plain = std.bytes.Bytes.new()
+    let other_host = std.bytes.Bytes.new()
+    let expired = std.bytes.Bytes.new()
+    Profile.Chrome154.hello().write_into("other.example", test_seed(5), mut plain)?
+    Profile.Chrome154.hello().write_resumed_into("other.example", test_seed(5), ticket, t0, mut other_host)?
+    assert std.bytes.eq(plain, other_host)
+    plain.clear()
+    Profile.Chrome154.hello().write_into(HOST, test_seed(5), mut plain)?
+    let later = std.time.Timestamp { ns: t0.ns + 3600 * 1_000_000_000 }
+    Profile.Chrome154.hello().write_resumed_into(HOST, test_seed(5), ticket, later, mut expired)?
+    assert std.bytes.eq(plain, expired)
+    ticket.wipe()
+}
+
+test "Firefox omits session_ticket when offering pre_shared_key; Chrome keeps it empty" {
+    let t0 = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+    let ticket = make_test_ticket(HOST, .Aes128GcmSha256, 192, 7, t0)?
+    // Firefox 161 resumption capture: ext 35 (session_ticket) is absent, ext 41 sits last.
+    let ff_plain = std.bytes.Bytes.new()
+    let ff_resumed = std.bytes.Bytes.new()
+    Profile.Firefox160.hello().write_into(HOST, test_seed(12), mut ff_plain)?
+    Profile.Firefox160.hello().write_resumed_into(HOST, test_seed(12), ticket, t0, mut ff_resumed)?
+    let h_ff0 = ClientHello.parse(ff_plain)?
+    let h_ff1 = ClientHello.parse(ff_resumed)?
+    assert h_ff0.extension(EXT_SESSION_TICKET) is .Some(_)
+    assert h_ff1.extension(EXT_SESSION_TICKET) is .None
+    let want_ff1: Vec<u16> = [0, 23, 65281, 10, 11, 16, 5, 34, 18, 51, 43, 13, 45, 28, 27, 65037, 41]
+    assert [e.code for e in h_ff1.extensions] == want_ff1
+    // Brave 158 resumption capture: empty ext 35 stays in the hello alongside trailing ext 41.
+    let cr_resumed = std.bytes.Bytes.new()
+    Profile.Chrome154.hello().write_resumed_into(HOST, test_seed(12), ticket, t0, mut cr_resumed)?
+    let h_cr1 = ClientHello.parse(cr_resumed)?
+    assert h_cr1.extension(EXT_SESSION_TICKET) is .Some(b) && b.is_empty()
+    assert h_cr1.extensions[h_cr1.extensions.len() - 1].code == EXT_PRE_SHARED_KEY
+    ticket.wipe()
+}
+
+/// Extracts the GREASE ECH payload length from a parsed ClientHello (RFC 9849 §5.1).
+priv fn ech_payload_len_of(h: ClientHello) -> u64 {
+    let .Some(body) = h.extension(EXT_ECH) else { return 0 }
+    if body.len < 42 { return 0 }
+    let enc_len = std.bytes.load_u16_be(body, 6).to_u64()
+    let pl_off = 8 + enc_len
+    if body.len < pl_off + 2 { return 0 }
+    let pl_len = std.bytes.load_u16_be(body, pl_off).to_u64()
+    if body.len != pl_off + 2 + pl_len { return 0 }
+    pl_len
+}
+
+test "Firefox 160 GREASE ECH payload length matches Firefox 161 captures across names, tickets and hashes" {
+    let t0 = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+    let b50 = repeat_char("b", 50)
+    let h32 = "${repeat_char("a", 22)}.localhost"
+    let h64 = "${repeat_char("a", 54)}.localhost"
+    let h65 = "${repeat_char("a", 55)}.localhost"
+    let h100 = "${repeat_char("a", 39)}.$b50.localhost"
+    let h101 = "${repeat_char("a", 40)}.$b50.localhost"
+    let h107 = "${repeat_char("a", 46)}.$b50.localhost"
+    let h108 = "${repeat_char("a", 47)}.$b50.localhost"
+    let h128 = "${repeat_char("a", 60)}.${repeat_char("b", 57)}.localhost"
+    let h129 = "${repeat_char("a", 60)}.${repeat_char("b", 58)}.localhost"
+    let h152 = "${repeat_char("a", 60)}.${repeat_char("b", 60)}.${repeat_char("c", 20)}.localhost"
+    assert h32.len() == 32 && h64.len() == 64 && h65.len() == 65
+    assert h100.len() == 100 && h101.len() == 101 && h107.len() == 107 && h108.len() == 108
+    assert h128.len() == 128 && h129.len() == 129 && h152.len() == 152
+
+    // Measured against Firefox 161.0 (Linux).
+    let cases: Vec<(str, tls.CipherSuite, u64, u64)> = [
+        // First connection (no ticket): SNI length dependence and exact 107/108 transition.
+        ("localhost", .Aes128GcmSha256, 0, 240)
+        ("a.localhost", .Aes128GcmSha256, 0, 240)
+        (h32.clone(), .Aes128GcmSha256, 0, 240)
+        (h64.clone(), .Aes128GcmSha256, 0, 240)
+        (h65.clone(), .Aes128GcmSha256, 0, 240)
+        (h101.clone(), .Aes128GcmSha256, 0, 240)
+        (h107.clone(), .Aes128GcmSha256, 0, 240)
+        (h108.clone(), .Aes128GcmSha256, 0, 272)
+        (h128.clone(), .Aes128GcmSha256, 0, 272)
+        (h129.clone(), .Aes128GcmSha256, 0, 272)
+        (h152.clone(), .Aes128GcmSha256, 0, 304)
+        ("127.0.0.1", .Aes128GcmSha256, 0, 240)
+        // Resumed SHA-256 on localhost: ticket sizes and exact 24/25 transition.
+        ("localhost", .Aes128GcmSha256, 1, 304)
+        ("localhost", .Aes128GcmSha256, 16, 304)
+        ("localhost", .Aes128GcmSha256, 17, 304)
+        ("localhost", .Aes128GcmSha256, 24, 304)
+        ("localhost", .Aes128GcmSha256, 25, 336)
+        ("localhost", .Aes128GcmSha256, 32, 336)
+        ("localhost", .Aes128GcmSha256, 48, 336)
+        ("localhost", .Aes128GcmSha256, 49, 336)
+        ("localhost", .Aes128GcmSha256, 64, 368)
+        ("localhost", .Aes128GcmSha256, 100, 400)
+        ("localhost", .Aes128GcmSha256, 128, 432)
+        ("localhost", .Aes128GcmSha256, 192, 496)
+        ("localhost", .Aes128GcmSha256, 256, 560)
+        // Resumed SHA-384 on localhost: 48-byte binder shifts exact transition to 8/9.
+        ("localhost", .Aes256GcmSha384, 1, 304)
+        ("localhost", .Aes256GcmSha384, 8, 304)
+        ("localhost", .Aes256GcmSha384, 9, 336)
+        ("localhost", .Aes256GcmSha384, 16, 336)
+        ("localhost", .Aes256GcmSha384, 32, 336)
+        ("localhost", .Aes256GcmSha384, 64, 368)
+        ("localhost", .Aes256GcmSha384, 128, 432)
+        ("localhost", .Aes256GcmSha384, 192, 496)
+        // Resumed across server-name lengths: exact max_name_len=100 and 152-char boundaries.
+        (h100.clone(), .Aes128GcmSha256, 24, 304)
+        (h101.clone(), .Aes128GcmSha256, 24, 336)
+        ("a.localhost", .Aes128GcmSha256, 64, 368)
+        (h65.clone(), .Aes128GcmSha256, 64, 368)
+        (h101.clone(), .Aes128GcmSha256, 64, 368)
+        (h129.clone(), .Aes128GcmSha256, 64, 400)
+        (h152.clone(), .Aes128GcmSha256, 64, 400)
+        (h152.clone(), .Aes128GcmSha256, 68, 400)
+        (h152.clone(), .Aes128GcmSha256, 69, 432)
+        (h152.clone(), .Aes256GcmSha384, 64, 432)
+        // Resumed IP literals (no SNI extension): NSS subtracts literal length from 100.
+        ("127.0.0.1", .Aes128GcmSha256, 42, 304)
+        ("127.0.0.1", .Aes128GcmSha256, 43, 336)
+        ("::1", .Aes128GcmSha256, 36, 304)
+        ("::1", .Aes128GcmSha256, 37, 336)
+        // Ticket past 8160B exercises multi-chunk HKDF-Expand fill without trapping.
+        ("localhost", .Aes128GcmSha256, 9000, 9296)
+    ]
+    let spec = Profile.Firefox160.hello()
+    for (host, suite, ticket_len, want) in cases {
+        let out = std.bytes.Bytes.new()
+        if ticket_len == 0 {
+            spec.write_into(host, test_seed(3), mut out)?
+        } else {
+            let ticket = make_test_ticket(host, suite, ticket_len, 7, t0)?
+            spec.write_resumed_into(host, test_seed(3), ticket, t0, mut out)?
+            ticket.wipe()
+        }
+        let h = ClientHello.parse(out)?
+        assert ech_payload_len_of(h) == want
+    }
+}
+
+test "Chrome 154 GREASE ECH payload stays in {144, 176, 208, 240} across names, tickets and hashes" {
+    let t0 = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+    let h64 = "${repeat_char("a", 54)}.localhost"
+    let h152 = "${repeat_char("a", 60)}.${repeat_char("b", 60)}.${repeat_char("c", 20)}.localhost"
+    let allowed: Vec<u64> = [144, 176, 208, 240]
+    let spec = Profile.Chrome154.hello()
+    // Measured against Brave 158.1.100.59 (Linux).
+    let cases: Vec<(str, tls.CipherSuite, u64)> = [
+        ("localhost", .Aes128GcmSha256, 0)
+        (h64.clone(), .Aes128GcmSha256, 0)
+        (h152.clone(), .Aes128GcmSha256, 0)
+        ("localhost", .Aes128GcmSha256, 16)
+        ("localhost", .Aes128GcmSha256, 64)
+        ("localhost", .Aes128GcmSha256, 128)
+        ("localhost", .Aes128GcmSha256, 192)
+        ("localhost", .Aes128GcmSha256, 256)
+        ("localhost", .Aes256GcmSha384, 32)
+        ("localhost", .Aes256GcmSha384, 192)
+        (h152.clone(), .Aes128GcmSha256, 192)
+    ]
+    for (host, suite, ticket_len) in cases {
+        for n in 0u64..8 {
+            let out = std.bytes.Bytes.new()
+            if ticket_len == 0 {
+                spec.write_into(host, test_seed(n), mut out)?
+            } else {
+                let ticket = make_test_ticket(host, suite, ticket_len, 7, t0)?
+                spec.write_resumed_into(host, test_seed(n), ticket, t0, mut out)?
+                ticket.wipe()
+            }
+            let h = ClientHello.parse(out)?
+            assert allowed.contains(ech_payload_len_of(h))
+        }
+    }
+}
+
+/// A TLS 1.2 ticket given under an empty trust store.
+priv fn make_test_ticket12(
+    host: str, suite: tls.CipherSuite, suite_code: u16, len: u64, received: std.time.Timestamp,
+) -> Ticket fails { tls.BadServerName } {
+    let bytes = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len { bytes.push_byte(((i + 3) & 0xff).to_u8()) }
+    Ticket {
+        host: host.clone(), suite, alpn: .Some("h2"), lifetime: 3600, received,
+        version: TLS_1_2, name: tls.ServerName.parse(host)?, trust: tls.TrustStore.new().fingerprint(),
+        suite_code, age_add: 0, bytes, psk: psk_bytes([0x5a; 48]),
+    }
+}
+
+test "TLS 1.2 ticket goes in session_ticket without pre_shared_key on Chrome and Firefox" {
+    let t0 = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+    let ticket = make_test_ticket12(HOST, .Aes128GcmSha256, 0xc02b, 176, t0)?
+    // Chrome154: same extension count and shuffled order, ticket in ext 35, no ext 41.
+    let cr0 = std.bytes.Bytes.new()
+    let cr1 = std.bytes.Bytes.new()
+    Profile.Chrome154.hello().write_into(HOST, test_seed(14), mut cr0)?
+    Profile.Chrome154.hello().write_resumed_into(HOST, test_seed(14), ticket, t0, mut cr1)?
+    let h_cr0 = ClientHello.parse(cr0)?
+    let h_cr1 = ClientHello.parse(cr1)?
+    assert h_cr1.extensions.len() == h_cr0.extensions.len()
+    assert [e.code for e in h_cr1.extensions] == [e.code for e in h_cr0.extensions]
+    assert h_cr1.session_id.len() == 32
+    assert h_cr1.extension(EXT_PRE_SHARED_KEY) is .None
+    assert h_cr1.extension(EXT_SESSION_TICKET) is .Some(b) && std.bytes.eq(b, ticket.bytes)
+    // Firefox160: exact 17 extensions in wire order, ticket in ext 35 (slot 5), no ext 41.
+    let ff0 = std.bytes.Bytes.new()
+    let ff1 = std.bytes.Bytes.new()
+    Profile.Firefox160.hello().write_into(HOST, test_seed(14), mut ff0)?
+    Profile.Firefox160.hello().write_resumed_into(HOST, test_seed(14), ticket, t0, mut ff1)?
+    let h_ff0 = ClientHello.parse(ff0)?
+    let h_ff1 = ClientHello.parse(ff1)?
+    let want_ff: Vec<u16> = [0, 23, 65281, 10, 11, 35, 16, 5, 34, 18, 51, 43, 13, 45, 28, 27, 65037]
+    assert [e.code for e in h_ff0.extensions] == want_ff
+    assert [e.code for e in h_ff1.extensions] == want_ff
+    assert h_ff1.session_id.len() == 32
+    assert h_ff1.extension(EXT_PRE_SHARED_KEY) is .None
+    assert h_ff1.extension(EXT_SESSION_TICKET) is .Some(b) && std.bytes.eq(b, ticket.bytes)
+    assert ff1.len() == ff0.len() + 176
+    ticket.wipe()
+}
+
+test "padding accounts for TLS 1.2 session_ticket length" {
+    let t0 = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+    // Safari 18's hello (padded to 512) with session_ticket added before padding.
+    let spec = Profile.Safari184.hello()
+    let exts: Vec<HelloExt> = []
+    for e in move spec.extensions {
+        if e is .Padding { exts.push(.SessionTicket) }
+        exts.push(move e)
+    }
+    spec.extensions = move exts
+    let small = make_test_ticket12(HOST, .Aes128GcmSha256, 0xc02b, 32, t0)?
+    let out_small = std.bytes.Bytes.new()
+    spec.write_resumed_into(HOST, test_seed(1), small, t0, mut out_small)?
+    assert out_small.len() == 512
+    let hs = ClientHello.parse(out_small)?
+    assert hs.extension(EXT_PRE_SHARED_KEY) is .None
+    assert hs.extension(EXT_PADDING) is .Some(_)
+    assert hs.extension(EXT_SESSION_TICKET) is .Some(b) && b.len() == 32
+    small.wipe()
+    let large = make_test_ticket12(HOST, .Aes128GcmSha256, 0xc02b, 256, t0)?
+    let out_large = std.bytes.Bytes.new()
+    spec.write_resumed_into(HOST, test_seed(1), large, t0, mut out_large)?
+    assert out_large.len() > 512
+    let hl = ClientHello.parse(out_large)?
+    assert hl.extension(EXT_PRE_SHARED_KEY) is .None
+    assert hl.extension(EXT_PADDING) is .None
+    assert hl.extension(EXT_SESSION_TICKET) is .Some(b) && b.len() == 256
+    large.wipe()
+}
+
+test "unusable TLS 1.2 ticket leaves ClientHello byte-for-byte identical to write_into" {
+    let t0 = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+    let plain = std.bytes.Bytes.new()
+    Profile.Chrome154.hello().write_into(HOST, test_seed(15), mut plain)?
+    for (host, suite_code, len, at) in [
+        ("other.example", 0xc02bu16, 64u64, t0),
+        (HOST, 0xc02bu16, 64u64, std.time.Timestamp { ns: t0.ns + 3600 * 1_000_000_000 }),
+        (HOST, 0xc02bu16, 64u64, std.time.Timestamp { ns: t0.ns - 1 }),
+        (HOST, 0xc02bu16, 0u64, t0),
+        (HOST, 0xc02bu16, TICKET_MAX_LEN + 1, t0),
+        (HOST, 0x0001u16, 64u64, t0),
+    ] {
+        let t = make_test_ticket12(HOST, .Aes128GcmSha256, suite_code, len, t0)?
+        let out = std.bytes.Bytes.new()
+        let base = std.bytes.Bytes.new()
+        Profile.Chrome154.hello().write_into(host, test_seed(15), mut base)?
+        Profile.Chrome154.hello().write_resumed_into(host, test_seed(15), t, at, mut out)?
+        assert std.bytes.eq(base, out)
+        t.wipe()
+    }
+    // Spec without extended_master_secret or without session_ticket must not offer a TLS 1.2 ticket.
+    let t_ok = make_test_ticket12(HOST, .Aes128GcmSha256, 0xc02b, 64, t0)?
+    let no_ems_spec = HelloSpec {
+        cipher_suites: [0xc02b],
+        extensions: [.ServerName, .SessionTicket, .SupportedVersions { versions: [TLS_1_2] }],
+    }
+    let no_tkt_spec = HelloSpec {
+        cipher_suites: [0xc02b],
+        extensions: [.ServerName, .ExtendedMasterSecret, .SupportedVersions { versions: [TLS_1_2] }],
+    }
+    for sp in [no_ems_spec, no_tkt_spec] {
+        let a = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        sp.write_into(HOST, test_seed(15), mut a)?
+        sp.write_resumed_into(HOST, test_seed(15), t_ok, t0, mut b)?
+        assert std.bytes.eq(a, b)
+    }
+    t_ok.wipe()
+}

@@ -1,0 +1,436 @@
+/// Structure-aware fuzz and property tests for TLS 1.3 session tickets, hostile NewSessionTicket
+/// messages, ServerHello pre_shared_key answers, and binders after HelloRetryRequest.
+/// Tests: client/ticket.blood, client/flight.blood, client/tls.blood, hello/write.blood.
+namespace bloody_impersonate
+
+/// Helper to build a valid NewSessionTicket message for fuzzing mutations.
+priv fn fuzz_nst_msg(lifetime: u32, age_add: u32, nonce: [u8], ticket: [u8], exts: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HS_NEW_SESSION_TICKET)
+    let m = open_len(mut out, 3)
+    out.push_u32_be(lifetime)
+    out.push_u32_be(age_add)
+    let nl = open_len(mut out, 1); out.push_bytes(nonce); close_len(mut out, nl, 1)
+    let tl = open_len(mut out, 2); out.push_bytes(ticket); close_len(mut out, tl, 2)
+    let el = open_len(mut out, 2); out.push_bytes(exts); close_len(mut out, el, 2)
+    close_len(mut out, m, 3)
+    out.into_vec()
+}
+
+test "read_new_session_ticket and on_new_session_ticket never trap and enforce RFC 8446 rules" (seed: u64) {
+    let s = seed ^ 0xd1b54a32d192ed03
+    if s == 0 { s = 1 }
+    let base_plain = fuzz_nst_msg(3600, 0x11223344, b"\x00\x01", b"opaque-ticket-data", b"")
+    let base_early = fuzz_nst_msg(3600, 0x11223344, b"\x00", b"opaque", b"\x00\x2a\x00\x04\x00\x00\x40\x00")
+    let base_unk = fuzz_nst_msg(7200, 0x55667788, b"", b"tok", b"\xfe\xed\x00\x03abc")
+
+    // 1. Mutated and random NewSessionTicket messages never trap in read_new_session_ticket.
+    for _ in 0u64..40 {
+        let pick = fuzz_prng(mut s) % 3
+        let src: view Vec<u8> = if pick == 0 { base_plain } else if pick == 1 { base_early } else { base_unk }
+        let m = fuzz_mutate_bytes(src.view_of(), mut s)
+        if m.len() >= 4 {
+            let _: Option<NewSessionTicketParts> = try read_new_session_ticket(m)
+        }
+    }
+
+    // 2. Hostile extension cases in read_new_session_ticket: forbidden ext codes, duplicate exts, bad early_data length.
+    let forbidden: Vec<u16> = [
+        EXT_SERVER_NAME, EXT_STATUS_REQUEST, EXT_SUPPORTED_GROUPS, EXT_EC_POINT_FORMATS,
+        EXT_SIGNATURE_ALGORITHMS, EXT_ALPN, EXT_SCT, EXT_PADDING, EXT_EXTENDED_MASTER_SECRET,
+        EXT_COMPRESS_CERTIFICATE, EXT_RECORD_SIZE_LIMIT, EXT_DELEGATED_CREDENTIALS,
+        EXT_SESSION_TICKET, EXT_PRE_SHARED_KEY, EXT_SUPPORTED_VERSIONS, EXT_COOKIE,
+        EXT_PSK_MODES, EXT_KEY_SHARE, EXT_TRUST_ANCHORS, EXT_ECH, EXT_ALPS_OLD, EXT_ALPS_NEW,
+        EXT_RENEGOTIATION_INFO, 47, 48, 49, 50,
+    ]
+    for _ in 0u64..6 {
+        let bad_code = forbidden[fuzz_prng(mut s) % forbidden.len()]
+        let ext = std.bytes.Bytes.new()
+        ext.push_u16_be(bad_code)
+        ext.push_u16_be(2)
+        ext.push_u16_be(0)
+        let msg = fuzz_nst_msg(600, 1, b"\x01", b"t", ext)
+        let r: Option<NewSessionTicketParts> = try read_new_session_ticket(msg)
+        assert r is .None
+    }
+    // Duplicate extension (even unknown or early_data) must fail.
+    let r_dup1: Option<NewSessionTicketParts> = try read_new_session_ticket(fuzz_nst_msg(600, 1, b"\x01", b"t", b"\xfe\x00\x00\x00\xfe\x00\x00\x00"))
+    assert r_dup1 is .None
+    let r_dup2: Option<NewSessionTicketParts> = try read_new_session_ticket(fuzz_nst_msg(600, 1, b"\x01", b"t", b"\x00\x2a\x00\x04\x00\x00\x00\x01\x00\x2a\x00\x04\x00\x00\x00\x01"))
+    assert r_dup2 is .None
+    // early_data with length != 4 must fail.
+    for bad_ed_len in [0u64, 1, 2, 3, 5, 8] {
+        let ext = std.bytes.Bytes.new()
+        ext.push_u16_be(EXT_EARLY_DATA)
+        ext.push_u16_be(bad_ed_len.to_u16())
+        for _ in 0..bad_ed_len { ext.push_byte(0) }
+        let r_ed: Option<NewSessionTicketParts> = try read_new_session_ticket(fuzz_nst_msg(600, 1, b"\x01", b"t", ext))
+        assert r_ed is .None
+    }
+    // Empty ticket (len 0) must fail.
+    let r_empty: Option<NewSessionTicketParts> = try read_new_session_ticket(fuzz_nst_msg(600, 1, b"\x01", b"", b""))
+    assert r_empty is .None
+
+    // 3. Deliver mutated NSTs over an active encrypted TLS 1.3 connection; client never traps,
+    // bounds stored tickets to <= TICKETS_MAX, and stays failed after any protocol error.
+    let roots = tls.TrustStore.new()
+    for _ in 0u64..8 {
+        let (c, srv) = connected_client()?
+        let rx = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let mode = fuzz_prng(mut s) % 5
+        if mode == 0 {
+            // Valid NSTs with random lifetimes, nonces (0..255B), ticket lengths, unknown extensions.
+            let count = 1 + fuzz_prng(mut s) % 5
+            for _ in 0..count {
+                let lt: u32 = match fuzz_prng(mut s) % 5 {
+                    0 => 0
+                    1 => 1
+                    2 => TICKET_MAX_LIFETIME
+                    3 => TICKET_MAX_LIFETIME + 1
+                    _ => (fuzz_prng(mut s) & 0xffff_ffff).to_u32()
+                }
+                let nlen = fuzz_prng(mut s) % 256
+                let nonce: Vec<u8> = [(fuzz_prng(mut s) & 255).to_u8() for _ in 0..nlen]
+                let tlen = 1 + fuzz_prng(mut s) % 256
+                let tbytes: Vec<u8> = [(fuzz_prng(mut s) & 255).to_u8() for _ in 0..tlen]
+                let nst = fuzz_nst_msg(lt, (fuzz_prng(mut s) & 0xffff_ffff).to_u32(), nonce, tbytes, b"\xfe\x01\x00\x02hi")
+                srv.seal(.Handshake, nst, mut rx)
+            }
+        } else if mode == 1 {
+            // Exact boundary ticket lengths: 16384 (kept) and 16385 (silently dropped, valid wire).
+            let exact = fuzz_nst_msg(600, 1, b"\x01", Vec.filled<u8>(TICKET_MAX_LEN, 0x55), b"")
+            srv.seal(.Handshake, exact.view_of()[0..16000], mut rx)
+            srv.seal(.Handshake, exact.view_of()[16000..exact.len()], mut rx)
+        } else if mode == 2 {
+            // Mutated NST body with fixed valid 4-byte handshake header.
+            let bad_body = fuzz_mutate_bytes(base_early.view_of()[4..base_early.len()], mut s)
+            let framed = std.bytes.Bytes.new()
+            framed.push_byte(HS_NEW_SESSION_TICKET)
+            framed.push_u24_be(bad_body.len().to_u32())
+            framed.push_bytes(bad_body)
+            if framed.len() <= 16384 { srv.seal(.Handshake, framed, mut rx) }
+        } else if mode == 3 {
+            // Forbidden extension inside encrypted NST -> must fail.
+            let msg = fuzz_nst_msg(600, 1, b"\x01", b"t", b"\x00\x29\x00\x02\x00\x00")
+            srv.seal(.Handshake, msg, mut rx)
+        } else {
+            // Two valid NSTs split across arbitrary record boundaries.
+            let a = fuzz_nst_msg(600, 1, b"\x01", b"ticketA", b"")
+            let b = fuzz_nst_msg(600, 2, b"\x02", b"ticketB", b"")
+            let combined = std.bytes.Bytes.new()
+            combined.push_bytes(a)
+            combined.push_bytes(b)
+            let cut = 1 + fuzz_prng(mut s) % (combined.len() - 1)
+            srv.seal(.Handshake, combined.view_range(0, cut), mut rx)
+            srv.seal(.Handshake, combined.view_range(cut, combined.len()), mut rx)
+        }
+        let res = try c.advance(roots, test_now(), mut rx, mut plain, mut tx)
+        srv.wipe()
+        let kept = c.take_tickets()
+        assert kept.len() <= TICKETS_MAX
+        for t in mut kept {
+            assert t.lifetime > 0 && t.lifetime <= TICKET_MAX_LIFETIME
+            assert t.bytes.len() <= TICKET_MAX_LEN
+            t.wipe()
+        }
+        if res.is_err() {
+            assert_tls_stays_failed(mut c, roots, test_now())
+        }
+        c.close(mut tx)
+    }
+}
+
+test "Ticket expiry, usability, and obfuscated age never trap on boundary timestamps" (seed: u64) {
+    let s = seed ^ 0x94d049bb133111eb
+    if s == 0 { s = 1 }
+    let spec = Profile.Chrome154.hello()
+    let name = tls.ServerName.parse(HOST)?
+    let other_name = tls.ServerName.parse("other.example.com")?
+
+    let recv_times: Vec<i64> = [
+        std.i64.MIN, -1_000_000_000, 0, 1, test_now().ns, std.i64.MAX - 5_000_000_000, std.i64.MAX
+    ]
+    let lifetimes: Vec<u32> = [0, 1, 60, TICKET_MAX_LIFETIME, 0xffff_ffffu32]
+    for _ in 0u64..40 {
+        let recv_ns = recv_times[fuzz_prng(mut s) % recv_times.len()]
+        let now_ns = if fuzz_prng(mut s) % 3 == 0 {
+            recv_times[fuzz_prng(mut s) % recv_times.len()]
+        } else {
+            let delta = (fuzz_prng(mut s) % 100_000_000_000).to_i64()
+            if recv_ns <= std.i64.MAX - delta { recv_ns + delta } else { std.i64.MAX }
+        }
+        let lt = lifetimes[fuzz_prng(mut s) % lifetimes.len()]
+        let suite: tls.CipherSuite = if fuzz_prng(mut s) % 2 == 0 { .Aes128GcmSha256 } else { .Aes256GcmSha384 }
+        let t = make_test_ticket(HOST, suite, 1 + fuzz_prng(mut s) % 64, (fuzz_prng(mut s) & 0xffff_ffff).to_u32(), std.time.Timestamp { ns: recv_ns })?
+        t.lifetime = lt
+        let now = std.time.Timestamp { ns: now_ns }
+        let expired = t.is_expired(now)
+        if now_ns < recv_ns || lt == 0 { assert expired }
+        // Wrong host is never usable.
+        assert !ticket_usable(t, spec, other_name, now)
+        let usable = ticket_usable(t, spec, name, now)
+        if expired { assert !usable }
+        if usable {
+            let _ = ticket_obfuscated_age(t, now)
+        }
+        t.wipe()
+    }
+}
+
+test "hostile ServerHello pre_shared_key answers and mutated OpenSSL resumption replays never trap or forge" (seed: u64) {
+    let s = seed ^ 0xbf58476d1ce4e5b9
+    if s == 0 { s = 1 }
+    let roots = tls.TrustStore.new()
+
+    // 1. Mutated / hostile ServerHello pre_shared_key answers.
+    for _ in 0u64..20 {
+        let p = PROFILES[fuzz_prng(mut s) % PROFILES.len()]
+        let kseed = test_seed(seed + fuzz_prng(mut s) % 1000)
+        let offer_ticket = fuzz_prng(mut s) % 4 != 0
+        let t_suite: tls.CipherSuite = if fuzz_prng(mut s) % 2 == 0 { .Aes128GcmSha256 } else { .Aes256GcmSha384 }
+        let tx = std.bytes.Bytes.new()
+        let c = if offer_ticket {
+            let t = make_test_ticket(HOST, t_suite, 16 + fuzz_prng(mut s) % 64, 7, test_now())?
+            TlsClient.resume(p.hello(), HOST, kseed, move t, roots, test_now(), mut tx)?
+        } else {
+            TlsClient.start(p.hello(), HOST, kseed, mut tx)?
+        }
+        let exts = std.bytes.Bytes.new()
+        exts.push_bytes(b"\x00\x2b\x00\x02\x03\x04")
+        let mode = fuzz_prng(mut s) % 8
+        let suite_code: u16 = if t_suite is .Aes128GcmSha256 { 0x1301 } else { 0x1302 }
+        let retry = false
+        let must_fail = true
+        if mode == 0 {
+            // Non-zero selected_identity (1..=65535).
+            exts.push_bytes(sh_exts(true, .Some(1 + (fuzz_prng(mut s) % 65535).to_u16())).view_of()[6..])
+        } else if mode == 1 {
+            // Wrong pre_shared_key body length (0, 1, 3, 4).
+            exts.push_bytes(sh_exts(true, .None).view_of()[6..])
+            let blen: u64 = [0u64, 1, 3, 4][fuzz_prng(mut s) % 4]
+            exts.push_u16_be(EXT_PRE_SHARED_KEY)
+            exts.push_u16_be(blen.to_u16())
+            for _ in 0..blen { exts.push_byte(0) }
+        } else if mode == 2 {
+            // Duplicate pre_shared_key extension.
+            exts.push_bytes(sh_exts(true, .Some(0)).view_of()[6..])
+            exts.push_bytes(b"\x00\x29\x00\x02\x00\x00")
+        } else if mode == 3 {
+            // Mismatched hash suite (SHA-384 for SHA-256 ticket or vice versa).
+            suite_code = if t_suite is .Aes128GcmSha256 { 0x1302 } else { 0x1301 }
+            exts.push_bytes(sh_exts(true, .Some(0)).view_of()[6..])
+        } else if mode == 4 {
+            // pre_shared_key without key_share.
+            exts.push_bytes(b"\x00\x29\x00\x02\x00\x00")
+        } else if mode == 5 {
+            // pre_shared_key in HelloRetryRequest.
+            retry = true
+            exts.push_bytes(b"\x00\x33\x00\x02\x00\x17\x00\x29\x00\x02\x00\x00")
+        } else if mode == 6 {
+            // Valid-looking PSK ServerHello when client offered no ticket, OR mutated SH bytes.
+            if !offer_ticket {
+                exts.push_bytes(sh_exts(true, .Some(0)).view_of()[6..])
+            } else {
+                // Force an unoffered key_share group (0x001e) with PSK.
+                exts.push_bytes(b"\x00\x33\x00\x24\x00\x1e\x00\x20")
+                for _ in 0u64..32 { exts.push_byte(0x33) }
+                exts.push_bytes(b"\x00\x29\x00\x02\x00\x00")
+            }
+        } else {
+            // Pure mutated ServerHello with pre_shared_key.
+            must_fail = false
+            let base = synthetic_server_hello(kseed, suite_code, false, sh_exts(true, .Some(0)))
+            let mutated = fuzz_mutate_bytes(base.view_of(), mut s)
+            let rx_m = std.bytes.Bytes.new()
+            rx_m.push_bytes(mutated)
+            let r_m = try c.advance(roots, test_now(), mut rx_m, mut std.bytes.Bytes.new(), mut tx)
+            if r_m.is_err() { assert_tls_stays_failed(mut c, roots, test_now()) }
+            c.close(mut tx)
+            continue
+        }
+        let sh_rec = synthetic_server_hello(kseed, suite_code, retry, exts)
+        let res = try c.advance(roots, test_now(), mut sh_rec, mut std.bytes.Bytes.new(), mut tx)
+        if must_fail {
+            assert res.is_err()
+            assert_tls_stays_failed(mut c, roots, test_now())
+        } else if res.is_err() {
+            assert_tls_stays_failed(mut c, roots, test_now())
+        }
+        c.close(mut tx)
+    }
+
+    // 2. Real OpenSSL resumption replays (direct and HRR) cut at random boundaries and mutated.
+    let pairs: Vec<(Recording, Recording)> = [
+        (recording_openssl_resume_first(), recording_openssl_resume_second())
+        (recording_openssl_resume_hrr_first(), recording_openssl_resume_hrr_second())
+    ]
+    let (first_rec, second_rec) = pairs[fuzz_prng(mut s) % pairs.len()]
+    let r1 = replay_whole(first_rec)?
+    assert r1.end is .Ok(.Open) && r1.tickets.len() >= 1
+    let t_orig = r1.tickets.remove(0)?
+    for rest in mut r1.tickets { rest.wipe() }
+    let at2 = std.time.Timestamp { ns: second_rec.at * 1_000_000_000 + 10_000_000 }
+    let whole2 = std.text.from_hex(second_rec.bytes)?
+    let r_roots = tls.TrustStore.new()
+    r_roots.insert_der(std.text.from_hex(second_rec.root)?)?
+
+    // Unmutated replay split at random byte cuts must resume cleanly.
+    let t_good = Ticket {
+        host: t_orig.host.clone(), suite: t_orig.suite, alpn: t_orig.alpn.clone(),
+        lifetime: t_orig.lifetime, received: t_orig.received, name: t_orig.name.clone(),
+        trust: t_orig.trust, age_add: t_orig.age_add, bytes: t_orig.bytes.clone(), psk: t_orig.psk.clone(),
+    }
+    let tx_g = std.bytes.Bytes.new()
+    let c_g = TlsClient.resume(second_rec.profile.hello(), second_rec.host, [second_rec.seed; 32], move t_good, r_roots, at2, mut tx_g)?
+    let rx_g = std.bytes.Bytes.new()
+    let plain_g = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let last_g: Result<TlsStatus, TlsError> = .Ok(.Handshaking)
+    while at < whole2.len() {
+        let left = whole2.len() - at
+        let step = 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 64)
+        rx_g.push_bytes(whole2.view_of()[at..at + step])
+        at += step
+        last_g = try c_g.advance(r_roots, at2, mut rx_g, mut plain_g, mut tx_g)
+        if last_g.is_err() { break }
+    }
+    let ok_g = last_g is .Ok(.Open) && c_g.resumed()
+    c_g.close(mut tx_g)
+    assert ok_g
+
+    // Mutated resumption replay never traps and stays failed on error.
+    for _ in 0u64..6 {
+        let t_m = Ticket {
+            host: t_orig.host.clone(), suite: t_orig.suite, alpn: t_orig.alpn.clone(),
+            lifetime: t_orig.lifetime, received: t_orig.received, name: t_orig.name.clone(),
+            trust: t_orig.trust, age_add: t_orig.age_add, bytes: t_orig.bytes.clone(), psk: t_orig.psk.clone(),
+        }
+        let mutated = fuzz_mutate_bytes(whole2.view_of(), mut s)
+        let tx_m = std.bytes.Bytes.new()
+        let c_m = TlsClient.resume(second_rec.profile.hello(), second_rec.host, [second_rec.seed; 32], move t_m, r_roots, at2, mut tx_m)?
+        let rx_m = std.bytes.Bytes.new()
+        rx_m.push_bytes(mutated)
+        let res_m = try c_m.advance(r_roots, at2, mut rx_m, mut std.bytes.Bytes.new(), mut tx_m)
+        if res_m.is_err() { assert_tls_stays_failed(mut c_m, r_roots, at2) }
+        c_m.close(mut tx_m)
+    }
+    t_orig.wipe()
+}
+
+test "binders across HelloRetryRequest stay exact, pre_shared_key stays last, and dropped tickets are rejected" (seed: u64) {
+    let s = seed ^ 0x6c62272e07bb0142
+    if s == 0 { s = 1 }
+    let roots = tls.TrustStore.new()
+
+    for _ in 0u64..6 {
+        let p = PROFILES[fuzz_prng(mut s) % PROFILES.len()]
+        let spec = p.hello()
+        // Only profiles offering psk_key_exchange_modes offer tickets.
+        if !spec_offers(spec, EXT_PSK_MODES) { continue }
+        let kseed = test_seed(seed + fuzz_prng(mut s) % 500)
+        let use_sha384 = fuzz_prng(mut s) % 2 == 1
+        let t_suite: tls.CipherSuite = if use_sha384 { .Aes256GcmSha384 } else { .Aes128GcmSha256 }
+        let hash = t_suite.hash()
+        let hlen = hash.len()
+        // Exercise ticket sizes near the padding boundary (256..512) and large tickets (up to 4 KiB).
+        let tlen: u64 = match fuzz_prng(mut s) % 4 {
+            0 => 1
+            1 => 32
+            2 => 180
+            _ => 1024 + fuzz_prng(mut s) % 2048
+        }
+        let ticket = make_test_ticket(HOST, t_suite, tlen, (fuzz_prng(mut s) & 0xffff_ffff).to_u32(), test_now())?
+        let psk_copy = ticket.psk.clone()
+
+        let ask_p384 = !spec.share_groups().contains(GROUP_P384) && spec_offers_group(spec, GROUP_P384)
+        // 1. Check CH1: pre_shared_key is the last extension and binder matches independent calculation.
+        let tx = std.bytes.Bytes.new()
+        let c = TlsClient.resume(spec, HOST, kseed, move ticket, roots, test_now(), mut tx)?
+        let ch1 = std.slice.to_vec(c.messages.view_of())
+        let p1_res = try ClientHello.parse(ch1)
+        let ok1 = match p1_res {
+            .Ok(p1) => {
+                let want_b1: [u8; 48] = [0; 48]
+                binder_into(psk_copy.view_range(0, hlen), hash, "", ch1.view_of()[0..ch1.len() - (3 + hlen)], mut want_b1[0..hlen])
+                p1.extensions.len() > 0
+                    && p1.extensions[p1.extensions.len() - 1].code == EXT_PRE_SHARED_KEY
+                    && std.bytes.eq(ch1.view_of()[ch1.len() - hlen..ch1.len()], want_b1[0..hlen])
+            }
+            .Err(_) => false
+        }
+        if !ok1 {
+            c.close(mut tx)
+            assert false
+        }
+
+        // 2. Send HRR: either matching hash (keeps ticket & recomputes binder) or other hash / expired (drops ticket).
+        let drop_case = fuzz_prng(mut s) % 3
+        let hrr_suite: u16 = if drop_case == 1 {
+            if use_sha384 { 0x1301 } else { 0x1302 }
+        } else {
+            if use_sha384 { 0x1302 } else { 0x1301 }
+        }
+        let hrr_now = if drop_case == 2 {
+            // Advance past ticket lifetime so HRR must drop the expired ticket.
+            std.time.Timestamp { ns: test_now().ns + 7_200_000_000_000 }
+        } else {
+            test_now()
+        }
+        let hrr_exts = std.bytes.Bytes.new()
+        hrr_exts.push_bytes(b"\x00\x2b\x00\x02\x03\x04")
+        // Always include a random cookie (1..256B), and optionally request a missing group if one exists.
+        let cookie_len = 1 + fuzz_prng(mut s) % 256
+        hrr_exts.push_u16_be(EXT_COOKIE)
+        hrr_exts.push_u16_be((2 + cookie_len).to_u16())
+        hrr_exts.push_u16_be(cookie_len.to_u16())
+        for _ in 0..cookie_len { hrr_exts.push_byte((fuzz_prng(mut s) & 255).to_u8()) }
+        if ask_p384 {
+            hrr_exts.push_bytes(b"\x00\x33\x00\x02\x00\x18")
+        }
+        let hrr = synthetic_server_hello(kseed, hrr_suite, true, hrr_exts)
+        let hrr_hash_len: u64 = if hrr_suite == 0x1302 { 48 } else { 32 }
+        let prefix_len = 4 + hrr_hash_len + (hrr.len() - 5)
+        let adv = try c.advance(roots, hrr_now, mut hrr, mut std.bytes.Bytes.new(), mut tx)
+        if !(adv is .Ok(.Handshaking)) {
+            c.close(mut tx)
+            assert false
+        }
+        let prefix = std.slice.to_vec(c.messages.view_range(0, prefix_len))
+        let ch2 = std.slice.to_vec(c.messages.view_range(prefix_len, c.messages.len()))
+        let p2_res = try ClientHello.parse(ch2)
+        let ok2 = match p2_res {
+            .Ok(p2) => {
+                if p2.extension(EXT_COOKIE) is .None {
+                    false
+                } else if drop_case == 0 {
+                    let want_b2: [u8; 48] = [0; 48]
+                    binder_into(psk_copy.view_range(0, hlen), hash, prefix, ch2.view_of()[0..ch2.len() - (3 + hlen)], mut want_b2[0..hlen])
+                    let bad_ch2 = ch2.clone()
+                    let flip_at = fuzz_prng(mut s) % (ch2.len() - (3 + hlen))
+                    bad_ch2[flip_at] ^= 1
+                    let bad_b2: [u8; 48] = [0; 48]
+                    binder_into(psk_copy.view_range(0, hlen), hash, prefix, bad_ch2.view_of()[0..bad_ch2.len() - (3 + hlen)], mut bad_b2[0..hlen])
+                    p2.extensions[p2.extensions.len() - 1].code == EXT_PRE_SHARED_KEY
+                        && std.bytes.eq(ch2.view_of()[ch2.len() - hlen..ch2.len()], want_b2[0..hlen])
+                        && !std.bytes.eq(bad_b2[0..hlen], want_b2[0..hlen])
+                } else {
+                    p2.extension(EXT_PRE_SHARED_KEY) is .None
+                }
+            }
+            .Err(_) => false
+        }
+        if ok2 && drop_case != 0 {
+            let bad_sh = synthetic_server_hello(kseed, hrr_suite, false, sh_exts(true, .Some(0)))
+            let r_drop = try c.advance(roots, hrr_now, mut bad_sh, mut std.bytes.Bytes.new(), mut tx)
+            if r_drop == .Err(TlsError.Tls { error: .Protocol { rule: .UnsupportedExtension, at: .ServerHello } }) {
+                assert_tls_stays_failed(mut c, roots, hrr_now)
+            } else {
+                ok2 = false
+            }
+        }
+        c.close(mut tx)
+        assert ok2
+    }
+}

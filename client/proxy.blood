@@ -1,0 +1,546 @@
+/// HTTP CONNECT (RFC 9110 §9.3.6) and SOCKS5 (RFC 1928, RFC 1929) proxy parsing and sans-I/O
+/// tunnel negotiation, plus the socket loop that runs them under a `Conn` deadline.
+/// Tests: client/proxy_tests.blood.
+namespace bloody_impersonate
+
+/// The most bytes read for an HTTP CONNECT response head before refusing the proxy.
+priv const CONNECT_HEAD_MAX: u64 = 16384
+
+priv const SOCKS_VER: u8 = 5
+priv const SOCKS_AUTH_VER: u8 = 1
+priv const SOCKS_METHOD_NONE: u8 = 0
+priv const SOCKS_METHOD_USERPASS: u8 = 2
+priv const SOCKS_METHOD_REJECT: u8 = 0xff
+priv const SOCKS_CMD_CONNECT: u8 = 1
+priv const SOCKS_ATYP_V4: u8 = 1
+priv const SOCKS_ATYP_DOMAIN: u8 = 3
+priv const SOCKS_ATYP_V6: u8 = 4
+
+/// Which proxy protocol a `Proxy` speaks.
+@derive(Copy, Eq, Show)
+pub enum ProxyKind {
+    /// HTTP CONNECT (`http://`). The proxy resolves the target host.
+    Http
+    /// SOCKS5 (`socks5://`). The client resolves the target host locally.
+    Socks5
+    /// SOCKS5 with remote DNS (`socks5h://`). The proxy resolves the target host.
+    Socks5h
+}
+
+@derive(Eq)
+priv struct ProxyAuth {
+    priv user: str
+    priv pass: str
+}
+
+/// A parsed proxy endpoint. Credentials are kept private and omitted from `Show`.
+@derive(Eq)
+pub struct Proxy {
+    /// The proxy protocol (`Http`, `Socks5`, or `Socks5h`).
+    pub kind: ProxyKind
+    /// Lowercased proxy host name, IPv4 literal, or bracketed IPv6 literal.
+    pub host: str
+    /// Proxy TCP port (defaults: `80` for `http://`, `1080` for `socks5://` and `socks5h://`).
+    pub port: u16
+    priv auth: Option<ProxyAuth>
+}
+
+/// Never prints credentials.
+impl std.Show for Proxy {
+    fn show(p: Proxy, mut s: str) {
+        let scheme = match p.kind {
+            .Http => "http"
+            .Socks5 => "socks5"
+            .Socks5h => "socks5h"
+        }
+        s.push(scheme)
+        s.push("://")
+        s.push(p.host)
+        s.push(":")
+        std.text.push_u64(mut s, p.port.to_u64())
+    }
+}
+
+/// Why a proxy URL was refused. Never carries the URL or any credentials.
+@derive(Copy, Eq, Show)
+pub enum BadProxy {
+    /// Not a valid URL, or carries a non-root path, query, or fragment.
+    BadUrl
+    /// Scheme is not `http`, `socks5`, or `socks5h`.
+    UnsupportedScheme
+    /// Missing or invalid proxy host.
+    BadHost
+    /// Explicit port 0.
+    BadPort
+    /// Malformed percent-encoding, `:` in HTTP username (RFC 7617 §2), or SOCKS5 credential over 255 bytes (RFC 1929 §2).
+    BadCredentials
+}
+
+/// Whether this proxy carries credentials.
+pub fn Proxy.has_auth(p: Proxy) -> bool { p.auth.is_some() }
+
+/// Parses `http://[user:pass@]host[:port]`, `socks5://...`, or `socks5h://...` with
+/// percent-decoded credentials. Default ports follow curl (`CURLOPT_PROXY` / curl 8.23): 80 for
+/// `http://` (RFC 9110 §4.2.3) and 1080 for `socks5://` and `socks5h://` (RFC 1928 §3).
+pub fn Proxy.parse(url: str) -> Proxy fails { BadProxy } {
+    let u = try { std.url.parse_view(url)? } catch { std.Malformed { .. } => fail .BadUrl }
+    let sep = url.find("://") ?? fail .BadUrl
+    if sep != u.scheme.len() { fail .BadUrl }
+    let (kind, default_port): (ProxyKind, u16) = if u.scheme.eq_ignore_ascii_case("http") {
+        (.Http, 80)
+    } else if u.scheme.eq_ignore_ascii_case("socks5") {
+        (.Socks5, 1080)
+    } else if u.scheme.eq_ignore_ascii_case("socks5h") {
+        (.Socks5h, 1080)
+    } else {
+        fail .UnsupportedScheme
+    }
+    if (!u.path.is_empty() && u.path != "/") || u.query.is_some() || u.fragment.is_some() {
+        fail .BadUrl
+    }
+    if u.host.is_empty() { fail .BadHost }
+    let host = std.text.lower(u.host)
+    if !proxy_host_ok(host) { fail .BadHost }
+    let port: u16 = match u.port {
+        .Some(0) => fail .BadPort
+        .Some(p) => p
+        .None => default_port
+    }
+    let auth: Option<ProxyAuth> = if u.userinfo.is_empty() {
+        .None
+    } else {
+        // RFC 3986 §3.2.1: split on the first `:` before percent-decoding.
+        let colon = u.userinfo.find(":") ?? u.userinfo.len()
+        let raw_user: view str = u.userinfo[0..colon]
+        let raw_pass: view str = if colon < u.userinfo.len() { u.userinfo[colon + 1..u.userinfo.len()] } else { "" }
+        let user = ""
+        let pass = ""
+        try {
+            std.enc.push_percent_decode(mut user, raw_user)?
+            std.enc.push_percent_decode(mut pass, raw_pass)?
+        } catch {
+            std.Malformed { .. } => fail .BadCredentials
+        }
+        match kind {
+            // RFC 7617 §2: Basic user-id must not contain `:`.
+            .Http => if user.contains(":") { fail .BadCredentials }
+            // RFC 1929 §2: ULEN and PLEN are single octets (at most 255 bytes each).
+            .Socks5 | .Socks5h => if user.len() > 255 || pass.len() > 255 { fail .BadCredentials }
+        }
+        .Some(ProxyAuth { user, pass })
+    }
+    Proxy { kind, host, port, auth }
+}
+
+/// Validates a lowercased proxy host: bracketed IPv6 literal or ASCII hostname/IPv4.
+priv fn proxy_host_ok(host: str) -> bool {
+    if host.is_empty() { return false }
+    if host.starts_with("[") {
+        if !host.ends_with("]") || host.len() <= 2 { return false }
+        let inner: view str = host[1..host.len() - 1]
+        let parsed: Option<std.sys.Ipv6Addr> = try std.sys.Ipv6Addr.parse(inner)
+        return parsed.is_some()
+    }
+    domain_bytes_ok(host)
+}
+
+/// Whether `host` is a non-empty ASCII hostname/IPv4 safe on a CONNECT line or in SOCKS5.
+priv fn domain_bytes_ok(host: str) -> bool {
+    if host.is_empty() { return false }
+    for i in 0u64..host.len() {
+        let b = host.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// SOCKS5 CONNECT reply codes (RFC 1928 §6), other than `0x00` (succeeded).
+@derive(Copy, Eq, Show)
+pub enum SocksReply {
+    /// `0x01`: general SOCKS server failure.
+    GeneralFailure
+    /// `0x02`: connection not allowed by ruleset.
+    NotAllowed
+    /// `0x03`: network unreachable.
+    NetworkUnreachable
+    /// `0x04`: host unreachable.
+    HostUnreachable
+    /// `0x05`: connection refused.
+    ConnectionRefused
+    /// `0x06`: TTL expired.
+    TtlExpired
+    /// `0x07`: command not supported.
+    CommandNotSupported
+    /// `0x08`: address type not supported.
+    AddressTypeNotSupported
+    /// Any other non-zero RFC 1928 §6 reply code.
+    Unassigned { code: u8 }
+}
+
+priv fn socks_reply_of(code: u8) -> SocksReply {
+    match code {
+        1 => .GeneralFailure
+        2 => .NotAllowed
+        3 => .NetworkUnreachable
+        4 => .HostUnreachable
+        5 => .ConnectionRefused
+        6 => .TtlExpired
+        7 => .CommandNotSupported
+        8 => .AddressTypeNotSupported
+        _ => .Unassigned { code }
+    }
+}
+
+/// Why proxy tunnel negotiation failed. Never carries credentials.
+@derive(Copy, Eq, Show)
+pub enum ProxyError {
+    /// Target host/port or User-Agent could not be encoded in the tunnel request.
+    BadTarget
+    /// HTTP CONNECT failed with a non-2xx status code (e.g. 407 Proxy Authentication Required).
+    Refused { status: u16 }
+    /// The HTTP CONNECT response head exceeded `CONNECT_HEAD_MAX`.
+    HeadTooLarge
+    /// The proxy sent a malformed response or broke the protocol.
+    BadReply
+    /// The SOCKS5 proxy rejected all offered authentication methods (RFC 1928 §3, 0xFF).
+    AuthMethodRejected
+    /// SOCKS5 username/password authentication failed (RFC 1929 §2).
+    AuthFailed
+    /// SOCKS5 CONNECT failed with a non-zero reply code (RFC 1928 §6).
+    SocksReply { reply: SocksReply }
+    /// The proxy sent bytes past the end of its reply before our next flight or ClientHello
+    /// (RFC 9110 §9.3.6, RFC 1928 §3/§6, RFC 1929 §2, RFC 8446 §2).
+    TrailingBytes
+    /// The tunnel already finished or failed.
+    Closed
+}
+
+/// Where proxy tunnel negotiation stands after `ProxyTunnel.advance`.
+@derive(Copy, Eq, Show)
+pub enum TunnelStatus {
+    /// Send what is in `tx`, read more, and advance again.
+    Handshaking
+    /// The tunnel is open to the target; the TLS ClientHello may go out now.
+    Open
+}
+
+/// The destination a proxy is asked to connect to.
+@derive(Eq, Show)
+pub enum TunnelTarget {
+    Domain { host: str, port: u16 }
+    V4 { ip: std.sys.Ipv4Addr, port: u16 }
+    V6 { ip: std.sys.Ipv6Addr, port: u16 }
+}
+
+@derive(Copy, Eq)
+priv enum TunnelPhase {
+    HttpReply
+    SocksMethod
+    SocksAuth
+    SocksConnect
+    Open
+}
+
+/// Sans-I/O tunnel state machine for HTTP CONNECT and SOCKS5: bytes from the proxy go in via `rx`,
+/// bytes for the proxy come out via `tx`.
+pub struct ProxyTunnel {
+    priv phase: TunnelPhase
+    priv target: TunnelTarget
+    priv auth: Option<ProxyAuth>
+    priv last_scan: u64
+    priv dead: bool
+}
+
+/// Starts tunnel negotiation to `target` through `proxy`, appending the first flight to `tx`.
+/// `user_agent` is sent in HTTP CONNECT (when non-empty) and ignored by SOCKS5.
+pub fn ProxyTunnel.start(
+    proxy: Proxy, target: TunnelTarget, user_agent: str, mut tx: std.bytes.Bytes,
+) -> ProxyTunnel fails { ProxyError } {
+    validate_target(proxy.kind, target)?
+    match proxy.kind {
+        .Http => {
+            write_http_connect(target, proxy.auth, user_agent, mut tx)?
+            ProxyTunnel { phase: .HttpReply, target: target.clone(), auth: proxy.auth.clone(), last_scan: 0, dead: false }
+        }
+        .Socks5 | .Socks5h => {
+            // RFC 1928 §3: offer no-auth, plus username/password when credentials are present.
+            if proxy.auth.is_some() {
+                tx.push_bytes(b"\x05\x02\x00\x02")
+            } else {
+                tx.push_bytes(b"\x05\x01\x00")
+            }
+            ProxyTunnel { phase: .SocksMethod, target: target.clone(), auth: proxy.auth.clone(), last_scan: 0, dead: false }
+        }
+    }
+}
+
+priv fn validate_target(kind: ProxyKind, target: TunnelTarget) fails { ProxyError } {
+    match target {
+        .Domain { host, port } => {
+            if port == 0 || !domain_bytes_ok(host) { fail .BadTarget }
+            // `socks5://` must resolve locally before starting the tunnel (only `socks5h://` sends ATYP=0x03).
+            if kind is .Socks5 { fail .BadTarget }
+            // RFC 1928 §5: DOMAINNAME length is a single octet (1..=255).
+            if kind is .Socks5h && host.len() > 255 { fail .BadTarget }
+        }
+        .V4 { port, .. } | .V6 { port, .. } => if port == 0 { fail .BadTarget }
+    }
+}
+
+/// Writes an HTTP/1.1 CONNECT request (RFC 9110 §9.3.6) in Chrome's header order.
+priv fn write_http_connect(
+    target: TunnelTarget, auth: Option<ProxyAuth>, user_agent: str, mut tx: std.bytes.Bytes,
+) fails { ProxyError } {
+    if !user_agent.is_empty() {
+        let ua: [u8] = user_agent
+        if http.field_value_end(ua, 0, ua.len) != ua.len { fail .BadTarget }
+    }
+    let authority: str = match target {
+        .Domain { host, port } => "${host}:${port}"
+        .V4 { ip, port } => "${ip.text()}:${port}"
+        .V6 { ip, port } => "[${ip.text()}]:${port}"
+    }
+    tx.push_str("CONNECT ")
+    tx.push_str(authority)
+    tx.push_str(" HTTP/1.1\r\nHost: ")
+    tx.push_str(authority)
+    tx.push_str("\r\nProxy-Connection: keep-alive\r\n")
+    if auth is .Some(creds) {
+        // RFC 7617 §2: Basic credentials are Standard Base64 of `user:pass`.
+        let pair = "${creds.user}:${creds.pass}"
+        let token = std.enc.base64_str(pair, .Standard)
+        tx.push_str("Proxy-Authorization: Basic ")
+        tx.push_str(token)
+        tx.push_str("\r\n")
+    }
+    if !user_agent.is_empty() {
+        tx.push_str("User-Agent: ")
+        tx.push_str(user_agent)
+        tx.push_str("\r\n")
+    }
+    tx.push_str("\r\n")
+}
+
+/// Appends the SOCKS5 CONNECT request (RFC 1928 §4, §5) for `target` to `tx`.
+priv fn write_socks_connect(target: TunnelTarget, mut tx: std.bytes.Bytes) {
+    tx.push_byte(SOCKS_VER)
+    tx.push_byte(SOCKS_CMD_CONNECT)
+    tx.push_byte(0)
+    match target {
+        .V4 { ip, port } => {
+            tx.push_byte(SOCKS_ATYP_V4)
+            let octets = ip.octets()
+            tx.push_bytes(octets)
+            tx.push_u16_be(port)
+        }
+        .V6 { ip, port } => {
+            tx.push_byte(SOCKS_ATYP_V6)
+            let octets = ip.octets()
+            tx.push_bytes(octets)
+            tx.push_u16_be(port)
+        }
+        .Domain { host, port } => {
+            tx.push_byte(SOCKS_ATYP_DOMAIN)
+            tx.push_byte(host.len().to_u8())
+            tx.push_str(host)
+            tx.push_u16_be(port)
+        }
+    }
+}
+
+/// Consumes proxy reply bytes from `rx` and appends the next client flight (if any) to `tx`.
+/// Bytes past the end of any reply fail with `ProxyError.TrailingBytes`: SOCKS5 steps are strictly
+/// lockstep (RFC 1928 §3/§6, RFC 1929 §2), HTTP CONNECT 2xx carries no body (RFC 9110 §9.3.6),
+/// and a TLS server cannot legitimately speak before our ClientHello (RFC 8446 §2).
+pub fn ProxyTunnel.advance(
+    mut t: ProxyTunnel, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes,
+) -> TunnelStatus fails { ProxyError } {
+    if t.dead || t.phase is .Open { fail .Closed }
+    try {
+        match t.phase {
+            .HttpReply => advance_http(mut t, mut rx)?
+            .SocksMethod => advance_socks_method(mut t, mut rx, mut tx)?
+            .SocksAuth => advance_socks_auth(mut t, mut rx, mut tx)?
+            .SocksConnect => advance_socks_connect(mut t, mut rx)?
+            .Open => fail .Closed
+        }
+    } catch {
+        error => {
+            t.dead = true
+            fail error
+        }
+    }
+}
+
+priv fn advance_http(mut t: ProxyTunnel, mut rx: std.bytes.Bytes) -> TunnelStatus fails { ProxyError } {
+    let cap = std.num.min(rx.len(), CONNECT_HEAD_MAX)
+    let end = try {
+        http.scan_head(rx.view_range(0, cap), mut t.last_scan)?
+    } catch {
+        std.NotFound {} => {
+            if rx.len() >= CONNECT_HEAD_MAX { fail .HeadTooLarge }
+            return .Handshaking
+        }
+    }
+    // RFC 9110 §9.3.6: a 2xx CONNECT reply has no body; `head_only = true` ignores framing headers.
+    let head = try {
+        http.parse_reply_head(rx.view_range(0, end), true)?
+    } catch {
+        http.BadReply { .. } => fail .BadReply
+    }
+    rx.consume(end)
+    if head.status < 200 || head.status >= 300 { fail .Refused { status: head.status } }
+    // RFC 9110 §9.3.6 + RFC 8446 §2: no body on 2xx, and no TLS bytes before ClientHello.
+    if !rx.is_empty() { fail .TrailingBytes }
+    t.phase = .Open
+    .Open
+}
+
+priv fn advance_socks_method(mut t: ProxyTunnel, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> TunnelStatus fails { ProxyError } {
+    if rx.len() < 2 { return .Handshaking }
+    let view = rx.view_of()
+    let ver = view[0]
+    let method = view[1]
+    rx.consume(2)
+    if ver != SOCKS_VER { fail .BadReply }
+    if method == SOCKS_METHOD_REJECT { fail .AuthMethodRejected }
+    if method == SOCKS_METHOD_NONE {
+        if !rx.is_empty() { fail .TrailingBytes }
+        write_socks_connect(t.target, mut tx)
+        t.phase = .SocksConnect
+        return .Handshaking
+    }
+    if method == SOCKS_METHOD_USERPASS {
+        let .Some(creds) = t.auth else { fail .BadReply }
+        if !rx.is_empty() { fail .TrailingBytes }
+        // RFC 1929 §2: VER(1) ULEN UNAME PLEN PASSWD.
+        tx.push_byte(SOCKS_AUTH_VER)
+        tx.push_byte(creds.user.len().to_u8())
+        tx.push_str(creds.user)
+        tx.push_byte(creds.pass.len().to_u8())
+        tx.push_str(creds.pass)
+        t.phase = .SocksAuth
+        return .Handshaking
+    }
+    fail .BadReply
+}
+
+priv fn advance_socks_auth(mut t: ProxyTunnel, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> TunnelStatus fails { ProxyError } {
+    if rx.len() < 2 { return .Handshaking }
+    let view = rx.view_of()
+    let ver = view[0]
+    let status = view[1]
+    rx.consume(2)
+    if ver != SOCKS_AUTH_VER { fail .BadReply }
+    if status != 0 { fail .AuthFailed }
+    if !rx.is_empty() { fail .TrailingBytes }
+    write_socks_connect(t.target, mut tx)
+    t.phase = .SocksConnect
+    .Handshaking
+}
+
+priv fn advance_socks_connect(mut t: ProxyTunnel, mut rx: std.bytes.Bytes) -> TunnelStatus fails { ProxyError } {
+    if rx.len() < 4 { return .Handshaking }
+    let view = rx.view_of()
+    let ver = view[0]
+    let rep = view[1]
+    let rsv = view[2]
+    let atyp = view[3]
+    if ver != SOCKS_VER || rsv != 0 { fail .BadReply }
+    let total: u64 = match atyp {
+        1 => 10
+        4 => 22
+        3 => {
+            if rx.len() < 5 { return .Handshaking }
+            7 + view[4].to_u64()
+        }
+        _ => fail .BadReply
+    }
+    if rx.len() < total { return .Handshaking }
+    rx.consume(total)
+    if rep != 0 { fail .SocksReply { reply: socks_reply_of(rep) } }
+    // RFC 1928 §6 + RFC 8446 §2: relay begins immediately, and TLS client speaks first.
+    if !rx.is_empty() { fail .TrailingBytes }
+    t.phase = .Open
+    .Open
+}
+
+/// Resolves `host` locally only for `socks5://` (or IP literals), dials the proxy, and completes
+/// tunnel negotiation, all before `deadline`. For `socks5://`, falls back across all resolved
+/// target addresses (e.g. IPv6 then IPv4) when the proxy reports an address-level connect failure.
+/// Closes the socket on any error.
+priv fn dial_via_proxy(
+    proxy: Proxy, host: str, port: u16, user_agent: str, deadline: u64,
+) -> (std.os.Fd, std.sys.Poller) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    let _ = left_until(deadline)?
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    let ip_lit: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(bare)
+    let targets: Vec<TunnelTarget> = match ip_lit {
+        .Some(.V4(ip)) => [.V4 { ip, port }]
+        .Some(.V6(ip)) => [.V6 { ip, port }]
+        .None => match proxy.kind {
+            .Socks5 => {
+                let names = try { std.sys.Dns.resolve(bare)? } catch { error => fail .Dns { error } }
+                let addrs = std.sys.SocketAddr.from_dns(names, port) ?? fail .Dns { error: .NotFound { host: bare } }
+                if addrs.is_empty() { fail .Dns { error: .NotFound { host: bare } } }
+                let list: Vec<TunnelTarget> = []
+                for a in addrs {
+                    list.push(match a.ip() {
+                        .V4(ip) => .V4 { ip, port }
+                        .V6(ip) => .V6 { ip, port }
+                    })
+                }
+                list
+            }
+            .Http | .Socks5h => [.Domain { host: bare, port }]
+        }
+    }
+    let last: ConnError = .Proxy { error: .BadTarget }
+    for i in 0u64..targets.len() {
+        try {
+            return open_tunnel(proxy, targets[i], user_agent, deadline)?
+        } catch {
+            ConnError.Proxy { error: ProxyError.SocksReply { reply } } if i + 1 < targets.len() && reply_retryable(reply) => {
+                last = .Proxy { error: .SocksReply { reply } }
+            }
+            error => fail error
+        }
+    }
+    fail last
+}
+
+priv fn reply_retryable(r: SocksReply) -> bool {
+    r is .NetworkUnreachable | .HostUnreachable | .ConnectionRefused | .TtlExpired | .AddressTypeNotSupported
+}
+
+priv fn open_tunnel(
+    proxy: Proxy, target: TunnelTarget, user_agent: str, deadline: u64,
+) -> (std.os.Fd, std.sys.Poller) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
+    let tx = std.bytes.Bytes.new()
+    let tunnel = try { ProxyTunnel.start(proxy, target, user_agent, mut tx)? } catch { error => fail .Proxy { error } }
+    let fd = dial(proxy.host, proxy.port, deadline)?
+    let poller = try { watch(fd)? } catch {
+        error => {
+            std.sys.Net.close(move fd) ?? ()
+            fail .Io { error }
+        }
+    }
+    let rx = std.bytes.Bytes.new()
+    try {
+        flush_fd(fd, mut poller, mut tx, deadline)?
+        loop {
+            fill_fd(fd, mut poller, mut rx, deadline)?
+            let status = try { tunnel.advance(mut rx, mut tx)? } catch { error => fail .Proxy { error } }
+            flush_fd(fd, mut poller, mut tx, deadline)?
+            if status is .Open { break }
+        }
+    } catch {
+        error => {
+            std.sys.Poll.close(mut poller) ?? ()
+            std.sys.Net.close(move fd) ?? ()
+            fail error
+        }
+    }
+    (fd, poller)
+}

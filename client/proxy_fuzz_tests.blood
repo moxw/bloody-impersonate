@@ -1,0 +1,286 @@
+/// Structure-aware fuzz and property tests for Proxy.parse and ProxyTunnel (HTTP CONNECT and SOCKS5).
+/// Tests: client/proxy.blood.
+namespace bloody_impersonate
+
+/// Feeds `bytes` into `t` split at random byte boundaries; verifies failed/open tunnels stay Closed.
+priv fn fuzz_feed_cuts(mut t: ProxyTunnel, bytes: [u8], mut s: u64, mut tx: std.bytes.Bytes) -> Result<TunnelStatus, ProxyError> {
+    let rx = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let last: TunnelStatus = .Handshaking
+    while at < bytes.len {
+        let left = bytes.len - at
+        let step = 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 31)
+        rx.push_bytes(bytes[at..at + step])
+        at += step
+        let res = try t.advance(mut rx, mut tx)
+        match res {
+            .Ok(st) => {
+                last = st
+                if st is .Open {
+                    // Once Open, any further advance must fail Closed.
+                    assert (try t.advance(mut rx, mut tx)) == .Err(ProxyError.Closed)
+                    return .Ok(.Open)
+                }
+            }
+            .Err(e) => {
+                // Once failed, tunnel must stay permanently Closed.
+                assert (try t.advance(mut rx, mut tx)) == .Err(ProxyError.Closed)
+                return .Err(e)
+            }
+        }
+    }
+    .Ok(last)
+}
+
+test "Proxy.parse never traps on mutated or random URLs and Show never leaks credentials" (seed: u64) {
+    let s = seed ^ 0x4be98134a5976fd3
+    if s == 0 { s = 1 }
+    let bases: Vec<str> = [
+        "http://user:S3CR3T_TOK@proxy.example.com:8080/"
+        "socks5://alice:S3CR3T_TOK@127.0.0.1:1080"
+        "socks5h://bob%20x:S3CR3T_TOK@[::1]:9050"
+        "http://[::1]:3128"
+    ]
+    for base in bases {
+        let p = Proxy.parse(base)?
+        assert p.port > 0 && !std.text.show(p).contains("S3CR3T_TOK")
+    }
+    for _ in 0u64..80 {
+        let base = bases[fuzz_prng(mut s) % bases.len()]
+        let raw = fuzz_mutate_bytes(base, mut s)
+        // Only valid UTF-8 can be passed as `str`; force ASCII when mutation broke UTF-8.
+        let text: str = match (try std.text.from_utf8_slice(raw)) {
+            .Ok(ok) => ok
+            .Err(_) => {
+                let ascii: Vec<u8> = [(b & 0x7f) for b in raw]
+                std.text.from_utf8(ascii) ?? ""
+            }
+        }
+        if (try Proxy.parse(text)) is .Ok(p) {
+            assert p.port > 0
+            let shown = std.text.show(p)
+            assert !shown.contains("S3CR3T_TOK")
+            if p.auth is .Some(creds) {
+                if creds.pass.len() >= 4 && !p.host.contains(creds.pass) {
+                    assert !shown.contains(creds.pass)
+                }
+            }
+        }
+    }
+    assert true
+}
+
+test "HTTP CONNECT handles arbitrary byte cuts, rejects hostile/mutated and oversized replies, and stays Closed" (seed: u64) {
+    let s = seed ^ 0x517cc1b727220a95
+    if s == 0 { s = 1 }
+    let proxy = Proxy.parse("http://al:pw@127.0.0.1:8080")?
+    let target = TunnelTarget.Domain { host: "example.com", port: 443 }
+
+    let bases: Vec<str> = [
+        "HTTP/1.1 200 Connection Established\r\n\r\n"
+        "HTTP/1.0 200 OK\r\nProxy-Agent: test\r\n\r\n"
+        "HTTP/1.1 204 No Content\r\nVia: 1.1 p\r\n\r\n"
+        "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"x\"\r\n\r\n"
+        "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
+        "HTTP/1.1 100 Continue\r\n\r\n"
+    ]
+
+    // 1. Cut equivalence: whole vs random byte cuts on valid and hostile CONNECT replies.
+    for base in bases {
+        let tx_whole = std.bytes.Bytes.new()
+        let t_whole = ProxyTunnel.start(proxy, target, "ua", mut tx_whole)?
+        let rx_whole = std.bytes.Bytes.new()
+        rx_whole.push_str(base)
+        let want = try t_whole.advance(mut rx_whole, mut tx_whole)
+        assert (try t_whole.advance(mut rx_whole, mut tx_whole)) == .Err(ProxyError.Closed)
+
+        let tx_cut = std.bytes.Bytes.new()
+        let t_cut = ProxyTunnel.start(proxy, target, "ua", mut tx_cut)?
+        let got = fuzz_feed_cuts(mut t_cut, base, mut s, mut tx_cut)
+        assert got == want
+    }
+
+    // 2. Hostile mutated and random CONNECT answers cut at random byte boundaries.
+    for _ in 0u64..60 {
+        let base = bases[fuzz_prng(mut s) % bases.len()]
+        let mutated = fuzz_mutate_bytes(base, mut s)
+        let tx = std.bytes.Bytes.new()
+        let t = ProxyTunnel.start(proxy, target, "ua", mut tx)?
+        let _ = fuzz_feed_cuts(mut t, mutated, mut s, mut tx)
+    }
+
+    // 3. Oversized CONNECT replies: exact CONNECT_HEAD_MAX succeeds, CONNECT_HEAD_MAX + 1 and huge floods fail HeadTooLarge.
+    let prefix = "HTTP/1.1 200 OK\r\nX-Pad: "
+    let suffix = "\r\n\r\n"
+    let exact_pad = CONNECT_HEAD_MAX - prefix.len() - suffix.len()
+    let exact = std.bytes.Bytes.with_capacity(CONNECT_HEAD_MAX)
+    exact.push_str(prefix)
+    for _ in 0..exact_pad { exact.push_byte('a') }
+    exact.push_str(suffix)
+    assert exact.len() == CONNECT_HEAD_MAX
+    {
+        let tx = std.bytes.Bytes.new()
+        let t = ProxyTunnel.start(proxy, target, "ua", mut tx)?
+        // Feed exact-size head in random cuts: must open cleanly.
+        let res = fuzz_feed_cuts(mut t, exact, mut s, mut tx)
+        assert res == .Ok(.Open)
+    }
+    // 1 byte over CONNECT_HEAD_MAX (both whole and chunked) must fail HeadTooLarge.
+    let over1 = std.bytes.Bytes.with_capacity(CONNECT_HEAD_MAX + 1)
+    over1.push_str(prefix)
+    for _ in 0..(exact_pad + 1) { over1.push_byte('a') }
+    over1.push_str(suffix)
+    {
+        let tx = std.bytes.Bytes.new()
+        let t = ProxyTunnel.start(proxy, target, "ua", mut tx)?
+        let rx = std.bytes.Bytes.new()
+        let at: u64 = 0
+        let err: Option<ProxyError> = .None
+        while at < over1.len() {
+            let left = over1.len() - at
+            let step = 1 + fuzz_prng(mut s) % std.num.min<u64>(left, 1024)
+            rx.push_bytes(over1.view_range(at, at + step))
+            at += step
+            match (try t.advance(mut rx, mut tx)) {
+                .Ok(.Handshaking) => ()
+                .Ok(.Open) => { assert false; break }
+                .Err(e) => { err = .Some(e); break }
+            }
+        }
+        assert err == .Some(.HeadTooLarge)
+        assert (try t.advance(mut rx, mut tx)) == .Err(ProxyError.Closed)
+    }
+    // Endless non-terminated header flood must fail HeadTooLarge before reading unbounded bytes.
+    {
+        let tx = std.bytes.Bytes.new()
+        let t = ProxyTunnel.start(proxy, target, "ua", mut tx)?
+        let rx = std.bytes.Bytes.new()
+        let fed: u64 = 0
+        let err: Option<ProxyError> = .None
+        while fed < 65536 {
+            let chunk_len = 1 + fuzz_prng(mut s) % 512
+            for _ in 0..chunk_len { rx.push_byte('x') }
+            fed += chunk_len
+            match (try t.advance(mut rx, mut tx)) {
+                .Ok(.Handshaking) => ()
+                .Ok(.Open) => { assert false; break }
+                .Err(e) => { err = .Some(e); break }
+            }
+        }
+        assert err == .Some(.HeadTooLarge)
+        assert fed <= CONNECT_HEAD_MAX + 512
+        assert (try t.advance(mut rx, mut tx)) == .Err(ProxyError.Closed)
+    }
+    // 200 OK followed by trailing bytes (including > CONNECT_HEAD_MAX) must fail TrailingBytes.
+    {
+        let tx = std.bytes.Bytes.new()
+        let t = ProxyTunnel.start(proxy, target, "ua", mut tx)?
+        let rx = std.bytes.Bytes.new()
+        rx.push_str("HTTP/1.1 200 OK\r\n\r\n")
+        let extra = 1 + fuzz_prng(mut s) % 20000
+        for _ in 0..extra { rx.push_byte(0x16) }
+        assert (try t.advance(mut rx, mut tx)) == .Err(ProxyError.TrailingBytes)
+        assert (try t.advance(mut rx, mut tx)) == .Err(ProxyError.Closed)
+    }
+}
+
+test "SOCKS5 handles arbitrary byte cuts, rejects hostile/oversized replies at every phase, and stays Closed" (seed: u64) {
+    let s = seed ^ 0x9e3779b97f4a7c15
+    if s == 0 { s = 1 }
+    let p_noauth = Proxy.parse("socks5://127.0.0.1:1080")?
+    let p_auth = Proxy.parse("socks5h://user:pass@127.0.0.1:1080")?
+    let v4_target = TunnelTarget.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 443 }
+    let dom_target = TunnelTarget.Domain { host: "example.com", port: 443 }
+
+    // 1. Valid multi-step SOCKS5 handshakes with all BND.ATYP shapes (including 0-byte and 255-byte BND domain)
+    //    cut at random byte boundaries must always open cleanly and then stay Closed.
+    for _ in 0u64..12 {
+        let with_auth = fuzz_prng(mut s) % 2 == 1
+        let use_auth_method = with_auth && (fuzz_prng(mut s) % 2 == 1)
+        let tx = std.bytes.Bytes.new()
+        let t = if with_auth {
+            ProxyTunnel.start(p_auth, dom_target, "", mut tx)?
+        } else {
+            ProxyTunnel.start(p_noauth, v4_target, "", mut tx)?
+        }
+        tx.clear()
+        let mreply: [u8; 2] = [5, if use_auth_method { 2u8 } else { 0u8 }]
+        assert fuzz_feed_cuts(mut t, mreply, mut s, mut tx) == .Ok(.Handshaking)
+        if use_auth_method {
+            tx.clear()
+            assert fuzz_feed_cuts(mut t, b"\x01\x00", mut s, mut tx) == .Ok(.Handshaking)
+        }
+        tx.clear()
+        let creply = std.bytes.Bytes.new()
+        let atyp_pick = fuzz_prng(mut s) % 4
+        if atyp_pick == 0 {
+            creply.push_bytes(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x01\xbb")
+        } else if atyp_pick == 1 {
+            creply.push_bytes(b"\x05\x00\x00\x04")
+            for _ in 0u64..18 { creply.push_byte(0) }
+        } else {
+            let dlen: u64 = if atyp_pick == 2 { 0 } else if fuzz_prng(mut s) % 3 == 0 { 255 } else { 1 + fuzz_prng(mut s) % 255 }
+            creply.push_bytes([5u8, 0, 0, 3, dlen.to_u8()])
+            for _ in 0..dlen { creply.push_byte('a') }
+            creply.push_u16_be(443)
+        }
+        assert fuzz_feed_cuts(mut t, creply, mut s, mut tx) == .Ok(.Open)
+    }
+
+    // 2. Hostile / mutated replies at each of the 3 SOCKS5 phases cut at arbitrary bytes.
+    let sample_conn_v4: Vec<u8> = [5, 0, 0, 1, 127, 0, 0, 1, 1, 187]
+    let sample_conn_dom: Vec<u8> = [5, 0, 0, 3, 5, 'a', '.', 'c', 'o', 'm', 1, 187]
+    for _ in 0u64..60 {
+        let phase = fuzz_prng(mut s) % 3
+        let with_auth = phase == 1 || (fuzz_prng(mut s) % 2 == 1)
+        let tx = std.bytes.Bytes.new()
+        let t = if with_auth {
+            ProxyTunnel.start(p_auth, dom_target, "", mut tx)?
+        } else {
+            ProxyTunnel.start(p_noauth, v4_target, "", mut tx)?
+        }
+        if phase == 0 {
+            // Hostile method selection reply (mutated, random, or oversized).
+            let raw = if fuzz_prng(mut s) % 4 == 0 {
+                // Oversized reply starting with valid 2 bytes + trailing flood.
+                let big = std.bytes.Bytes.with_capacity(4096)
+                big.push_bytes([5u8, if with_auth { 2u8 } else { 0u8 }])
+                for _ in 0u64..(1 + fuzz_prng(mut s) % 4094) { big.push_byte(0xaa) }
+                big.into_vec()
+            } else {
+                fuzz_mutate_bytes(b"\x05\x00", mut s)
+            }
+            let _ = fuzz_feed_cuts(mut t, raw, mut s, mut tx)
+        } else if phase == 1 {
+            // Advance to SocksAuth, then feed hostile/oversized auth reply.
+            let rx0 = std.bytes.Bytes.new()
+            rx0.push_bytes(b"\x05\x02")
+            assert (try t.advance(mut rx0, mut tx)) == .Ok(.Handshaking)
+            let raw = if fuzz_prng(mut s) % 4 == 0 {
+                let big = std.bytes.Bytes.with_capacity(4096)
+                big.push_bytes(b"\x01\x00")
+                for _ in 0u64..(1 + fuzz_prng(mut s) % 4094) { big.push_byte(0xbb) }
+                big.into_vec()
+            } else {
+                fuzz_mutate_bytes(b"\x01\x00", mut s)
+            }
+            let _ = fuzz_feed_cuts(mut t, raw, mut s, mut tx)
+        } else {
+            // Advance to SocksConnect, then feed hostile/mutated/oversized connect reply.
+            let rx0 = std.bytes.Bytes.new()
+            rx0.push_bytes(b"\x05\x00")
+            assert (try t.advance(mut rx0, mut tx)) == .Ok(.Handshaking)
+            let raw = if fuzz_prng(mut s) % 4 == 0 {
+                // Oversized connect reply (valid frame + 1..4096 trailing bytes -> must fail TrailingBytes).
+                let big = std.bytes.Bytes.with_capacity(4200)
+                big.push_bytes(sample_conn_v4)
+                for _ in 0u64..(1 + fuzz_prng(mut s) % 4096) { big.push_byte(0xcc) }
+                big.into_vec()
+            } else {
+                let base: view Vec<u8> = if fuzz_prng(mut s) % 2 == 0 { sample_conn_v4 } else { sample_conn_dom }
+                fuzz_mutate_bytes(base.view_of(), mut s)
+            }
+            let _ = fuzz_feed_cuts(mut t, raw, mut s, mut tx)
+        }
+    }
+}

@@ -1,0 +1,14 @@
+/// `bloody_impersonate`: a TLS and HTTP/2 client in pure Blood that looks like a real browser on the
+/// wire. See DESIGN.md.
+///
+/// Blood's cryptography and TLS are early pre-alpha and unaudited, and so is this package.
+Package {
+    name: "bloody_impersonate"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "brotli", source: .Blood }
+        // The cookie jar, the URL reader and the HTTP/1.1 parser. The caps are its own dependencies'.
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

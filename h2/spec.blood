@@ -1,0 +1,220 @@
+/// How a browser opens an HTTP/2 connection (RFC 9113), as data, and a reader that works the same
+/// facts out of the bytes a client sent: Akamai's fingerprint.
+/// Tests: h2/spec_tests.blood.
+namespace bloody_impersonate
+
+priv const H2_PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+priv const FRAME_DATA: u8 = 0
+priv const FRAME_HEADERS: u8 = 1
+priv const FRAME_PRIORITY: u8 = 2
+priv const FRAME_RST_STREAM: u8 = 3
+priv const FRAME_SETTINGS: u8 = 4
+priv const FRAME_PUSH_PROMISE: u8 = 5
+priv const FRAME_PING: u8 = 6
+priv const FRAME_GOAWAY: u8 = 7
+priv const FRAME_WINDOW_UPDATE: u8 = 8
+priv const FRAME_CONTINUATION: u8 = 9
+
+/// On DATA and HEADERS; on SETTINGS and PING the same bit means ACK.
+priv const FLAG_END_STREAM: u8 = 1
+priv const FLAG_ACK: u8 = 1
+priv const FLAG_END_HEADERS: u8 = 4
+priv const FLAG_PADDED: u8 = 8
+priv const FLAG_PRIORITY: u8 = 32
+
+priv const FRAME_HEADER_LEN: u64 = 9
+
+pub const SETTINGS_HEADER_TABLE_SIZE: u16 = 1
+pub const SETTINGS_ENABLE_PUSH: u16 = 2
+pub const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 3
+pub const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 4
+pub const SETTINGS_MAX_FRAME_SIZE: u16 = 5
+pub const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 6
+/// Extended CONNECT for WebSockets over HTTP/2 (RFC 8441 §3), sent by Safari 18.0.
+pub const SETTINGS_ENABLE_CONNECT_PROTOCOL: u16 = 8
+/// Safari's: no RFC 7540 priorities (RFC 9218 §2.1).
+pub const SETTINGS_NO_RFC7540_PRIORITIES: u16 = 9
+
+@derive(Copy, Eq, Show)
+pub struct Setting { pub id: u16, pub value: u32 }
+
+/// The priority fields of a HEADERS frame. `weight` is 1 to 256.
+@derive(Copy, Eq, Show)
+pub struct StreamPriority { pub depends_on: u32, pub exclusive: bool, pub weight: u16 }
+
+/// A browser's HTTP/2 connection before a request fills it in.
+pub struct H2Spec {
+    /// In wire order.
+    pub settings: Vec<Setting>
+    /// What the first WINDOW_UPDATE adds to the connection's 65535 bytes.
+    pub window_update: u32
+    /// The order of the pseudo-headers, by initial: `masp` is method, authority, scheme, path.
+    pub pseudo_order: str
+    /// The priority of a page load, and that of a script's `fetch`.
+    pub priority: Option<StreamPriority>
+    pub fetch_priority: Option<StreamPriority>
+    pub first_stream: u32 = 1
+    /// What a WINDOW_UPDATE after each request's HEADERS adds to its stream, when one is sent.
+    pub stream_window_update: u32 = 0
+    /// Receive window divisor for WINDOW_UPDATE thresholds: 2 (half) in Chromium, 3 (third) in Firefox.
+    pub window_update_divisor: u64 = 2
+    /// Largest DATA frame payload sent on uploads: 16375 in Chromium (9+16375=16384B TLS record),
+    /// 16000 in Firefox.
+    pub max_data_frame: u64 = 16384
+    /// Firefox sends GOAWAY(last_stream=0, NO_ERROR) before TLS close_notify on connection close.
+    pub goaway_on_close: bool = false
+    pub hpack: HpackStyle
+}
+
+priv fn push_frame_header(mut out: std.bytes.Bytes, len: u64, kind: u8, flags: u8, stream: u32) requires len < 0x1000000 {
+    out.push_u24_be(len.to_u32())
+    out.push_byte(kind)
+    out.push_byte(flags)
+    out.push_u32_be(stream)
+}
+
+priv fn push_window_update(mut out: std.bytes.Bytes, stream: u32, increment: u32) {
+    push_frame_header(mut out, 4, FRAME_WINDOW_UPDATE, 0, stream)
+    out.push_u32_be(increment)
+}
+
+/// Appends the preface, SETTINGS and WINDOW_UPDATE.
+priv fn push_opening(spec: H2Spec, mut out: std.bytes.Bytes) {
+    out.push_str(H2_PREFACE)
+    push_frame_header(mut out, 6 * spec.settings.len(), FRAME_SETTINGS, 0, 0)
+    for s in spec.settings {
+        out.push_u16_be(s.id)
+        out.push_u32_be(s.value)
+    }
+    if spec.window_update > 0 { push_window_update(mut out, 0, spec.window_update) }
+}
+
+/// The value this client announced for a setting.
+priv fn spec_setting(spec: H2Spec, id: u16, otherwise: u32) -> u32 {
+    for s in spec.settings { if s.id == id { return s.value } }
+    otherwise
+}
+
+/// What a client's first bytes on an HTTP/2 connection show.
+pub struct H2Opening {
+    pub settings: Vec<Setting>
+    /// The first WINDOW_UPDATE of the connection, else 0.
+    pub window_update: u32
+    /// PRIORITY frames before the first request.
+    pub priorities: Vec<(u32, StreamPriority)>
+    pub first_stream: u32
+    /// The priority fields of the first HEADERS.
+    pub priority: Option<StreamPriority>
+    /// The first request's fields, in order.
+    pub headers: Vec<Header>
+}
+
+/// The bytes are not an HTTP/2 client's opening with one whole request, and where they stop being so.
+@derive(Copy, Eq, Show)
+pub struct BadOpening { pub at: u64 }
+
+/// Reads a client's bytes from the preface through its first request.
+pub fn H2Opening.parse(src: [u8]) -> H2Opening fails { BadOpening } {
+    let at = H2_PREFACE.len()
+    if src.len < at || !std.bytes.eq(src[0..at], H2_PREFACE) { fail BadOpening { at: 0 } }
+    let out = H2Opening { settings: [], window_update: 0, priorities: [], first_stream: 0, priority: .None, headers: [] }
+    let saw_settings = false
+    loop {
+        if at + FRAME_HEADER_LEN > src.len { fail BadOpening { at } }
+        let len = std.bytes.load_u24_be(src, at).to_u64()
+        let (kind, flags): (u8, u8) = (src[at + 3], src[at + 4])
+        // RFC 9113 §4.1: the reserved high bit is ignored on receipt.
+        let stream = std.bytes.load_u32_be(src, at + 5) & 0x7fffffff
+        let body = at + FRAME_HEADER_LEN
+        let end = body + len
+        if end > src.len { fail BadOpening { at } }
+        // RFC 9113 §3.4: the client preface is followed by a SETTINGS frame.
+        if !saw_settings {
+            if kind != FRAME_SETTINGS || flags & FLAG_ACK != 0 { fail BadOpening { at } }
+            saw_settings = true
+        }
+        if kind == FRAME_SETTINGS {
+            if stream != 0 { fail BadOpening { at } }
+            if flags & FLAG_ACK != 0 {
+                if len != 0 { fail BadOpening { at } }
+            } else {
+                if len % 6 != 0 { fail BadOpening { at } }
+                for i in 0..len / 6 {
+                    out.settings.push(Setting { id: std.bytes.load_u16_be(src, body + 6 * i), value: std.bytes.load_u32_be(src, body + 6 * i + 2) })
+                }
+            }
+        } else if kind == FRAME_WINDOW_UPDATE {
+            if len != 4 { fail BadOpening { at } }
+            let inc = std.bytes.load_u32_be(src, body) & 0x7fffffff
+            if inc == 0 { fail BadOpening { at } }
+            if stream == 0 && out.window_update == 0 { out.window_update = inc }
+        } else if kind == FRAME_PRIORITY {
+            if stream == 0 || len != 5 { fail BadOpening { at } }
+            out.priorities.push((stream, load_priority(src, body)))
+        } else if kind == FRAME_HEADERS {
+            if stream == 0 || stream % 2 == 0 { fail BadOpening { at } }
+            let start = body
+            // No browser pads, and none has a first request too long for one frame.
+            if flags & FLAG_PADDED != 0 || flags & FLAG_END_HEADERS == 0 { fail BadOpening { at } }
+            if flags & FLAG_PRIORITY != 0 {
+                if len < 5 { fail BadOpening { at } }
+                out.priority = .Some(load_priority(src, body))
+                start += 5
+            }
+            out.first_stream = stream
+            out.headers = read_fields(mut hpack_decoder(HPACK_TABLE_START), src[start..end]) ?? fail BadOpening { at }
+            return out
+        }
+        at = end
+    }
+}
+
+priv fn load_priority(src: [u8], at: u64) -> StreamPriority requires at + 5 <= src.len {
+    let dep = std.bytes.load_u32_be(src, at)
+    StreamPriority { depends_on: dep & 0x7fffffff, exclusive: dep >> 31 == 1, weight: src[at + 4].to_u16() + 1 }
+}
+
+/// Decodes a field block. A value that is not UTF-8 is read as Latin-1, HTTP's old charset.
+priv fn read_fields(mut d: HpackDecoder, block: [u8]) -> Vec<Header> fails { BadFields } {
+    hpack_read_headers(mut d, block)?
+}
+
+priv fn octets_to_str(src: [u8]) -> str {
+    std.text.from_utf8_slice(src) ?? {
+        let out: str = ""
+        for b in src { std.text.push_scalar(mut out, b.to_u32()) }
+        out
+    }
+}
+
+/// Akamai's fingerprint: settings, window update, PRIORITY frames and pseudo-header order.
+pub fn H2Opening.akamai_text(o: H2Opening) -> str {
+    let settings = std.text.join(["${s.id}:${s.value}" for s in o.settings], ";")
+    let priorities = std.text.join(["$id:${if p.exclusive { "1" } else { "0" }}:${p.depends_on}:${p.weight}" for (id, p) in o.priorities], ",")
+    let known: Vec<str> = [":method", ":authority", ":scheme", ":path"]
+    let order = std.text.join([h.name[1..2].clone() for h in o.headers if known.contains(h.name)], ",")
+    "$settings|${o.window_update}|${if o.priorities.is_empty() { "0" } else { priorities }}|$order"
+}
+
+/// The MD5 of `akamai_text`, in hex.
+pub fn H2Opening.akamai(o: H2Opening) -> str { std.enc.hex_str(std.crypto.md5(o.akamai_text())) }
+
+/// A request's fields: the pseudo-headers in the order `order` spells, then `headers`.
+priv fn request_fields(order: str, method: str, authority: str, path: str, move headers: Vec<Header>) -> Vec<Header> {
+    let out: Vec<Header> = Vec.with_capacity<Header>(order.len() + headers.len())
+    let initials: [u8] = order
+    for c in initials {
+        if c == 'm' {
+            out.push(Header { name: ":method", value: method.clone() })
+        } else if c == 'a' {
+            out.push(Header { name: ":authority", value: authority.clone() })
+        } else if c == 's' {
+            out.push(Header { name: ":scheme", value: "https" })
+        } else if c == 'p' {
+            out.push(Header { name: ":path", value: path.clone() })
+        }
+    }
+    out.append_move(move headers)
+    out
+}

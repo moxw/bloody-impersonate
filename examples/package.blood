@@ -1,0 +1,8 @@
+/// Standalone usage examples for `bloody_impersonate`.
+Package {
+    name: "bloody_impersonate.examples"
+    deps: [
+        Dep { name: "bloody_impersonate", source: .Path { path: ".." }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

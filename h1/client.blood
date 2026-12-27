@@ -1,0 +1,266 @@
+/// The client side of an HTTP/1.1 exchange (RFC 9112). Like `H2Client` it does no I/O and carries
+/// one request at a time, using `pkg/http`'s head parser and chunked decoder underneath.
+/// Tests: h1/client_tests.blood.
+namespace bloody_impersonate
+
+/// Most interim 1xx responses skipped before a final head (RFC 9110 §15.2).
+priv const H1_INTERIM_MAX: u8 = 8
+
+/// Why an HTTP/1.1 exchange failed.
+@derive(Copy, Eq, Show)
+pub enum H1Error {
+    /// The reply broke HTTP/1.1 syntax or framing.
+    Malformed
+    /// The connection ended before the reply was whole.
+    Truncated
+    /// The head or body is longer than allowed.
+    TooLarge
+}
+
+/// Appends one HTTP/1.1 request (RFC 9112 §2.1): request line, `headers` in the exact order and
+/// spelling given, blank line, and `body`.
+priv fn push_h1_request(method: str, target: str, headers: Vec<Header>, body: [u8], mut out: std.bytes.Bytes) {
+    out.push_str(method)
+    out.push_str(" ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\n")
+    for h in headers {
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+}
+
+/// One in-flight HTTP/1.1 reply.
+priv struct H1Reply {
+    priv head_only: bool
+    priv max_body: u64
+    priv scan: u64
+    priv interim: u8
+    /// Final status code, or 0 until the final head arrives.
+    priv status: u16
+    priv framing: http.BodyFraming
+    priv headers: Vec<Header>
+    priv body: std.bytes.Bytes
+    /// Total body bytes already handed out (for streaming and buffered modes alike).
+    priv body_len: u64
+    priv decoder: http.ChunkedDecoder
+    /// Wire bytes fed to the chunked decoder, to cap framing overhead.
+    priv chunk_wire: u64
+    priv keep_open: bool
+    priv peer_closed: bool
+    priv done: bool
+}
+
+/// Starts reading one HTTP/1.1 reply. Set `head_only` for `HEAD` requests; a body past `max_body`
+/// bytes fails with `TooLarge`.
+priv fn new_h1_reply(head_only: bool, max_body: u64) -> H1Reply {
+    H1Reply {
+        head_only, max_body, scan: 0, interim: 0, status: 0, framing: .Empty,
+        headers: [], body: std.bytes.Bytes.new(), body_len: 0, decoder: http.ChunkedDecoder.new(),
+        chunk_wire: 0, keep_open: false, peer_closed: false, done: false,
+    }
+}
+
+/// Consumes head bytes from `rx` and returns `(status, headers)` once the final response head
+/// arrives, leaving any body bytes in `rx`. Empty-framed replies are marked `done` immediately.
+priv fn h1_advance_head(mut r: H1Reply, mut rx: std.bytes.Bytes, closed: bool) -> Option<(u16, Vec<Header>)> fails { H1Error } {
+    if r.done { fail .Malformed }
+    if closed { r.peer_closed = true }
+    while r.status == 0 {
+        let cap = http.MAX_REPLY_HEAD + 2
+        let from = r.scan
+        let lim = std.num.min(rx.len(), cap)
+        let found: Option<u64> = try { .Some(http.scan_head(rx.view_range(0, lim), mut r.scan)?) } catch { NotFound { .. } => .None }
+        let .Some(end) = found else {
+            if rx.len() >= cap { fail .TooLarge }
+            if h1_broken_head(rx.view_of(), from) { fail .Malformed }
+            if closed { fail .Truncated }
+            return .None
+        }
+        let head = try { http.parse_reply_head(rx.view_range(0, end), r.head_only)? } catch { http.BadReply { .. } => fail H1Error.Malformed }
+        if head.status == 101 { fail .Malformed }
+        if head.status < 200 {
+            if r.interim >= H1_INTERIM_MAX { fail .Malformed }
+            r.interim += 1
+            rx.consume(head.body_start)
+            r.scan = 0
+            continue
+        }
+        if head.framing is http.BodyFraming.Sized { len } && len > r.max_body { fail .TooLarge }
+        let headers = parse_h1_headers(head.headers)
+        r.keep_open = head.minor == 1 && !(head.framing is http.BodyFraming.UntilClose) && !h1_closes(headers)
+        r.status = head.status
+        r.framing = head.framing
+        rx.consume(head.body_start)
+        r.scan = 0
+        if r.framing is http.BodyFraming.Empty | http.BodyFraming.Sized { len: 0 } { r.done = true }
+        return .Some((r.status, headers))
+    }
+    .None
+}
+
+/// Appends newly decoded body bytes from `rx` into `out` (taking at most `max_take` input/body
+/// bytes when `max_take > 0`) and returns true once the body is complete.
+priv fn h1_advance_body(mut r: H1Reply, mut rx: std.bytes.Bytes, closed: bool, max_take: u64, mut out: std.bytes.Bytes) -> bool fails { H1Error } {
+    if closed { r.peer_closed = true }
+    if r.done { return true }
+    let capped = max_take > 0 && rx.len() > max_take
+    let ready = match r.framing {
+        http.BodyFraming.Empty => true
+        http.BodyFraming.Sized { len } => {
+            if len > r.max_body { fail .TooLarge }
+            let rem = len - r.body_len
+            let take = std.num.min(rem, rx.len())
+            if max_take > 0 && take > max_take { take = max_take }
+            if take > 0 {
+                if r.status == 205 { fail .Malformed }
+                out.push_bytes(rx.view_range(0, take))
+                rx.consume(take)
+                r.body_len += take
+            }
+            r.body_len == len
+        }
+        http.BodyFraming.Chunked => {
+            if !rx.is_empty() {
+                let take_src = if capped { max_take } else { rx.len() }
+                let rem_cap = if r.max_body >= r.body_len { r.max_body - r.body_len } else { 0 }
+                let out_cap = if rem_cap >= std.u64.MAX - out.len() { std.u64.MAX } else { out.len() + rem_cap }
+                let before = out.len()
+                let used: u64 = try {
+                    r.decoder.feed_bounded(rx.view_range(0, take_src), mut out, out_cap)?
+                } catch {
+                    http.BadReply { .. } => fail H1Error.Malformed
+                    http.BodyTooLarge { .. } => fail H1Error.TooLarge
+                }
+                rx.consume(used)
+                r.body_len += out.len() - before
+                if r.status == 205 && r.body_len > 0 { fail .Malformed }
+                if r.max_body < std.u64.MAX {
+                    if used > std.u64.MAX - r.chunk_wire { fail .TooLarge }
+                    r.chunk_wire += used
+                    if r.chunk_wire > r.max_body && r.chunk_wire - r.max_body > http.MAX_REPLY_HEAD { fail .TooLarge }
+                }
+            }
+            r.decoder.is_done()
+        }
+        http.BodyFraming.UntilClose => {
+            let avail = if capped { max_take } else { rx.len() }
+            if avail > r.max_body - r.body_len { fail .TooLarge }
+            if avail > 0 {
+                if r.status == 205 { fail .Malformed }
+                out.push_bytes(rx.view_range(0, avail))
+                rx.consume(avail)
+                r.body_len += avail
+            }
+            closed && rx.is_empty()
+        }
+    }
+    if !ready {
+        if closed && !capped { fail .Truncated }
+        return false
+    }
+    // RFC 9110 §15.3.6: 205 Reset Content must not carry content.
+    if r.status == 205 && r.body_len > 0 { fail .Malformed }
+    r.done = true
+    true
+}
+
+/// Consumes what arrived in `rx` and answers the `Response` once whole. `closed` means the peer
+/// ended the connection in good order (`close_notify`): it finishes only a close-delimited body,
+/// and fails `Truncated` anywhere else before the reply is whole.
+priv fn h1_advance(mut r: H1Reply, mut rx: std.bytes.Bytes, closed: bool) -> Option<Response> fails { H1Error } {
+    if r.done { fail .Malformed }
+    if r.status == 0 {
+        let .Some((_, headers)) = h1_advance_head(mut r, mut rx, closed)? else { return .None }
+        r.headers = headers
+    }
+    let body = std.mem.replace(mut r.body, std.bytes.Bytes.new())
+    let done = try { h1_advance_body(mut r, mut rx, closed, 0, mut body)? } catch {
+        error => {
+            r.body = body
+            fail error
+        }
+    }
+    if !done {
+        r.body = body
+        return .None
+    }
+    let headers = std.mem.replace(mut r.headers, [])
+    .Some(Response { status: r.status, headers, body: std.bytes.Bytes.into_vec(move body) })
+}
+
+priv fn h1_is_done(r: H1Reply) -> bool { r.done }
+
+priv fn h1_set_max_body(mut r: H1Reply, max_body: u64) { r.max_body = max_body }
+
+priv fn h1_peer_closed(r: H1Reply) -> bool { r.peer_closed }
+
+priv fn h1_mark_closed(mut r: H1Reply) { r.peer_closed = true }
+
+/// Whether the connection can carry another request (RFC 9112 §9.3).
+priv fn h1_keeps_open(r: H1Reply, rx: std.bytes.Bytes) -> bool {
+    r.done && r.keep_open && !r.peer_closed && rx.is_empty()
+}
+
+/// Strips leading and trailing HTTP optional whitespace (SP / HTAB, RFC 9110 §5.6.3).
+priv fn trim_ows(s: str) -> str {
+    let lo: u64 = 0
+    let hi = s.len()
+    while lo < hi && http.is_ows(s.byte(lo)) { lo += 1 }
+    while hi > lo && http.is_ows(s.byte(hi - 1)) { hi -= 1 }
+    s[lo..hi].clone()
+}
+
+/// Splits a validated header block (`Name: value\r\n` lines) into lowercase names in wire order.
+priv fn parse_h1_headers(raw: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    let n = raw.len()
+    let at: u64 = 0
+    while at < n {
+        let end = http.line_end_of(raw, at, n)
+        let colon = http.colon_in(raw, at, end)
+        if colon < end {
+            out.push(Header { name: std.text.lower(raw[at..colon]), value: trim_ows(raw[colon + 1..end]) })
+        }
+        if end + 2 > n { break }
+        at = end + 2
+    }
+    out
+}
+
+/// Whether any `Connection` header carries `close` or `upgrade` (RFC 9110 §7.6.1).
+priv fn h1_closes(headers: Vec<Header>) -> bool {
+    for h in headers {
+        if h.name != "connection" { continue }
+        for part in h.value.split(",") {
+            let tok = trim_ows(part)
+            if tok.eq_ignore_ascii_case("close") || tok.eq_ignore_ascii_case("upgrade") { return true }
+        }
+    }
+    false
+}
+
+/// Rejects control bytes and bare CR/LF in an incomplete head without waiting for `MAX_REPLY_HEAD`.
+/// A trailing CR may be the first byte of CRLF.
+priv fn h1_broken_head(rx: [u8], start: u64) -> bool {
+    let n = rx.len()
+    let i = start
+    while i < n {
+        i = http.field_value_end(rx, i, n)
+        if i >= n { return false }
+        let b = rx[i]
+        if b == '\r' {
+            if i + 1 < n && rx[i + 1] != '\n' { return true }
+        } else if b == '\n' {
+            if i == 0 || rx[i - 1] != '\r' { return true }
+        } else {
+            return true
+        }
+        i += 1
+    }
+    false
+}

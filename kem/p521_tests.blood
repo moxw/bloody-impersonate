@@ -1,0 +1,193 @@
+/// Published vectors for NIST P-521 ECDH:
+/// - NIST CAVP CAVS 11.0 `KASValidityTest_ECCStaticUnified_NOKC_ZZOnly_init.fax` ([EE - SHA512],
+///   COUNT 1, 4, 6; also verified with OpenSSL 3.5 `pkeyutl -derive`).
+/// - C2SP Project Wycheproof `ecdh_secp521r1_ecpoint_test.json` (tcId 1, 2, 3, 6, 87, 633, 634, 650).
+namespace bloody_impersonate
+
+priv fn hex_array66(s: str) -> [u8; 66] fails { std.Malformed } {
+    let v = std.enc.hex_decode_vec(s)?
+    let out: [u8; 66] = [0; 66]
+    let _ = std.slice.copy_bytes(mut out, v)
+    out
+}
+
+priv struct P521Cavp {
+    priv priv_hex: str
+    priv pub_hex: str
+    priv peer_hex: str
+    priv shared_hex: str
+}
+
+priv struct P521Wycheproof {
+    priv priv_hex: str
+    priv peer_hex: str
+    priv shared_hex: str
+}
+
+test "NIST CAVP P-521 public key and ECDH shared secret vectors" {
+    let cases: Vec<P521Cavp> = [
+        // COUNT 1
+        P521Cavp {
+            priv_hex: "01a23de55fb7ad153e7e65d21ad10c77fdf2072b2a5aa116aaf1bc31a345420c1fe8eaccbbcdeb07b73ba2fa706c7498e3a4828f348b00af9df1551780e709a7754c"
+            pub_hex: "0400ed7bc3a95ef74dc3a9893a5ec7c9fab723c16dc21b30341c374c25e1334dada7f92d62967f3bca4da70b0a77fa0732dac05a3d19cb04e50b3cd1894549ac1d3c6e01c30d23ea4c140aabfba3753ce40c788010342c15c51d2dd6e9b079194e593ba965ea419ef37746f954027fa1b8159ccd3b54aece67451c7e892d6f6e1fb44c548c"
+            peer_hex: "0401474af758238005238b2fa253c4f9c557de664d64c66d7d88f334555997591ccc242ff3c6d0e34d07fc835aaae024c2bd21f2ba5c0b0a8ac3fdd90e1c479cb8e53800a721b04654204ca19064b37a4abf4247413a6d29e9211a0df9d50975c7d8d4654dc04a478455ea24993f0fef5460f189c4729c15fba385fd85ef42ae7610e39450"
+            shared_hex: "01e8ff7a8c57b017f8b8266adab65fe2c417173566087e15c5fc972071cc560ac93908a806468bc44b8312a8a48464886ca0d767db938447387a348f3f56c6463796"
+        }
+        // COUNT 4
+        P521Cavp {
+            priv_hex: "00c0b19361224245482bbe42110f9aa44f2818b5146710c24b4825a9a3e0a4743fc7983df560bd85d30639bbdb4d7fc0c56a862e0ef349801bef06ed0a9774463e9f"
+            pub_hex: "0400231f2c5c2ad3894b81ad2c8942221d06041f37b8d520e926701b9fb38e32833f9b2b99142d0e54baef33c17b2bd0f23ec3e1b08b9a87f65942384e5863607ba65c005e3b734d4207b51259a1fca526161250176eab1364930d7d06259f43e68202962d9bb818a44bf3bf4a385e634a8d52489c58e2c9234670ae9f30668a2f5553c261"
+            peer_hex: "040070ce983ca6d0a7aa7849bef13e11e3dc1d62e1ddb85b54d4a3c9de5b47a078846f92105304efe4a4e71d7ff91c19a7b4e03fd87c2d8fb70732e274b114a0bf3bd2009f564f73a5c7282556437dc4c2fbdf87d5fcfbaab0feecf1f7a88104f15a7314b083f711bd7b3a2c74b1096fdccdac01e0a35b8fd86d99ba9d64d10e190033c3df"
+            shared_hex: "01186d749c6b2a215c59df35ef6f2f6ed1745a9b2e15fca225e79faa7c5b9af44821d50765b45c3c66e210ec78d4bccb7f8c44c19cf80f5357938df48e320fa1ed88"
+        }
+        // COUNT 6
+        P521Cavp {
+            priv_hex: "01691e6b1200aa58e356abb7d974f7e5469b5269319a93fd17c215bc0f124f4f785e3b0426ceb9227c992ee726f4e0b4fc5835c8ae8aff12c04279056d3f298c2997"
+            pub_hex: "04017a978cb3fe5a0eff157143546ea0afdf1914c37552a74a7b33fcc36b929f19cbe1f7767d9fdb482373476c9d3baa999ee167aaadabf3a156a3809dcecae9f30b8101a8b98c5128c425e947cba18a5ff43ce93e43d7ef45e8d4cc0489e27fd496349064a78aae52bac2d24cb5b854956054a41b3797f323619335d4adde16b096955027"
+            peer_hex: "040128be649be49e3a60c0f451eadb4941a76780159ebf08ab1958ae84d391030b66a51fbed790e92b730403ac36e089ab552a83d9f7b792738466bf4219fd7aa6a3d901560d4079811ef58d6d761640b94d1266b99e5984b1d822f42272a4b70bb34f42b453054c1177bea23d04de8be15897ab97fff77bba3c2edfc938df05f2793e970b"
+            shared_hex: "013ff4e7497acf057a64ce87d26bb946ccf0c6b7ab307a3ffc7060d95e69e771e4d76e9600e6bf4e68833cc7498424cb1ba4330d3d9354a356284d689c876e5a018a"
+        }
+    ]
+    for c in cases {
+        let d = hex_array66(c.priv_hex)?
+        assert p521_scalar_valid(d)
+        let pub_out: [u8; 133] = [0; 133]
+        p521_public_into(d, mut pub_out)
+        std.test.assert_eq("public", std.enc.hex_str(pub_out), c.pub_hex)
+        let peer = std.enc.hex_decode_vec(c.peer_hex)?
+        assert p521_point_valid(peer)
+        let secret: [u8; 66] = [0; 66]
+        p521_shared_into(d, peer, mut secret)?
+        std.test.assert_eq("shared", std.enc.hex_str(secret), c.shared_hex)
+    }
+}
+
+test "Wycheproof secp521r1 valid edge cases" {
+    let cases: Vec<P521Wycheproof> = [
+        // tcId 1: normal case
+        P521Wycheproof {
+            priv_hex: "01939982b529596ce77a94bc6efd03e92c21a849eb4f87b8f619d506efc9bb22e7c61640c90d598f795b64566dc6df43992ae34a1341d458574440a7371f611c7dcd"
+            peer_hex: "040064da3e94733db536a74a0d8a5cb2265a31c54a1da6529a198377fbd38575d9d79769ca2bdf2d4c972642926d444891a652e7f492337251adf1613cf3077999b5ce00e04ad19cf9fd4722b0c824c069f70c3c0e7ebc5288940dfa92422152ae4a4f79183ced375afb54db1409ddf338b85bb6dbfc5950163346bb63a90a70c5aba098f7"
+            shared_hex: "01f1e410f2c6262bce6879a3f46dfb7dd11d30eeee9ab49852102e1892201dd10f27266c2cf7cbccc7f6885099043dad80ff57f0df96acf283fb090de53df95f7d87"
+        }
+        // tcId 3: shared secret has x-coordinate 0 (valid point (0, sqrt(b)), not infinity)
+        P521Wycheproof {
+            priv_hex: "00a2b6442a37f8a3759d2cb91df5eca75af6b89e27baf2f6cbf971dee5058ffa9d8dac805c7bc72f3718489d6a9cb2787af8c93a17ddeb1a19211ab23604d47b7646"
+            peer_hex: "04014c643329691ba27459a40dfe7c4ce17b3ea14d0cd7aa47b01f1315404db51436fbbfe6de0842e0f7e1265f6ff3aca28750677d3370b2fb2a6ef497356f4b95811201051b14178639a09a41465c72d3743436ee1c191ff7388a40140b34d5317de5911ea03cdbb0329fdeb446695a3b92d437271a9f3c318b02dec4d473908158140e97"
+            shared_hex: "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        }
+        // tcId 6: shared secret has x-coordinate p - 1
+        P521Wycheproof {
+            priv_hex: "00a2b6442a37f8a3759d2cb91df5eca75af6b89e27baf2f6cbf971dee5058ffa9d8dac805c7bc72f3718489d6a9cb2787af8c93a17ddeb1a19211ab23604d47b7646"
+            peer_hex: "040131b43002f7e687eec1ecf6a253c2ccc9e48f04d86fccd18fee0d2d22191f1ea539c40d521970b4709dc03986f647e0e8bb3340cf8a3e643a3541035437cf25f01500b27a55ac45f0296f8c9656bcfd52b5cea9f4115c06e4c64319609847d45e92418400e7868672c0d3e6e5e6e004a7190476ed77cfc33ad19a4bd2c615ad9950f374"
+            shared_hex: "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe"
+        }
+        // tcId 87: edge case for Jacobian and projective coordinates (x = 1)
+        P521Wycheproof {
+            priv_hex: "018f3dbe37135cd8c8c04182952f6e6f9bfdbb6af4c98f31ba30abc68d88e1ea980d4edcdb5b19f0610082194137ebb019e7a664b522189a186cbe5a03376c0713fb"
+            peer_hex: "040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000010010e59be93c4f269c0269c79e2afd65d6aeaa9b701eacc194fb3ee03df47849bf550ec636ebee0ddd4a16f1cd9406605af38f584567770e3f272d688c832e843564"
+            shared_hex: "008f61e15e8c8545dcdab188f10ba9111b6345d529d9c5470677342df7ef54c56a1fb9fbe8dea76afbe8f2dd4c3cfb4d5b749d743944c96d74fb47bc4bf601e5dc7e"
+        }
+        // tcId 633: CVE-2017-10176 (scalar near n, point addition edge case)
+        P521Wycheproof {
+            priv_hex: "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e913863f7"
+            peer_hex: "0400c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650"
+            shared_hex: "01bc33425e72a12779eacb2edcc5b63d1281f7e86dbc7bf99a7abd0cfe367de4666d6edbb8525bffe5222f0702c3096dec0884ce572f5a15c423fdf44d01dd99c61d"
+        }
+    ]
+    for c in cases {
+        let d = hex_array66(c.priv_hex)?
+        let peer = std.enc.hex_decode_vec(c.peer_hex)?
+        let secret: [u8; 66] = [0; 66]
+        p521_shared_into(d, peer, mut secret)?
+        std.test.assert_eq("shared", std.enc.hex_str(secret), c.shared_hex)
+    }
+}
+
+test "rejects invalid encodings, infinity, off-curve points, and out-of-range coordinates" {
+    let d = p521_scalar_from_seed(test_seed(42))
+    let good: [u8; 133] = [0; 133]
+    p521_public_into(d, mut good)
+    assert p521_point_valid(good)
+
+    let out: [u8; 66] = [0; 66]
+    // Wycheproof tcId 650: empty
+    assert (try p521_shared_into(d, [], mut out)).is_err()
+    // Point at infinity encoding (SEC 1 0x00)
+    assert (try p521_shared_into(d, b"\x00", mut out)).is_err()
+    // Wycheproof tcId 2: compressed point (0x03 || X) — TLS 1.3 requires uncompressed 0x04
+    let compressed = std.enc.hex_decode_vec("030064da3e94733db536a74a0d8a5cb2265a31c54a1da6529a198377fbd38575d9d79769ca2bdf2d4c972642926d444891a652e7f492337251adf1613cf3077999b5ce")?
+    assert (try p521_shared_into(d, compressed, mut out)).is_err()
+    // Wycheproof tcId 634: (0, 0) not on curve
+    let zeros = Vec.filled<u8>(133, 0)
+    zeros[0] = 0x04
+    assert (try p521_shared_into(d, zeros, mut out)).is_err()
+    // Wrong lengths (132 and 134)
+    assert (try p521_shared_into(d, good[0..132], mut out)).is_err()
+    let too_long = std.slice.to_vec(good)
+    too_long.push(0)
+    assert (try p521_shared_into(d, too_long, mut out)).is_err()
+    // Wrong leading tag (0x02, 0x06, 0x07)
+    for tag in [0x00u8, 0x02u8, 0x03u8, 0x06u8, 0x07u8] {
+        let bad = std.slice.to_vec(good)
+        bad[0] = tag
+        assert (try p521_shared_into(d, bad, mut out)).is_err()
+    }
+    // Perturbed y-coordinate (off curve)
+    let off = std.slice.to_vec(good)
+    off[132] ^= 1
+    assert (try p521_shared_into(d, off, mut out)).is_err()
+    // x == p (all 521 bits set) and x >= 2^521 (high bit set in top byte)
+    let eq_p = std.slice.to_vec(good)
+    eq_p[1] = 0x01
+    for i in 2u64..67 { eq_p[i] = 0xff }
+    assert !p521_point_valid(eq_p)
+    let over_p = std.slice.to_vec(good)
+    over_p[1] = 0x02
+    assert !p521_point_valid(over_p)
+    let y_eq_p = std.slice.to_vec(good)
+    y_eq_p[67] = 0x01
+    for i in 68u64..133 { y_eq_p[i] = 0xff }
+    assert !p521_point_valid(y_eq_p)
+}
+
+test "scalar bounds and group order boundaries" {
+    let zero: [u8; 66] = [0; 66]
+    assert !p521_scalar_valid(zero)
+    let one: [u8; 66] = [0; 66]
+    one[65] = 1
+    assert p521_scalar_valid(one)
+    // n - 1 is valid; n and n + 1 and 2^521 are invalid.
+    let n_minus_1 = hex_array66("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386408")?
+    let n_exact = hex_array66("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409")?
+    let n_plus_1 = hex_array66("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e9138640a")?
+    let over_521: [u8; 66] = [0; 66]
+    over_521[0] = 2
+    assert p521_scalar_valid(n_minus_1)
+    assert !p521_scalar_valid(n_exact)
+    assert !p521_scalar_valid(n_plus_1)
+    assert !p521_scalar_valid(over_521)
+
+    // 1*G and (n-1)*G share the same x-coordinate and have opposite y-coordinates (y1 + y2 = p).
+    let g1: [u8; 133] = [0; 133]
+    let gm1: [u8; 133] = [0; 133]
+    p521_public_into(one, mut g1)
+    p521_public_into(n_minus_1, mut gm1)
+    assert std.bytes.eq(g1[1..67], gm1[1..67])
+    let y1 = p521_fe_from_bytes(g1[67..133]) ?? P521_ZERO
+    let y2 = p521_fe_from_bytes(gm1[67..133]) ?? P521_ZERO
+    assert p521_fe_is_zero(p521_fe_add(y1, y2)) == 1u64
+
+    // Two seed-derived keys agree on ECDH shared secret.
+    let da = p521_scalar_from_seed(test_seed(11))
+    let db = p521_scalar_from_seed(test_seed(22))
+    let pa: [u8; 133] = [0; 133]
+    let pb: [u8; 133] = [0; 133]
+    p521_public_into(da, mut pa)
+    p521_public_into(db, mut pb)
+    let sa: [u8; 66] = [0; 66]
+    let sb: [u8; 66] = [0; 66]
+    p521_shared_into(da, pb, mut sa)?
+    p521_shared_into(db, pa, mut sb)?
+    assert std.bytes.eq(sa, sb)
+}

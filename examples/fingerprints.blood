@@ -1,0 +1,18 @@
+/// Print the JA4 fingerprint of three browser profiles without touching the network.
+///
+/// `blood run bloody_impersonate.examples.fingerprints.main`
+namespace bloody_impersonate.examples
+
+pub fn bloody_impersonate.examples.fingerprints.main()
+    needs { std.sys.Stdio }
+    fails { bloody_impersonate.HelloError, bloody_impersonate.BadHello, std.sys.IoError } {
+    let profiles: [bloody_impersonate.Profile; 3] = [.Chrome154, .Firefox160, .Safari270]
+    let seed: [u8; 32] = [7; 32]
+    let wire = std.bytes.Bytes.new()
+    for p in profiles {
+        wire.clear()
+        p.hello().write_into("example.com", seed, mut wire)?
+        let ja4 = bloody_impersonate.ClientHello.parse(wire)?.ja4()?
+        std.sys.Stdio.write_out("${p.name()}: $ja4\n")?
+    }
+}

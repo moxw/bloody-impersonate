@@ -1,0 +1,315 @@
+/// Writes a `HelloSpec` as the bytes of a ClientHello (RFC 8446 §4.1.2).
+/// Tests: hello/write_tests.blood.
+namespace bloody_impersonate
+
+/// Why a hello cannot be written.
+@derive(Copy, Eq, Show)
+pub enum HelloError {
+    /// The host is neither a DNS name nor an IP address.
+    BadServerName
+    /// key_share names a group this package has no key exchange for.
+    UnsupportedGroup { group: u16 }
+}
+
+/// What a HelloRetryRequest changes in the second ClientHello (RFC 8446 §4.1.2).
+priv struct HelloRetry {
+    priv group: Option<u16>
+    priv cookie: Vec<u8>
+    /// How long the first hello's `pre_shared_key` was: the second may have to leave it out, but
+    /// must not change anything else for that.
+    priv first_psk_len: u64 = 0
+}
+
+/// Parameters for a single-identity `pre_shared_key` extension (RFC 8446 §4.2.11).
+@derive(Copy)
+priv struct PskOffer { priv hash: tls.HashAlg, priv age: u32 }
+
+priv const HS_CLIENT_HELLO: u8 = 1
+
+/// Reserves a `width`-byte length and answers where the bytes it counts start.
+priv fn open_len(mut out: std.bytes.Bytes, width: u64) -> u64 {
+    for _ in 0..width { out.push_byte(0) }
+    out.len()
+}
+
+/// Writes how many bytes came after `body` into the `width` bytes before it.
+priv fn close_len(mut out: std.bytes.Bytes, body: u64, width: u64)
+    requires width >= 1 && width <= 3 && body >= width && body <= out.len() && (out.len() - body) >> (8 * width) == 0 {
+    let n: u64 = out.len() - body
+    for i in 0..width { out.set(body - 1 - i, ((n >> (8 * i)) & 0xff).to_u8()) }
+}
+
+/// Appends `codes` led by their length in `width` bytes, `grease` standing in for `GREASE`.
+priv fn push_codes(mut out: std.bytes.Bytes, codes: Vec<u16>, grease: u16, width: u64) requires width == 1 || width == 2 {
+    let list = open_len(mut out, width)
+    for c in codes { out.push_u16_be(if c == GREASE { grease } else { c }) }
+    close_len(mut out, list, width)
+}
+
+/// Appends protocol names as ALPN and ALPS list them (RFC 7301 §3.1).
+priv fn push_protocols(mut out: std.bytes.Bytes, names: Vec<str>) {
+    let list = open_len(mut out, 2)
+    for name in names {
+        let one = open_len(mut out, 1)
+        out.push_str(name)
+        close_len(mut out, one, 1)
+    }
+    close_len(mut out, list, 2)
+}
+
+/// Appends the ClientHello for `host` as one handshake message, with no record around it.
+///
+/// `seed` gives every random byte and private key: see `hello/seed.blood`. An IP literal is not a
+/// server name (RFC 6066 §3), so the extension is left out for one, as browsers do.
+pub fn HelloSpec.write_into(spec: HelloSpec, host: str, seed: [u8; 32], mut out: std.bytes.Bytes) fails { HelloError } {
+    write_hello(spec, host, seed, HelloRetry { group: .None, cookie: [] }, .None, "", "", "", mut out)?
+}
+
+/// Like `write_into`, offering `ticket` as a trailing `pre_shared_key` (TLS 1.3, RFC 8446
+/// §4.2.11) or in `session_ticket` (TLS 1.2, RFC 5077 §3.2) when it matches `host`, is unexpired
+/// at `now` and fits `spec`; otherwise writes the same ClientHello as `write_into`.
+pub fn HelloSpec.write_resumed_into(
+    spec: HelloSpec, host: str, seed: [u8; 32], ticket: Ticket, now: std.time.Timestamp, mut out: std.bytes.Bytes,
+) fails { HelloError } {
+    let name: tls.ServerName = try { tls.ServerName.parse(host)? } catch { tls.BadServerName { .. } => fail .BadServerName }
+    if ticket_usable(ticket, spec, name, now) {
+        if ticket.version == TLS_1_2 {
+            write_hello(spec, host, seed, HelloRetry { group: .None, cookie: [] }, .None, ticket.bytes.view_of(), "", "", mut out)?
+        } else {
+            let hash = ticket.suite.hash()
+            let offer = PskOffer { hash, age: ticket_obfuscated_age(ticket, now) }
+            write_hello(spec, host, seed, HelloRetry { group: .None, cookie: [] }, .Some(offer), ticket.bytes.view_of(), ticket.psk.view_range(0, hash.len()), "", mut out)?
+        }
+    } else {
+        write_hello(spec, host, seed, HelloRetry { group: .None, cookie: [] }, .None, "", "", "", mut out)?
+    }
+}
+
+/// Appends a first or second ClientHello. The second repeats the first but for its key share, when
+/// one was asked for, its cookie, and its updated `pre_shared_key` binder over `prefix`.
+priv fn write_hello(
+    spec: HelloSpec, host: str, seed: [u8; 32], retry: HelloRetry,
+    psk: Option<PskOffer>, ticket_bytes: [u8], ticket_psk: [u8], prefix: [u8], mut out: std.bytes.Bytes,
+) fails { HelloError } {
+    let name: tls.ServerName = try { tls.ServerName.parse(host)? } catch { tls.BadServerName { .. } => fail .BadServerName }
+    let grease = draw_grease(seed)
+    let start = out.len()
+    let psk_len: u64 = match psk {
+        .Some(offer) => psk_extension_len(ticket_bytes.len, offer.hash)
+        .None => 0
+    }
+    let first_psk_len = std.num.max(psk_len, retry.first_psk_len)
+    out.push_byte(HS_CLIENT_HELLO)
+    let message = open_len(mut out, 3)
+    out.push_u16_be(TLS_1_2)
+    out.push_bytes(seed_32(seed, "client random"))
+    let session = open_len(mut out, 1)
+    out.push_bytes(seed_32(seed, "session id"))
+    close_len(mut out, session, 1)
+    push_codes(mut out, spec.cipher_suites, grease.cipher, 2)
+    out.push_bytes(b"\x01\x00")
+    let all = open_len(mut out, 2)
+    let order: Vec<u64> = if spec.permute {
+        shuffled_order(seed, [e is .Grease | .Padding for e in spec.extensions])
+    } else {
+        [i for i in 0u64..spec.extensions.len()]
+    }
+    let greased: bool = false
+    let cookied: bool = retry.cookie.is_empty()
+    for i in order {
+        let e: view HelloExt = spec.extensions[i]
+        // The second hello's cookie goes ahead of the trailing GREASE and padding.
+        if !cookied && ((greased && e is .Grease) || e is .Padding) {
+            push_cookie(mut out, retry.cookie)
+            cookied = true
+        }
+        match e {
+            .Grease => {
+                out.push_u16_be(if greased { grease.last_ext } else { grease.first_ext })
+                if greased { out.push_bytes(b"\x00\x01\x00") } else { out.push_u16_be(0) }
+                greased = true
+            }
+            .Padding => push_padding(mut out, start, psk_len)
+            .ServerName => if name is tls.ServerName.Dns { name: dns } { push_server_name(mut out, dns) }
+            .EncryptedClientHello { aeads, payload } => push_grease_ech(mut out, seed, aeads, payload, name, host, first_psk_len)
+            .SessionTicket if spec.omit_ticket_on_psk && first_psk_len > 0 => ()
+            .SessionTicket if psk.is_none() && ticket_bytes.len > 0 => {
+                out.push_u16_be(EXT_SESSION_TICKET)
+                out.push_u16_be(ticket_bytes.len.to_u16())
+                out.push_bytes(ticket_bytes)
+            }
+            _ => push_ext(mut out, e, seed, grease, retry)?
+        }
+    }
+    if !cookied { push_cookie(mut out, retry.cookie) }
+    // RFC 8446 §4.2.11: pre_shared_key MUST be the last extension, after trailing GREASE and padding.
+    let binders_at: u64 = 0
+    let binder_at: u64 = 0
+    if psk is .Some(offer) {
+        let n = offer.hash.len()
+        out.push_u16_be(EXT_PRE_SHARED_KEY)
+        let body = open_len(mut out, 2)
+        let ids = open_len(mut out, 2)
+        let id = open_len(mut out, 2)
+        out.push_bytes(ticket_bytes)
+        close_len(mut out, id, 2)
+        out.push_u32_be(offer.age)
+        close_len(mut out, ids, 2)
+        binders_at = out.len()
+        out.push_u16_be((1 + n).to_u16())
+        out.push_byte(n.to_u8())
+        binder_at = out.len()
+        for _ in 0..n { out.push_byte(0) }
+        close_len(mut out, body, 2)
+    }
+    close_len(mut out, all, 2)
+    close_len(mut out, message, 3)
+    if psk is .Some(offer) {
+        let n = offer.hash.len()
+        let binder: [u8; 48] = [0; 48]
+        binder_into(ticket_psk, offer.hash, prefix, out.view_range(start, binders_at), mut binder[0..n])
+        let dst = out.slice_mut(binder_at, binder_at + n)
+        for i in 0..n { dst[i] = binder[i] }
+    }
+}
+
+/// server_name (RFC 6066 §3), whose name has no trailing dot.
+priv fn push_server_name(mut out: std.bytes.Bytes, name: str) {
+    out.push_u16_be(EXT_SERVER_NAME)
+    let body = open_len(mut out, 2)
+    let list = open_len(mut out, 2)
+    out.push_byte(0)
+    let one = open_len(mut out, 2)
+    out.push_str(name)
+    close_len(mut out, one, 2)
+    close_len(mut out, list, 2)
+    close_len(mut out, body, 2)
+}
+
+priv fn push_cookie(mut out: std.bytes.Bytes, cookie: [u8]) {
+    out.push_u16_be(EXT_COOKIE)
+    let body = open_len(mut out, 2)
+    let held = open_len(mut out, 2)
+    out.push_bytes(cookie)
+    close_len(mut out, held, 2)
+    close_len(mut out, body, 2)
+}
+
+/// BoringSSL's rule for F5 load balancers that drop hellos of 256 to 511 bytes: pad the message,
+/// its header and any trailing `extra` bytes (such as `pre_shared_key`) included, to 512, with at
+/// least one byte of padding.
+priv fn push_padding(mut out: std.bytes.Bytes, start: u64, extra: u64) {
+    let size = out.len() - start + extra
+    if size <= 0xff || size >= 0x200 { return }
+    let gap = 0x200 - size
+    let fill: u64 = if gap >= 5 { gap - 4 } else { 1 }
+    out.push_u16_be(EXT_PADDING)
+    out.push_u16_be(fill.to_u16())
+    for _ in 0..fill { out.push_byte(0) }
+}
+
+/// Appends one extension whose body does not depend on what surrounds it.
+priv fn push_ext(mut out: std.bytes.Bytes, e: HelloExt, seed: [u8; 32], grease: GreaseSet, retry: HelloRetry) fails { HelloError } {
+    out.push_u16_be(e.code())
+    let body = open_len(mut out, 2)
+    match e {
+        // `write_hello` writes these four.
+        .Grease | .Padding | .ServerName | .EncryptedClientHello { .. } => ()
+        .ExtendedMasterSecret | .SessionTicket | .SignedCertificateTimestamp => ()
+        .RenegotiationInfo => out.push_byte(0)
+        .SupportedGroups { groups } => push_codes(mut out, groups, grease.group, 2)
+        .EcPointFormats => out.push_bytes(b"\x01\x00")
+        .Alpn { protocols } => push_protocols(mut out, protocols)
+        .StatusRequest => out.push_bytes(b"\x01\x00\x00\x00\x00")
+        .DelegatedCredentials { schemes } => push_codes(mut out, schemes, grease.scheme, 2)
+        .KeyShare { groups, reuse_x25519 } => {
+            let shares = open_len(mut out, 2)
+            if retry.group is .Some(asked) {
+                push_share(mut out, seed, asked, reuse_x25519)?
+            } else {
+                for g in groups {
+                    if g == GREASE {
+                        out.push_u16_be(grease.group)
+                        out.push_bytes(b"\x00\x01\x00")
+                    } else {
+                        push_share(mut out, seed, g, reuse_x25519)?
+                    }
+                }
+            }
+            close_len(mut out, shares, 2)
+        }
+        .SupportedVersions { versions } => push_codes(mut out, versions, grease.version, 1)
+        .SignatureAlgorithms { schemes } => push_codes(mut out, schemes, grease.scheme, 2)
+        .PskKeyExchangeModes => out.push_bytes(b"\x01\x01")
+        .RecordSizeLimit { limit } => out.push_u16_be(limit)
+        .CompressCertificate { algorithms } => push_codes(mut out, algorithms, 0, 1)
+        .ApplicationSettings { protocols, .. } => push_protocols(mut out, protocols)
+        .TrustAnchors { ids } => {
+            let list = open_len(mut out, 2)
+            for id in ids {
+                let one = open_len(mut out, 1)
+                out.push_bytes(id)
+                close_len(mut out, one, 1)
+            }
+            close_len(mut out, list, 2)
+        }
+        .Raw { body: bytes, .. } => out.push_bytes(bytes)
+    }
+    close_len(mut out, body, 2)
+}
+
+/// Computes the GREASE ECH payload length in bytes (RFC 9849 §6.1.3, §6.2).
+priv fn ech_payload_len(seed: [u8; 32], payload: EchPayload, name: tls.ServerName, host: str, psk_len: u64) -> u64 {
+    match payload {
+        .Fixed { lens } => {
+            if lens.is_empty() { return 0 }
+            lens[seed_below(seed, "ech payload len", lens.len())].to_u64()
+        }
+        .Padded { base, max_name_len } => {
+            let (sni_ext, host_len): (u64, u64) = match name {
+                tls.ServerName.Dns { name: dns } => (9 + dns.len(), dns.len())
+                _ => (0, if host.starts_with("[") && host.ends_with("]") { host.len() - 2 } else { host.len() })
+            }
+            let max_name = max_name_len.to_u64()
+            let sni_pad: u64 = if host_len < max_name { max_name - host_len } else { 0 }
+            let inner = base.to_u64() + sni_ext + sni_pad + psk_len
+            ((inner + 31) / 32) * 32 + 16
+        }
+    }
+}
+
+/// An outer ECH extension no server can open (RFC 9849 §6.2): a real X25519 key and random bytes.
+priv fn push_grease_ech(
+    mut out: std.bytes.Bytes, seed: [u8; 32], aeads: Vec<u16>, payload: EchPayload,
+    name: tls.ServerName, host: str, psk_len: u64,
+) requires aeads.len() > 0 {
+    out.push_u16_be(EXT_ECH)
+    let body = open_len(mut out, 2)
+    out.push_byte(0)
+    out.push_u16_be(1)
+    out.push_u16_be(aeads[seed_below(seed, "ech aead", aeads.len())])
+    let id: [u8; 1] = [0]
+    seed_into(seed, "ech config id", mut id)
+    out.push_bytes(id)
+    let enc = open_len(mut out, 2)
+    out.push_bytes(std.crypto.x25519_public(seed_32(seed, "ech enc")))
+    close_len(mut out, enc, 2)
+    let n = ech_payload_len(seed, payload, name, host, psk_len)
+    out.push_u16_be(n.to_u16())
+    let at = out.len()
+    out.resize(at + n, 0)
+    if n <= 8160 {
+        seed_into(seed, "ech payload", mut out.slice_mut(at, at + n))
+    } else {
+        seed_into(seed, "ech payload", mut out.slice_mut(at, at + 8160))
+        let off: u64 = 8160
+        let chunk: u64 = 1
+        while off < n {
+            let take = std.num.min(8160, n - off)
+            seed_into(seed, "ech payload $chunk", mut out.slice_mut(at + off, at + off + take))
+            off += take
+            chunk += 1
+        }
+    }
+    close_len(mut out, body, 2)
+}

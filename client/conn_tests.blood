@@ -1,0 +1,98 @@
+namespace bloody_impersonate
+
+/// The server's side of a handshake on `fd`.
+priv fn test_accept(fd: std.os.Fd, pki: TestPki, alpn: str, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Option<tls.Session> needs { std.sys.Net } {
+    let server = test_server(pki, [], [], alpn) ?? return .None
+    let hs = server.handshake(test_seed(77))
+    server.close()
+    loop (hs = hs) {
+        let progress = hs.step(mut rx, mut tx) ?? return .None
+        std.sys.Net.send(fd, tx) ?? ()
+        tx.clear()
+        match move progress {
+            .Established { session, .. } => break .Some(session)
+            .NeedMore { hs: next } => {
+                if (std.sys.Net.recv_upto(fd, mut rx, 65536) ?? 0) == 0 {
+                    let _ = next.abort()
+                    return .None
+                }
+                continue(next)
+            }
+        }
+    }
+}
+
+/// Accepts one connection, echoes what it is sent until `total` bytes came, and closes: in good
+/// order when `polite`, else by hanging up.
+priv fn serve_echo(listener: std.os.Fd, pki: TestPki, total: u64, polite: bool) -> bool needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return false
+    defer { std.sys.Net.close(move fd) ?? () }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let .Some(session) = test_accept(fd, pki, "h2", mut rx, mut tx) else { return false }
+    let plain = std.bytes.Bytes.new()
+    let seen: u64 = 0
+    while seen < total {
+        while !((session.open(mut rx, mut plain, mut tx) ?? .PeerClosed) is .NeedMore | .PeerClosed) {}
+        if plain.is_empty() {
+            if (std.sys.Net.recv_upto(fd, mut rx, 65536) ?? 0) == 0 { break }
+            continue
+        }
+        seen += plain.len()
+        tx.reserve(tls.sealed_len(plain.len()))
+        let _ = session.seal(plain, mut tx)
+        plain.clear()
+        std.sys.Net.send(fd, tx) ?? ()
+        tx.clear()
+    }
+    if polite {
+        session.close_notify(mut tx)
+        std.sys.Net.send(fd, tx) ?? ()
+    } else {
+        session.abort()
+    }
+    seen == total
+}
+
+/// Dials the echo server, sends `data`, and answers how many bytes came back and how it ended.
+priv fn echo_client(port: u16, pki: TestPki, data: [u8]) -> (u64, str) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let got = std.bytes.Bytes.new()
+    let roots = test_roots(pki) ?? tls.TrustStore.new()
+    // `HOST` has to name the certificate, so the dialer finds it at the loopback address.
+    let deadline = deadline_in(5000)
+    let c = Conn.open(Profile.Chrome154.hello(), HOST, port, roots, ConnOptions {}, deadline) ?? return (0, "not open")
+    let end = try {
+        c.write(data, deadline)?
+        while c.read(mut got, deadline)? {}
+        "closed"
+    } catch { ConnError.CutShort => "cut short", error => "failed: ${error is .TimedOut}" }
+    c.close()
+    (if std.bytes.eq(got, data) { got.len() } else { 0 }, end)
+}
+
+priv layer Loopback: std.sys.Dns { fn resolve(host: str) -> Vec<str> { ["127.0.0.1"] } }
+
+/// The certificates' clock, on the real monotonic one.
+priv layer CertClock: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { test_now() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 { 0 }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+test "a connection carries data over a socket and tells a close from a cut" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let data: Vec<u8> = [(i % 251).to_u8() for i in 0u64..100000]
+            for polite in [true, false] {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+                let port = std.sys.Net.local_port(listener) ?? 0
+                let (served, (count, end)) = all { serve_echo(listener, pki, data.len(), polite), echo_client(port, pki, data) }
+                std.sys.Net.close(move listener) ?? ()
+                assert served && count == data.len()
+                assert end == if polite { "closed" } else { "cut short" }
+            }
+        }
+    }
+}

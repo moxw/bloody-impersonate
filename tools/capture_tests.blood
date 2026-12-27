@@ -1,0 +1,378 @@
+/// Socket-free tests for the local fingerprint-capture server: CLI parsing, multi-record
+/// ClientHello sniffing, captured browser fixtures, HTTP/1.1 handling, and full in-memory
+/// TLS + HTTP/2 and TLS + HTTP/1.1 exchanges using `TlsClient` and `H2Client`.
+namespace bloody_impersonate.tools
+
+/// Firefox 161.0, Linux (same capture as `fixtures/captures_tests.blood`).
+priv const CAPTURE_FIREFOX_161: str = "160301075a010007560303f5d5dda4c3c53bb31a0a5dd901602084562a5083cd160a8de6fa18acb2e29944204f2401a5682d681b353f9c7576d6f67ad0fa4acd9ab0ba472d273feb9d7f185c001e130113031302c02bc02fcca9cca8c02cc030c013c014009c009d002f0035010006ef0000000e000c0000096c6f63616c686f737400170000ff01000100000a000c000a11ec001d001700180019000b00020100002300000010000e000c02683208687474702f312e310005000501000000000022000a00080403050306030203001200000033052f052d11ec04c02598b07db4ab58cb3fa5c39c56fc9c11561277b4bc9ab309ca7b37467114845c5b6c696eddb5816c709251f272c6ab6bca69020b284a0cb43ecf47bb69432499b95067a3a9f1622538b1c500540c98371412394bcbbc769a6815d84aaa8413a15dd256dd17c8ed4c9aa5669cae324489566fc26892a6e237dda6200d51505ff0a967657ae95363285458c58b95d0563dd5e6b471060604879b3cb878e8953d3da53499e68753813d916164b1b542dd8878c2379a3e42b2d386674d17c879c2c5febb5246e1c0430978e1bcb0c27a8d0395926a7b0e1b32940142b505e721a3a23d56b4ce1cb22d3d0b379514a3e1dac268c0019ba960037550dd45aabc055dec1a4f8ad0ba81b16d348c9d44f4728f5409c6712bc4dc83d5c41747205cb4b94511340734d68732cabc88982cbd89b189cca895dcc95f632166b502c9d27b63041a49c93f4fd178c7e3c8b3ac33f38cce4a8419afc88dae6012e237c1558cc531074dc6435b883731fc6a52a63268beb6bd87813bc3e51068187b50a8c256011badf5ab10d78aef9b09ac236fbd810052b1b42ff66b0ffb65890133b5478ad4603668e7c55a3769db4c36ed203e6471392a2507cc5c635615c32a180c6a3b4d12106ba3c733763c19c96342c5b9cfdce893ee67baaee8abd3ba613704742dac06f1839944888c337947c3d78072a7b37e9abeb9101156d27b7d03383892c12dd4bd3d97c8510627f78237b151994bfb6b1c4554be6a3e6012a7fe626aec8593e652c0190262bb263929e70512b97f3d8b85f6d3bc4c2446cec29c32989c3bf2b154c4c3db31c49cb814c19c6616e4032a2796f06c78b245283be43f42916942387b6189c9aa753bc76898dc490fa819795915ab620544d44432dd3a0a221782c9d47dff5a93bc55c1556ba9e0bab4daab983d6575b4c919c5e74e377090b6394618cc44d8f791bd75b888cab7b01c100f1a907b4ab7f1813ba4b570b6bc985b861a30c3c5e2652d15c9243c9bcce115a81230a27dc7b605935bf0ebbf404bc343ea8fb84b8ead451ffc496610868daef4c5508081d3d9031ca8328820686b591acdfa933ccc094d4bcae2042a2f813c78cb8abe75544f056a71c08194c0ade1402cc3277889806f69847ee316b24a74cd92dbb5308ba900bc7082bc13ddab536db24ba3944f65fb717c80b459002bab7c4bd1cbb9e3b1a66fb67a3a94642460100760c42329ae02a491e6151d63db408dfb59ca7819fe2a18d4222817b3613aaa54ded9198ea39760f1236f46c678e7bff4a0ac0ac711c8d7a15160ab52930da18c61969920064323d3e80ed70671f31292ebcb21ad62a1f9cabc392a49bdc6a3fdfa7012d141fbc5412c325f8270129ca230c911502411883e2c33d67740819c75815b5d79b7cf03f11eaf5a9fd4c05f453288feabbb8fa72fe939bc42714988c7267924050d60262a71c2d960b12be385b7b682480cb455c3643ec0c5c74b333f8ba74b734b873cb97b98665e453f38ebcfea462b0ca0268542ce598ba37b715ad304a6ba93c34eda89707027f6234887b935fe0833d1abce5fb771711320f234c8135965bf8552335725067209d637c9ebf99714c620f4cb7a5f6acc220c16ab6e3b6855b5c2b3e3d823ce87c66a31f3e618a9be4965284334b5b60a8ab15b2fad577efb8c6ac18f6a053e247c7c916b78ed3606af0ffdb7f1c844c45b5637001d00202fad577efb8c6ac18f6a053e247c7c916b78ed3606af0ffdb7f1c844c45b5637001700410467bb425b502fa0f708803a04793ef2219603985811b852b4ed7636ea6c773ff9d97eac6ebae087f8c8b43e1c313a3a2ea6d9552c7a73b579b229c10f1f92813c002b00050403040303000d0018001604030503060308040805080604010501060102030201002d00020101001c00024001001b000706000100020003fe0d011a00000100038b0020047e3d8dbc306bc67bec0473617a5c11e4594e97986854c64830d788e793eeb100f02b74499ec722924db68d3a4c737a2f3a45765702945672df048e6b1091d8e02adf65739c9fc49b9a46a2b4a6f7d6a0292062cb5fb1cc0248718aa2950dfd9cb499ac68092f21d126df78a1fc3af34ae96270c2070366d372bc5195009b8362c24f1229b23a1641cedd54a927d944c7e19bf0236a76c552d665bf0d5b3a8a610d85dc9d86dfda481dee49b0bde15cb91a1810f6729a67c9911cbd8749f34d62e7227d797715151ad214eb0f64f60988d442f031d1b617256c0e7609c945c4883f87adee1e5ac3dca4f39cda88c92de25fad6741efe2bf82079c77c57301186fcc7a9a681a52728c9874887f77d2898677"
+
+/// Brave 158.1.100.59 (Chromium 158), Linux.
+priv const CAPTURE_BRAVE_158_A: str = "16030106ba010006b603030a2f96036a591f9307936e05e7fe371340b844c751b6aaa9f459eb6e9f19ec24205c41a17356fdd31c56ffe84732c9eac49af43cb4d82cd2a05c3c3ceda64cc34b00205a5a130113021303c02bc02fc02cc030cca9cca8c013c014009c009d002f00350100064dcaca0000fe0d00ba00000100012d0020950e7c5e0a5dbb3c11a0ba580274da92c849f545728160de291fbf50c82cf6350090e92f435eabcf72baa03fee1d215f82714d62ab76bbadcbd6bdb6b9efc30a9671d582df4227a77340ceffe4698a4ce1d98e95630019a312c48d2a27e21efb18844df5889f955c28e9c85ef852c88b00a642c851e40a873ffe7b21dc734eb5872703d979b0a51c0a954fe88fdd6fc94fb8108ad833ff38ef1b8b83129fff669a5858132f1f4a31eb4982e84974480578bd003304ef04eddada00010011ec04c0d045a1855c6b011607dbb4826bb546e38a7f4b791246f6a684c3631063c7669214574c496ca42988438396c37905308847480f6e312a1d1c255c77a38bb82c722a179dab59075014733a76e0fb0c6f425579bc9886e2a728218aec26acaaa89232358f5d329718022848807e33baca50b34e00865a006971b75690c3c04e076b5c945a974deaa727d87db771235540308a795e9c3526d32866dac720d56980b73a7686e3296666894354ae3e52c0f0a921d810aaa061564dc1115f4b03cd6c22213ab00f5442fa6b451b7aae22f6acf0c59ab55a2c35d637ee3981394a86d19cbdae3a8fba0086f3128384cb9e625cb110d307d9324c408137acd7b5b7f43ae1f15ae9298059e1707f6068a9673725552c2fea453feb303f637060e2a9b4d875d4ec997fb123e43948e1649dc477094ddc7031c89374f862a9250a0bc28818b649b4586098a2c803fc6ddc96859e22cd99c0762805c6588062f6a83a94613ea17664f72c88c3c77240801edad164c151b6ce06ae1f5b3f6175894539a14fbc9c7c703ed944555a78beeac57766f5a45c5cccfc4ac96e895a8d983143620e80688cd5d96e8d0b6ac3c27602e3b57f1840928aa6916128f2f8844131babed5be4acc7010923e7b8b0be2933255636d4bacb6439bc15e77ae75337f044810f7713194c210074c11c5f072f5262192a3960f556fc71a9008960b760a0d13108bfbe9428e955a9a7b9155851cf1d1580b6649a55cc7973a0b5366ac2049ca08f251c34c9a845504e7b51bdac424c92168a03cc3376b0e1f725fd2c5b0258626374936b9410aca2061611640f1d849bee9990813aec98c55055563b64593d8805e41f1a1d29b6c9b037fbb7b452ddb8e315628d9c4434eac2e0d45a3bc746550a253fec3b0abb3bcfb81b2660428aab39f3bb62838b3574bd669921ac80fc567158130a7647cb681a854ea7c46d87d9ba10733e673f9b29e7e65464cd6115c806fd8d95f34a74dc8436cce591ed0bb904d8acb1c2b618130459db6a0c53c451a52c0d508a33a716c2039654fe21f049c881c196daa386a7bfc748ea41865841d29e1cb72fc6a8b2ca40ef95ac004504b4900824c6b525c3cb84b9680996284c389adba8a9f4194ca46a6f6379b7f2697dbb5ad506c188a78cd3bfc03de76120ab138c8823f6f5936d3fa322db339acbcbf54e459847222d0192d1944233b2a44627ca48b1681ce83cd7ce44214d113198a19ce2334269595ec601af4993e4e28c549913e85d379c220c0bc8c0c633031435c6372779d04d8492795bed6cb8ade14c911bc0eafcc55610b01f15005bdc2cacd1305cd872a1134ba5a8816f31641405420c1212c37b571bf06be32302c202659ebd84170c4c9fbec7ccc3bb3e56b5e21c367ae036a6cea0e7f71910c44cacc83103908197ac15319aa4a28c1bce3743419601db364803b33783a5906eaa71c32342389005382fa64150c71edc80a9970c1579550f6e995be90c2d4345783932b7414b56bc799f4417724c738d660a4038446268b9d0072a52a9738a9c8867364579bfb7c83cc3187008312b087914aa57ee2a39f2a2828b7916e549bd96b30dc072610a5451cf31994ba107abca577ebb0e1a8cf47f2c121d48aa1aa384c332cda021dff3ae2b8a101276a7e584e5a9823cef512aeba92615a3f1aaac5c9abfacc44fc3b367edc042f607325b9d8d01a49001d0020b0b325405a47a267482bff5a0f50d083d388c0e7b51d51ebce197533f6f9c3650005000501000000000000000e000c0000096c6f63616c686f7374002b000706eaea03040303ff01000100002d00020101000b00020100001700000010000e000c02683208687474702f312e31000d001a00182a2a0904090509060403080404010503080505010806060144cd000500030268320012000000230000000a000c000adada11ec001d00170018001b00030200027a7a000100"
+
+/// The same Brave's next connection: other GREASE, another extension order.
+priv const CAPTURE_BRAVE_158_B: str = "160301071a010007160303188b285f8a966dfb1f1b9043f03f61783dee74c53cc9dd2c30c649f6a402c6bc20e3c34c28cd91409be42747897a3aad126773f2f961581aa9efe0fd6820de2cae00201a1a130113021303c02bc02fc02cc030cca9cca8c013c014009c009d002f0035010006ad6a6a0000002d00020101002b0007068a8a03040303000b000201000012000044cd00050003026832fe0d011a00000100012700207e1331b64ce7f6c5f0194b000f88d7d5b9c314f4eca6d550b72835d197455f2c00f09d6c8082f1b9a58bae2db2061b5d515ce2861f0a584be32ebfca0bde6e8765e587bc05ba802304a413ab293288cb6a29ff73c661fd80a7c9d6f46e5c09ab97f98549ebff9e943639ccfc9bb700d1341be4f8ca3986ad5bfc59c7d2ab06622ace97b37e6cc6fe14520398b5710cba0e7ef877be6e3943306d37062211941ebb6abc7331cc654f3c5def2739db9411c83453052d1d6591b4ddb309e550ef98bfcdc5babccb8d73741347970d93946a54a8da82667916ecc1151f1f361f28ac61a2e88cbccd566f8269d59865e7d74c9c95d715779c0aa524f387cd9550c2804ea7257b85f9427e60e76979766495f94276000a000c000a7a7a11ec001d00170018ff01000100003304ef04ed7a7a00010011ec04c02635688dba8c1e64952fe10438b88e089bbe2de82688028ee9b17f2776a9ec511e54911876363d26753eb3923e2a1a9e01ba70e2b463f8b4a31bc7c6948c7dda1c50f2450abbdc005fa0c87ef7be4358440f48b63d03c2b456aeb1839cdb4bbe6183920514a34c230e17cb26350a3cf84c5a47141b052b389339193050bfe1e76f50fb8cceeba6e3b2177e33bb60660fcf379f4b5c767f87cbf2abadac41a9de32ab04ec62ca680487bc12172791ea5b19ed52279d54abc3ca25f8f44af617598fb73c0918ccf0305409323a32c8415c7369d0b1625a6978bc7401abf11485ab368f9976e51bb4b595bb537ac32d209e2c2293cbd72bfd587f79f960c668072dc27442875180d7bcaa50857f382a19f63fcaf50b41135b64db75d24bb2c2c17d044b30544648f3a78bfc19c148c1ce794532af661687c235fd22a469027a03db03cc870111eb7acc2559eed1429c2bb3bb064beff80daa3799364084681729aff37d593807899c512528524d047363da1c7c6c3728b168f4402bf689b2806a207bcc104d115b37dc54ffbc1c1a306ef2c11834745e3bab1564d7677ea170e5fb97b192052fb1397a92a43c87775ca2c8350abb55e85415b4320aa1a36157ba32c91ff503b1de4332e0eb859af7ccbb394d30836cb4b1cfeb472cf6984e89bc1e23b28849c387947c3fa036744da72e2f03657817215d0b1435c131ec557279358cbf914a320c389123bc7ab6aabe634f2b1ab697ec8fc738b4512429c129b17a50c8dbf488feb44bfea87b623a16656231c363b1ede12edb772b1a3c09e580b0838080b4d73b7b882bffa3b6cc02139e5012855589ead8756d43b14b210d731a60d5a082fa11443b96b08c3a77a5a98cd5d44508016f7f11828cbc7364ca5aeae73a3a3ab594c8571dbb49bec368f265c26fe26942898d521c98fe53cdb306c71d0c2bd64953026978651b378c3cae81f89bb5e0726f9603309a07d0d87b5011872fea6616d860ef4288d4590128f2a898f2783e8453a7d609f64c7c01570a7f424c33db0cfcaba199b444f367c21420648e9c417e1c2b41185cdd7ba3ec988898750617b65bfb4bceb3217eb2e79136029dd4704cf39b39f64284f46487cbe3b344ec44acfcb3305380fcc90ae696b6f8d688dab4864ecb8b78d21d5383c20c65c512644c710177b089286510361ac3293100ab4e41721a5584408c18c44accfab1334fe22822a08323b1a758c5af2cf4af0306c6bf4bc59f4a3a16402ddad7c416f5bdd082cfaa8c62bd581a3f0372bbbbc1e2d55dd5c9ab2dc652cb0479b12408085161119b519252bd07b6a538a1a9d2d41e8dcb0493a0b1aeb746896c9d2c227110b7825675066dc01cd85ba20c7a822ca4405c74085acb7c12eb0853e99e02b6294db7aea18808f8aa9e66a929f2734727480c87cabb56047457237407e5cdd7e86290ec92c12186eceb75d59446aa235bb213953bc82642a973605c78ce539d3e7ab135851ccb9b8ce882a8c70bc736a6b763ec4029a6847d49061b619e30e6cdb22b4b86ab8b37f3c0a65acca9f33d83458a0167374740b08c25127e0899b7ba8aa7950c6388acb51c9820183f97b53f311197ba91867057438510787384c6a5fc9911b0d592f3ee9848c9b84b22529b609a49e2bcc442531792d98759f71feea1e4ff856d7d1e807baa662a32a4c865780bc56a080dfffaaf41b42d001d0020182edc0af5c1706006a1805b9991b48f6a0d064d723f8dcf48d74daeeaa6240200230000000d001a0018dada090409050906040308040401050308050501080606010005000501000000000000000e000c0000096c6f63616c686f73740010000e000c02683208687474702f312e31001b0003020002001700008a8a000100"
+
+priv const CAPTURE_BRAVE_158_H2: str = "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a00001804000000000000010001000000020000000000040060000000060004000000000408000000000000ef00010001b101250000000180000000ff82418aa0e41d139d09b8d3a10f878440874148b1275ad1ffb2fe6f4f61e935b4ff3f7de0fe42dbdfcfd29fce93a57858bb60ea93f9fbef07f226bf9fa53f9bb60fb97f9fbef07f216defe7408b4148b1275ad1ad49e33505023f30408d4148b1275ad1ad5d034ca7b29f07224c696e7578224092b6b9ac1c8558d520a4b6c2ad617b5a54251f01317ad3d07f66a281b0dae053fafc087ed4ce6aadf2a7979c89c6bfb521aeba0bc8b1e632586d975765c53facd8f7e8cff4a506ea5531149d4ffda98ca39282a117a7b0f49580b6f2e05c0b814dc394761986d975765c53d0497ca589d34d1f43aeba0c41a4c7a98f33a69a3fdf9a68fa1d75d0620d263d4c79a68fbed00177fe8d48e62b1d3cd1f46a4731581f734bf46a473158f058ebfa352398ac0ebaa6faf963e7efb4005def40854148b4d5930131408a4148b4a549275906497f83a8f517408a4148b4a549275a93c85f86a87dcd30d25f408a4148b4a549275ad416cf023f31408a4148b4a549275a42a13f8690e4b692d49f50929bd9abfa5242cb40d25fa523b3e94f684c9f518b2d4b70ddf45abefb4005dc4086aec31ec327d785b6007d286f00000004010000000000007e01240000000380000000db83cc87048360759b5c0135cac8cc5f8b1d75d0620d263d4c7441eacc53032a2f2ac840853d8698d57f909d29ad1718628390744e7426e34e843f7f098840e92ac7b0d31aaf7f098321ec477f08842d35a7d773919d29ad1718628390744e7426e34e842c7fc8c760821c0160848e38042f7f0985b600fd286f00000500010000000368656c6c6f00006901250000000580000003db82d78704896251f7310f52e621ffd4d2d6d553b9352398ac74f347d1a91cc5607dcd2fd1a91cc563c163afe8d48e62b03aea9be8d48e62b08ef37fbf34d1f46a473158f9faf963e7efb4005defd1c57f0585a8eb10f6237f0584352398bfc4cecdc3c2c100002001250000000780000005db82da870487613e0ffe76803fd7d5d9d8c9d3c7c6c5c4cecdc3c2c1"
+
+priv const CAPTURE_FIREFOX_161_H2: str = "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a00001804000000000000010001000000020000000000040002000000050000400000000408000000000000bf0001000105012500000003000000002982048163418aa0e41d139d09b8d3a117877ab5d07f66a281b0dae053fafc087ed4ce6aadf2a7979c89c6bed4b3bdc0b815c1fda988a4ea76040080010054c26b0b29fcb01702b83f53b0497ca589d34d1f43aeba0c41a4c7a98f33a69a3fdf9a68fa1d75d0620d263d4c79a68fbed00177febe58f9fbed00177b518b2d4b70ddf45abefb4005df50929bd9abfa5242cb40d25fa523b3e94f684c9f4092b6b9ac1c8558d520a4b6c2ad617b5a54251f810f408a4148b4a549275a42a13f8690e4b692d49f408a4148b4a549275a93c85f86a87dcd30d25f408a4148b4a549275906497f83a8f5174086aec31ec327d785b6007d286f4082497f864d833505b11f00000408000000000300be000000000004010000000000007c012400000005000000001583058360759bc887c77f0783f963e7c6c573919d29ad1718628390744e7426e34e844c7f5f8b1d75d0620d263d4c7441ea5c816f40853d8698d57f909d29ad1718628390744e7426e34e845f1f11821c011f11848e38042f7f08842d35a7d77f088321ec477f088840e92ac7b0d31aaf7f0883b606bfc700000408000000000500be000000000500010000000568656c6c6f0000270125000000070000000015820587613e0ffe76803fd187d0c6cecdc51f11821c011f11848e38042fc1c0bfbec700000408000000000700be00000000080700000000000000000000000000"
+
+priv fn capture(hex: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(hex)? }
+
+priv fn test_now() -> std.time.Timestamp { std.time.Timestamp { ns: 1_800_000_000_000_000_000 } }
+
+priv fn test_seed(n: u64) -> [u8; 32] {
+    let seed: [u8; 32] = [0x5a; 32]
+    std.bytes.store_u64_be_slice(mut seed, 0, n)
+    seed
+}
+
+priv fn request_fields(order: str, method: str, authority: str, path: str, move headers: Vec<bloody_impersonate.Header>) -> Vec<bloody_impersonate.Header> {
+    let out: Vec<bloody_impersonate.Header> = Vec.with_capacity<bloody_impersonate.Header>(order.len() + headers.len())
+    let initials: [u8] = order
+    for c in initials {
+        if c == 'm' {
+            out.push(bloody_impersonate.Header { name: ":method", value: method.clone() })
+        } else if c == 'a' {
+            out.push(bloody_impersonate.Header { name: ":authority", value: authority.clone() })
+        } else if c == 's' {
+            out.push(bloody_impersonate.Header { name: ":scheme", value: "https" })
+        } else if c == 'p' {
+            out.push(bloody_impersonate.Header { name: ":path", value: path.clone() })
+        }
+    }
+    out.append_move(move headers)
+    out
+}
+
+test "parse_capture_args accepts PORT, optional cert/key, and --raw anywhere" {
+    assert parse_capture_args(["5510"])? == CaptureArgs { port: 5510, cert_path: .None, key_path: .None, raw_dir: .None }
+    assert parse_capture_args(["5510", "c.pem", "k.pem"])? == CaptureArgs { port: 5510, cert_path: .Some("c.pem"), key_path: .Some("k.pem"), raw_dir: .None }
+    assert parse_capture_args(["--raw", "/tmp/out", "5510"])? == CaptureArgs { port: 5510, cert_path: .None, key_path: .None, raw_dir: .Some("/tmp/out") }
+    assert parse_capture_args(["5510", "c.pem", "k.pem", "--raw", "/tmp/out"])? == CaptureArgs { port: 5510, cert_path: .Some("c.pem"), key_path: .Some("k.pem"), raw_dir: .Some("/tmp/out") }
+    assert (try parse_capture_args([])).is_err()
+    assert (try parse_capture_args(["5510", "only_cert.pem"])).is_err()
+    assert (try parse_capture_args(["70000"])).is_err()
+    assert (try parse_capture_args(["--raw"])).is_err()
+    assert (try parse_capture_args(["--bogus", "5510"])).is_err()
+}
+
+/// Splits a handshake message into TLS records of at most `max_frag` bytes each.
+priv fn fragment_records(msg: [u8], max_frag: u64) -> Vec<u8> requires max_frag > 0 {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < msg.len {
+        let take = std.num.min(max_frag, msg.len - at)
+        out.push_byte(22)
+        out.push_u16_be(0x0301)
+        out.push_u16_be(take.to_u16())
+        out.push_bytes(msg[at..at + take])
+        at += take
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "HelloSniffer captures single-record, multi-record fragmented, and 1-byte-trickled hellos" {
+    let raw = capture(CAPTURE_FIREFOX_161)?
+    // Whole hello plus trailing non-ClientHello bytes (e.g. early data / CCS): sniffer stops at hello end.
+    let with_tail = std.bytes.Bytes.new()
+    with_tail.push_bytes(raw)
+    with_tail.push_bytes(b"\x14\x03\x03\x00\x01\x01")
+    let s1 = sniffer_new()
+    sniffer_feed(mut s1, with_tail)
+    assert s1.complete && s1.done
+    assert std.bytes.eq(s1.raw, raw)
+
+    // Split the handshake message across tiny records (2 bytes each, splitting the 4-byte header)
+    // and feed 1 byte at a time.
+    let frag = fragment_records(raw.view_of()[5..raw.len()], 2)
+    let s2 = sniffer_new()
+    for i in 0u64..frag.len() {
+        sniffer_feed(mut s2, frag.view_of()[i..i + 1])
+    }
+    assert s2.complete && s2.done
+    let info1 = capture_tls_info(s1.raw) ?? { assert false; return }
+    let info2 = capture_tls_info(s2.raw) ?? { assert false; return }
+    assert info1 == info2
+}
+
+test "HelloSniffer rejects malformed, non-TLS, and oversized inputs without trapping" {
+    let bads: Vec<Vec<u8>> = [
+        std.slice.to_vec(b"GET / HTTP/1.1\r\n\r\n")
+        std.slice.to_vec(b"\x16\x03\x01\x00\x00")
+        std.slice.to_vec(b"\x16\x03\x01\x40\x01\x01\x00\x00\x00")
+        std.slice.to_vec(b"\x16\x03\x01\x00\x05\x02\x00\x00\x01\x00")
+        std.slice.to_vec(b"\x16\x03\x01\x00\x05\x01\x02\x00\x00\x00")
+    ]
+    for bad in bads {
+        let s = sniffer_new()
+        sniffer_feed(mut s, bad)
+        assert s.done && !s.complete
+    }
+}
+
+test "captured browser fixtures produce expected TLS and HTTP/2 JSON reports" {
+    // Expected values match hello/fingerprint_tests.blood and h2/spec_tests.blood.
+    let cases = [
+        (CAPTURE_FIREFOX_161, CAPTURE_FIREFOX_161_H2, "9d42e90b0225e779f03141ddcd699df2", "t13d1517h2_8daaf6152771_3cbfd9057e0d", "6ea73faa8fc5aac76bded7bd238f6433", 3u32)
+        (CAPTURE_BRAVE_158_A, CAPTURE_BRAVE_158_H2, "c7ca15bedcdaff36cbbc930fcf916069", "t13d1516h2_8daaf6152771_806a8c22fdea", "52d84b11737d980aef856699f885ca86", 1u32)
+        (CAPTURE_BRAVE_158_B, CAPTURE_BRAVE_158_H2, "db02013b854227e09dc28b0f162e93a6", "t13d1516h2_8daaf6152771_806a8c22fdea", "52d84b11737d980aef856699f885ca86", 1u32)
+    ]
+    let brave_a_ja3n: str = ""
+    for (hello_hex, h2_hex, want_ja3, want_ja4, want_akamai, want_stream) in cases {
+        let raw_hello = capture(hello_hex)?
+        let raw_h2 = std.text.from_hex(h2_hex)?
+        let tls_info = capture_tls_info(raw_hello) ?? { assert false; return }
+        assert tls_info.ja3_hash == want_ja3
+        assert tls_info.ja4 == want_ja4
+        assert tls_info.sni == .Some("localhost")
+        assert tls_info.alpn == ["h2", "http/1.1"]
+        if want_ja3 == "c7ca15bedcdaff36cbbc930fcf916069" { brave_a_ja3n = tls_info.ja3n_hash.clone() }
+        if want_ja3 == "db02013b854227e09dc28b0f162e93a6" { assert tls_info.ja3n_hash == brave_a_ja3n }
+
+        let h2_info = capture_h2_info(bloody_impersonate.H2Opening.parse(raw_h2)?)
+        assert h2_info.akamai_fingerprint_hash == want_akamai
+        assert h2_info.first_stream == want_stream
+
+        let resp = CaptureResponse {
+            http_version: "h2", method: "GET", path: "/"
+            tls: .Some(tls_info), http2: .Some(h2_info)
+            headers: [":method: GET", ":path: /"]
+        }
+        let encoded = capture_json(resp)
+        let decoded: CaptureResponse = std.json.decode(encoded)?
+        assert decoded == resp
+    }
+}
+
+test "HTTP/1.1 capture preserves wire header order, handles HEAD, and refuses bad requests" {
+    let tls_info = capture_tls_info(capture(CAPTURE_FIREFOX_161)?)
+    let req = "GET /api/all?x=1 HTTP/1.1\r\nHost: localhost:5510\r\nX-First: one\r\nUser-Agent: test-agent\r\nX-Second: two\r\n\r\n"
+    let scan: u64 = 0
+    let out = std.bytes.Bytes.new()
+    assert capture_h1_step(req, mut scan, tls_info, mut out) is .Responded
+    let reply = http.parse_reply(out, false)?
+    assert reply.status == 200
+    assert http.reply_header(reply, "content-type")? == "application/json"
+    let got: CaptureResponse = std.json.decode(std.text.from_utf8_slice(reply.body)?)?
+    assert got.http_version == "HTTP/1.1"
+    assert got.method == "GET" && got.path == "/api/all?x=1"
+    assert got.http2 is .None
+    assert got.headers == ["Host: localhost:5510", "X-First: one", "User-Agent: test-agent", "X-Second: two"]
+    assert got.tls == tls_info
+
+    let head_scan: u64 = 0
+    let head_out = std.bytes.Bytes.new()
+    assert capture_h1_step("HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n", mut head_scan, .None, mut head_out) is .Responded
+    let head_reply = http.parse_reply(head_out, true)?
+    assert head_reply.status == 200 && head_reply.body.is_empty()
+
+    let bad_scan: u64 = 0
+    let bad_out = std.bytes.Bytes.new()
+    assert capture_h1_step("GET / HTTP/1.1\r\nBadHeaderNoColon\r\n\r\n", mut bad_scan, .None, mut bad_out) is .Refused
+    assert std.bytes.eq(bad_out.view_range(0, 12), "HTTP/1.1 400")
+}
+
+/// Runs a full in-memory TLS + HTTP/2 exchange between our `TlsClient` + `H2Client` and the
+/// capture server's sans-I/O handshake, `HelloSniffer`, `H2Opening.parse`, and `http.H2Conn`.
+priv fn in_memory_h2_exchange(p: bloody_impersonate.Profile, seed_n: u64, requests: Vec<(str, str)>) -> Vec<CaptureResponse>
+    fails { tls.CertWriteError, tls.ServerConfigError, tls.Error, bloody_impersonate.HelloError, bloody_impersonate.TlsError, std.json.Bad, std.Malformed } {
+    let pki = generate_localhost_pki(test_now(), [7; 32], [9; 32], [1; 16], [2; 16])?
+    let roots = tls.TrustStore.from_pem(tls.cert_pem(pki.ca_der))?
+    let server = capture_tls_server_from_pki(pki)?
+    let hs = server.handshake(test_seed(seed_n + 1000))
+    server.close()
+
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    let c_plain = std.bytes.Bytes.new()
+    let sniffer = sniffer_new()
+    let tls_client = try { bloody_impersonate.TlsClient.start(p.hello(), "localhost", test_seed(seed_n), mut to_server)? } catch {
+        err => {
+            let _ = hs.abort()
+            fail err
+        }
+    }
+    sniffer_feed(mut sniffer, to_server)
+
+    let (session, peer) = loop (hs = hs) {
+        let progress = try { hs.step(mut to_server, mut to_client)? } catch {
+            err => {
+                tls_client.close(mut c_plain)
+                fail err
+            }
+        }
+        match move progress {
+            .Established { session, peer } => break (session, peer)
+            .NeedMore { hs: next } => {
+                let mark = to_server.len()
+                try {
+                    let _ = tls_client.advance(roots, test_now(), mut to_client, mut c_plain, mut to_server)?
+                } catch {
+                    err => {
+                        tls_client.close(mut c_plain)
+                        let _ = next.abort()
+                        fail err
+                    }
+                }
+                sniffer_feed(mut sniffer, to_server.view_range(mark, to_server.len()))
+                continue(next)
+            }
+        }
+    }
+    let ok = peer.alpn == .Some("h2") && sniffer.complete
+    let tls_info = capture_tls_info(sniffer.raw)
+
+    let s_plain = std.bytes.Bytes.new()
+    let s_h2_out = std.bytes.Bytes.new()
+    let c_h2_out = std.bytes.Bytes.new()
+    let h2_state = capture_h2_start(tls_info, mut s_h2_out)
+    let h2_client = bloody_impersonate.H2Client.start(p.h2(), 1_048_576, mut c_h2_out)
+
+    // Deliver server SETTINGS to client.
+    if ok && seal_all(mut session, s_h2_out, mut to_client) {
+        s_h2_out.clear()
+        let _ = try tls_client.advance(roots, test_now(), mut to_client, mut c_plain, mut to_server)
+        let _ = try h2_client.advance(mut c_plain, mut c_h2_out)
+    } else {
+        ok = false
+    }
+
+    let raw_bodies: Vec<Vec<u8>> = []
+    if ok {
+        for (method, path) in requests {
+            let extra: Vec<bloody_impersonate.Header> = [bloody_impersonate.Header { name: "x-probe", value: p.name() }, bloody_impersonate.Header { name: "cookie", value: "a=1; b=2" }]
+            h2_client.send(request_fields(p.h2().pseudo_order, method, "localhost", path, extra), .None, [], mut c_h2_out)
+            for _ in 0u64..1000 {
+                if !c_h2_out.is_empty() {
+                    if (try tls_client.seal(c_h2_out, mut to_server)).is_err() { break }
+                    c_h2_out.clear()
+                }
+                let mark = s_plain.len()
+                while !((session.open(mut to_server, mut s_plain, mut to_client) ?? .PeerClosed) is .NeedMore | .PeerClosed) {}
+                if s_plain.len() > mark { capture_h2_sniff(mut h2_state, s_plain.view_range(mark, s_plain.len())) }
+                if !s_plain.is_empty() {
+                    let _ = capture_h2_feed(mut h2_state, mut s_plain, mut s_h2_out)
+                    if !s_h2_out.is_empty() {
+                        if !seal_all(mut session, s_h2_out, mut to_client) { break }
+                        s_h2_out.clear()
+                    }
+                }
+                if !to_client.is_empty() {
+                    let _ = try tls_client.advance(roots, test_now(), mut to_client, mut c_plain, mut to_server)
+                }
+                if (try h2_client.advance(mut c_plain, mut c_h2_out)).ok() is .Some(.Some(r)) {
+                    if r.status == 200 { raw_bodies.push(r.body) }
+                    break
+                }
+            }
+        }
+    }
+    session.abort()
+    tls_client.close(mut std.bytes.Bytes.new())
+    assert ok
+    let results: Vec<CaptureResponse> = []
+    for body in raw_bodies {
+        let body_str = std.text.from_utf8_slice(body)?
+        results.push(std.json.decode<CaptureResponse>(body_str)?)
+    }
+    results
+}
+
+test "full in-memory TlsClient + H2Client exchange matches each browser's fingerprints" {
+    let cases = [
+        (bloody_impersonate.Profile.Chrome154, "bd4930bd9b000ee684830e44bab76fdf", "t13d1517h2_8daaf6152771_cb7bf5808d99", "52d84b11737d980aef856699f885ca86")
+        (bloody_impersonate.Profile.Firefox160, "f9c6a2c424206e61efb6c1a6325596b5", "t13d1517h2_8daaf6152771_3cbfd9057e0d", "6ea73faa8fc5aac76bded7bd238f6433")
+        (bloody_impersonate.Profile.Safari260, "e705d4fe76d15abbdc3665ddc02b25c0", "t13d2014h2_a09f3c656075_d0a99439f9b1", "c52879e43202aeb92740be6e8c86ea96")
+    ]
+    for (p, want_ja3n, want_ja4, want_akamai) in cases {
+        let replies = in_memory_h2_exchange(p, 11, [("GET", "/first"), ("POST", "/second?q=1")])?
+        assert replies.len() == 2
+        assert replies[0].http_version == "h2" && replies[0].method == "GET" && replies[0].path == "/first"
+        assert replies[1].http_version == "h2" && replies[1].method == "POST" && replies[1].path == "/second?q=1"
+        for r in replies {
+            let t = r.tls ?? { assert false; return }
+            let h = r.http2 ?? { assert false; return }
+            assert t.ja3n_hash == want_ja3n
+            assert t.ja4 == want_ja4
+            assert t.sni == .Some("localhost")
+            assert h.akamai_fingerprint_hash == want_akamai
+            assert r.headers.contains("x-probe: ${p.name()}")
+            assert r.headers.contains("cookie: a=1") && r.headers.contains("cookie: b=2")
+        }
+    }
+}
+
+test "full in-memory TlsClient + HTTP/1.1 exchange negotiates http/1.1 and returns JSON" {
+    let pki = generate_localhost_pki(test_now(), [7; 32], [9; 32], [3; 16], [4; 16])?
+    let roots = tls.TrustStore.from_pem(tls.cert_pem(pki.ca_der))?
+    let server = capture_tls_server_from_pki(pki)?
+    let hs = server.handshake(test_seed(42))
+    server.close()
+
+    let spec = bloody_impersonate.Profile.Firefox160.hello()
+    for i in 0u64..spec.extensions.len() {
+        if spec.extensions[i] is .Alpn { .. } {
+            spec.extensions[i] = .Alpn { protocols: ["http/1.1"] }
+        }
+    }
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    let c_plain = std.bytes.Bytes.new()
+    let sniffer = sniffer_new()
+    let tls_client = try { bloody_impersonate.TlsClient.start(spec, "localhost", test_seed(9), mut to_server)? } catch {
+        err => {
+            let _ = hs.abort()
+            fail err
+        }
+    }
+    sniffer_feed(mut sniffer, to_server)
+
+    let (session, peer) = loop (hs = hs) {
+        let progress = try { hs.step(mut to_server, mut to_client)? } catch {
+            err => {
+                tls_client.close(mut c_plain)
+                fail err
+            }
+        }
+        match move progress {
+            .Established { session, peer } => break (session, peer)
+            .NeedMore { hs: next } => {
+                let mark = to_server.len()
+                try {
+                    let _ = tls_client.advance(roots, test_now(), mut to_client, mut c_plain, mut to_server)?
+                } catch {
+                    err => {
+                        tls_client.close(mut c_plain)
+                        let _ = next.abort()
+                        fail err
+                    }
+                }
+                sniffer_feed(mut sniffer, to_server.view_range(mark, to_server.len()))
+                continue(next)
+            }
+        }
+    }
+    let alpn_ok = peer.alpn == .Some("http/1.1") && sniffer.complete
+    let tls_info = capture_tls_info(sniffer.raw)
+    let req = "GET /h1-check HTTP/1.1\r\nHost: localhost\r\nX-Order: alpha\r\nUser-Agent: custom-h1\r\n\r\n"
+    let sent_ok = (try tls_client.seal(req, mut to_server)).is_ok()
+    let s_plain = std.bytes.Bytes.new()
+    while !((session.open(mut to_server, mut s_plain, mut to_client) ?? .PeerClosed) is .NeedMore | .PeerClosed) {}
+    let scan: u64 = 0
+    let h1_out = std.bytes.Bytes.new()
+    let step = capture_h1_step(s_plain, mut scan, tls_info, mut h1_out)
+    let sealed_ok = seal_all(mut session, h1_out, mut to_client)
+    let _ = try tls_client.advance(roots, test_now(), mut to_client, mut c_plain, mut to_server)
+    session.abort()
+    tls_client.close(mut std.bytes.Bytes.new())
+
+    assert alpn_ok && sent_ok && sealed_ok && step is .Responded
+    let reply = http.parse_reply(c_plain, false)?
+    assert reply.status == 200
+    let got: CaptureResponse = std.json.decode(std.text.from_utf8_slice(reply.body)?)?
+    assert got.http_version == "HTTP/1.1" && got.method == "GET" && got.path == "/h1-check"
+    assert got.http2 is .None
+    assert got.headers == ["Host: localhost", "X-Order: alpha", "User-Agent: custom-h1"]
+    let t = got.tls ?? { assert false; return }
+    assert t.alpn == ["http/1.1"] && t.sni == .Some("localhost")
+}

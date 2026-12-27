@@ -1,0 +1,343 @@
+/// Response body decompression for `Content-Encoding` (RFC 9110 §8.4): gzip (`x-gzip`), deflate
+/// (zlib or raw RFC 1951), brotli, zstd, and `identity`, undone last to first under a byte cap.
+/// Both buffered (`Session.request`) and streaming (`ResponseStream.read`) decode all five codings
+/// (and stacks of them), with streaming output bounded to `STREAM_DECODE_STEP` per read.
+/// Tests: session/decode_tests.blood, session/deflate_tests.blood, session/brotli_tests.blood.
+namespace bloody_impersonate
+
+/// Most stacked non-identity codings accepted on one body.
+priv const DECODE_LAYERS_MAX: u64 = 8
+/// Most decoded bytes produced by one incremental decompression read, bounding expansion.
+priv const STREAM_DECODE_STEP: u64 = 65_536
+
+/// Why a response body could not be decoded.
+@derive(Copy, Eq, Show)
+pub enum DecodeError {
+    /// A Content-Encoding token this client does not know.
+    Unknown
+    /// The encoded bytes are damaged or truncated.
+    Broken
+    /// Decoding would produce more bytes than allowed.
+    TooLarge
+}
+
+@derive(Copy)
+priv enum Coding { Gzip, Deflate, Brotli, Zstd }
+
+/// Parses a comma-separated `Content-Encoding` header list in header order, skipping blanks and
+/// `identity`.
+priv fn parse_codings(encodings: str) -> Vec<Coding> fails { DecodeError } {
+    let stack: Vec<Coding> = []
+    for raw in encodings.split(",") {
+        let tok = std.text.lower(trim_ows(raw))
+        if tok.is_empty() || tok == "identity" { continue }
+        let coding: Coding = match tok {
+            "gzip" | "x-gzip" => .Gzip
+            "deflate" => .Deflate
+            "br" => .Brotli
+            "zstd" => .Zstd
+            _ => fail .Unknown
+        }
+        if stack.len() >= DECODE_LAYERS_MAX { fail .Broken }
+        stack.push(coding)
+    }
+    stack
+}
+
+/// Undoes the comma-separated `Content-Encoding` list `encodings` on `body` from last to first,
+/// capping output at `max` bytes at every step. An empty body stays empty.
+priv fn decode_body(encodings: str, move body: Vec<u8>, max: u64) -> Vec<u8> fails { DecodeError } {
+    if body.is_empty() { return body }
+    let stack = parse_codings(encodings)?
+    let cur = move body
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        cur = decode_one(stack[i], cur.view_of(), max)?
+    }
+    if cur.len() > max { fail .TooLarge }
+    cur
+}
+
+priv fn decode_one(coding: Coding, src: [u8], max: u64) -> Vec<u8> fails { DecodeError } {
+    match coding {
+        .Gzip => try {
+            std.compress.gzip.decompress(src, max)?
+        } catch {
+            std.compress.gzip.Error.OutputTooLarge => fail .TooLarge
+            _ => fail .Broken
+        }
+        .Deflate => decode_deflate(src, max)?
+        .Brotli => try {
+            brotli.decompress(src, max)?
+        } catch {
+            brotli.Error.OutputTooLarge => fail .TooLarge
+            _ => fail .Broken
+        }
+        .Zstd => try {
+            std.compress.zstd.decompress(src, max)?
+        } catch {
+            std.compress.zstd.Error.OutputTooLarge | std.compress.zstd.Error.WindowTooLarge => fail .TooLarge
+            _ => fail .Broken
+        }
+    }
+}
+
+/// RFC 9110 §8.4.2 specifies zlib (RFC 1950) for `deflate`, but some servers send raw RFC 1951
+/// deflate; try zlib first and fall back to raw deflate unless zlib hit `max` or failed Adler-32.
+priv fn decode_deflate(src: [u8], max: u64) -> Vec<u8> fails { DecodeError } {
+    try {
+        std.compress.deflate.inflate_zlib(src, std.compress.deflate.Options { max_out: max })?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => fail .TooLarge
+        std.compress.deflate.Error.ChecksumMismatch => fail .Broken
+        _ => try {
+            std.compress.deflate.inflate_raw(src, max)?
+        } catch {
+            std.compress.deflate.Error.OutputTooLarge => fail .TooLarge
+            _ => fail .Broken
+        }
+    }
+}
+
+/// One incremental layer in a streaming `Content-Encoding` pipeline.
+priv enum StreamLayer {
+    Empty
+    Gzip { dec: std.compress.gzip.Decoder, done: bool }
+    Deflate { dec: DeflateDecoder, done: bool }
+    Brotli { dec: BrotliDecoder, done: bool }
+    Zstd { dec: std.compress.zstd.Decoder, done: bool }
+}
+
+/// Result of pulling one bounded step from a `StreamDecoder`.
+@derive(Copy, Eq, Show)
+priv enum StreamDecodeStep {
+    /// Appended `1..=STREAM_DECODE_STEP` decoded bytes to `out`.
+    Produced
+    /// Needs more wire bytes pushed into `stream_decoder_wire_in`.
+    NeedWire
+    /// Finished cleanly with no more decoded bytes.
+    Done
+}
+
+/// Incremental `Content-Encoding` state for `ResponseStream`.
+priv struct StreamDecoder {
+    /// Empty when uncompressed (`identity`) or refused.
+    priv layers: Vec<StreamLayer>
+    /// Staged input per layer (`inputs[0]` receives wire bytes; `inputs[i]` receives `layers[i - 1]`'s output).
+    priv inputs: Vec<std.bytes.Bytes>
+    /// Named error when the header carries an unknown coding or too many layers.
+    priv refuse: Option<DecodeError>
+    priv scratch: Vec<u8>
+    priv done: bool
+}
+
+priv fn new_stream_decoder(encodings: str) -> StreamDecoder {
+    let parsed: Result<Vec<Coding>, DecodeError> = try parse_codings(encodings)
+    let stack = match move parsed {
+        .Ok(s) => s
+        .Err(error) => return StreamDecoder { layers: [], inputs: [], refuse: .Some(error), scratch: [], done: false }
+    }
+    if stack.is_empty() {
+        return StreamDecoder { layers: [], inputs: [], refuse: .None, scratch: [], done: false }
+    }
+    let layers: Vec<StreamLayer> = []
+    let inputs: Vec<std.bytes.Bytes> = []
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        let layer: StreamLayer = match stack[i] {
+            .Gzip => .Gzip { dec: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }), done: false }
+            .Deflate => .Deflate { dec: new_deflate_decoder(.Auto), done: false }
+            .Brotli => .Brotli { dec: new_brotli_decoder(), done: false }
+            .Zstd => .Zstd { dec: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX }), done: false }
+        }
+        layers.push(move layer)
+        inputs.push(std.bytes.Bytes.new())
+    }
+    StreamDecoder { layers, inputs, refuse: .None, scratch: [], done: false }
+}
+
+priv fn stream_decoder_is_plain(sd: StreamDecoder) -> bool { sd.layers.is_empty() && sd.refuse is .None }
+
+/// Appends wire bytes to the outermost layer's input buffer.
+priv fn stream_decoder_feed(mut sd: StreamDecoder, bytes: [u8]) {
+    if !sd.inputs.is_empty() { sd.inputs[0].push_bytes(bytes) }
+}
+
+/// Pulls at most `STREAM_DECODE_STEP` decoded bytes into `out`.
+priv fn stream_decoder_pull(mut sd: StreamDecoder, wire_eof: bool, saw_wire: bool, mut out: std.bytes.Bytes) -> StreamDecodeStep fails { DecodeError } {
+    if sd.done { return .Done }
+    if sd.refuse is .Some(error) {
+        if wire_eof && !saw_wire {
+            sd.done = true
+            return .Done
+        }
+        if saw_wire { fail error }
+        return .NeedWire
+    }
+    if sd.layers.is_empty() {
+        if wire_eof { sd.done = true; return .Done }
+        return .NeedWire
+    }
+    if wire_eof && !saw_wire {
+        sd.done = true
+        return .Done
+    }
+    let last = sd.layers.len() - 1
+    match pull_layer(mut sd.layers, mut sd.inputs, mut sd.scratch, last, wire_eof)? {
+        .Produced => {
+            out.push_bytes(sd.scratch.view_of())
+            .Produced
+        }
+        .NeedWire => .NeedWire
+        .Done => {
+            sd.done = true
+            .Done
+        }
+    }
+}
+
+priv fn layer_is_done(layer: StreamLayer) -> bool {
+    match layer {
+        .Empty => true
+        .Gzip { done, .. } => done
+        .Deflate { done, .. } => done
+        .Brotli { done, .. } => done
+        .Zstd { done, .. } => done
+    }
+}
+
+priv fn step_layer_push(mut layers: Vec<StreamLayer>, idx: u64, chunk: [u8], max_out: u64, mut out: Vec<u8>) -> (u64, u64) fails { DecodeError } {
+    let layer = std.mem.replace(mut layers[idx], .Empty)
+    match move layer {
+        .Gzip { dec, done } => {
+            let res: Result<(u64, u64), std.compress.gzip.Error> = try dec.push_bounded(chunk, max_out, mut out)
+            layers[idx] = .Gzip { dec, done }
+            match res {
+                .Ok(pair) => pair
+                .Err(std.compress.gzip.Error.OutputTooLarge) => fail .TooLarge
+                .Err(_) => fail .Broken
+            }
+        }
+        .Deflate { dec, done } => {
+            let res: Result<(u64, u64), DecodeError> = try deflate_push_bounded(mut dec, chunk, max_out, mut out)
+            layers[idx] = .Deflate { dec, done }
+            res?
+        }
+        .Brotli { dec, done } => {
+            let res: Result<(u64, u64), DecodeError> = try brotli_push_bounded(mut dec, chunk, max_out, mut out)
+            layers[idx] = .Brotli { dec, done }
+            res?
+        }
+        .Zstd { dec, done } => {
+            let res: Result<(u64, u64), std.compress.zstd.Error> = try dec.push_bounded(chunk, max_out, mut out)
+            layers[idx] = .Zstd { dec, done }
+            match res {
+                .Ok(pair) => pair
+                .Err(std.compress.zstd.Error.OutputTooLarge) | .Err(std.compress.zstd.Error.WindowTooLarge) => fail .TooLarge
+                .Err(_) => fail .Broken
+            }
+        }
+        .Empty => fail .Broken
+    }
+}
+
+priv fn step_layer_finish(mut layers: Vec<StreamLayer>, idx: u64, max_out: u64, mut out: Vec<u8>) -> (u64, bool) fails { DecodeError } {
+    let layer = std.mem.replace(mut layers[idx], .Empty)
+    match move layer {
+        .Gzip { dec, done } => {
+            if done {
+                layers[idx] = .Gzip { dec, done: true }
+                return (0, true)
+            }
+            let res: Result<u64, std.compress.gzip.Error> = try dec.finish_bounded(max_out, mut out)
+            let finished = dec.is_finished()
+            layers[idx] = .Gzip { dec, done: finished }
+            match res {
+                .Ok(made) => (made, finished)
+                .Err(std.compress.gzip.Error.OutputTooLarge) => fail .TooLarge
+                .Err(_) => fail .Broken
+            }
+        }
+        .Deflate { dec, done } => {
+            if done {
+                layers[idx] = .Deflate { dec, done: true }
+                return (0, true)
+            }
+            let res: Result<(u64, bool), DecodeError> = try deflate_finish(mut dec, max_out, mut out)
+            let finished = match res { .Ok((_, f)) => f, .Err(_) => false }
+            layers[idx] = .Deflate { dec, done: finished }
+            res?
+        }
+        .Brotli { dec, done } => {
+            if done {
+                layers[idx] = .Brotli { dec, done: true }
+                return (0, true)
+            }
+            let res: Result<(u64, bool), DecodeError> = try brotli_finish(mut dec, max_out, mut out)
+            let finished = match res { .Ok((_, f)) => f, .Err(_) => false }
+            layers[idx] = .Brotli { dec, done: finished }
+            res?
+        }
+        .Zstd { dec, done } => {
+            if done {
+                layers[idx] = .Zstd { dec, done: true }
+                return (0, true)
+            }
+            let before = out.len()
+            let res: Result<u64, std.compress.zstd.Error> = try dec.finish_reuse(mut out)
+            layers[idx] = .Zstd { dec, done: res.is_ok() }
+            match res {
+                .Ok(_) => (out.len() - before, true)
+                .Err(std.compress.zstd.Error.OutputTooLarge) | .Err(std.compress.zstd.Error.WindowTooLarge) => fail .TooLarge
+                .Err(_) => fail .Broken
+            }
+        }
+        .Empty => (0, true)
+    }
+}
+
+/// Pulls up to `STREAM_DECODE_STEP` decoded bytes from `layers[idx]` into `scratch`.
+priv fn pull_layer(
+    mut layers: Vec<StreamLayer>,
+    mut inputs: Vec<std.bytes.Bytes>,
+    mut scratch: Vec<u8>,
+    idx: u64,
+    wire_eof: bool,
+) -> StreamDecodeStep fails { DecodeError } {
+    if layer_is_done(layers[idx]) { return .Done }
+    // First drain any output or input already staged inside this decoder without pulling more.
+    scratch.clear()
+    let (_, drained) = step_layer_push(mut layers, idx, b"", STREAM_DECODE_STEP, mut scratch)?
+    if drained > 0 { return .Produced }
+    loop {
+        if !inputs[idx].is_empty() {
+            let chunk_len = std.num.min(inputs[idx].len(), STREAM_DECODE_STEP)
+            scratch.clear()
+            let (taken, made) = step_layer_push(mut layers, idx, inputs[idx].view_range(0, chunk_len), STREAM_DECODE_STEP, mut scratch)?
+            inputs[idx].consume(taken)
+            if made > 0 { return .Produced }
+            if taken == 0 { fail .Broken }
+            continue
+        }
+        if idx == 0 {
+            if !wire_eof { return .NeedWire }
+        } else {
+            match pull_layer(mut layers, mut inputs, mut scratch, idx - 1, wire_eof)? {
+                .Produced => {
+                    inputs[idx].push_bytes(scratch.view_of())
+                    continue
+                }
+                .NeedWire => return .NeedWire
+                .Done => ()
+            }
+        }
+        // Upstream finished and `inputs[idx]` is empty: flush the tail under the same step cap.
+        scratch.clear()
+        let (made, finished) = step_layer_finish(mut layers, idx, STREAM_DECODE_STEP, mut scratch)?
+        if made > 0 { return .Produced }
+        if finished { return .Done }
+        fail .Broken
+    }
+}

@@ -1,0 +1,15 @@
+/// Fetch a page as Chrome and print its status, Content-Type header, and body length.
+///
+/// `blood run bloody_impersonate.examples.fetch.main -- [URL]`
+namespace bloody_impersonate.examples
+
+pub fn bloody_impersonate.examples.fetch.main()
+    needs { std.sys.Env, std.sys.Stdio, std.sys.TlsRoots, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { tls.Error, std.sys.IoError, bloody_impersonate.RequestError } {
+    let url = std.os.args().get_cloned(0) ?? "https://example.com"
+    let s = bloody_impersonate.Session.new(bloody_impersonate.SessionOptions { profile: .Chrome154 })?
+    defer { s.close() }
+    let r = s.get(url)?
+    let ct = r.header("content-type") ?? "(none)"
+    std.sys.Stdio.write_out("status=${r.status} content-type=$ct len=${r.body.len()}\n")?
+}

@@ -1,0 +1,8 @@
+/// Workspace grouping the `bloody_impersonate` library, its CLI tools, and runnable examples.
+Workspace {
+    members: [".", "tools", "examples"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
