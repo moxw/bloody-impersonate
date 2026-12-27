@@ -22,6 +22,8 @@ priv struct Step {
     priv method: str = "GET"
     /// Seconds on the client's clock since the first step.
     priv at: u64 = 0
+    /// Seconds between reading the last of the answer and closing its stream.
+    priv held: u64 = 0
     /// Happens to the connection of server `to` while this request waits for its answer.
     priv fate: Fate = .Kept
     priv to: u64 = 0
@@ -210,6 +212,20 @@ priv fn plant_ticket(mut s: Session) {
     s.links.push_linear(move l)
 }
 
+/// Reads the answer at second `at` and closes its stream `held` seconds later.
+priv fn visit_and_hold(mut s: Session, move r: Request, at: u64, held: u64) -> str
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let text = std.bytes.Bytes.new()
+    let stream = provide { Later(at * 1_000_000_000) } {
+        let got = s.open(move r) ?? return "not opened"
+        while got.read(mut text) ?? false {}
+        got
+    }
+    let status = stream.status
+    provide { Later((at + held) * 1_000_000_000) } { stream.close(mut s) }
+    "$status ${text.view_of().to_str() ?? "?"}"
+}
+
 /// Plays the client's part in `steps`, and answers how each ended. The connection of step `ticket_at` gets a ticket.
 priv fn walk_steps(ports: Vec<u16>, pki: TestPki, profile: Profile, steps: Vec<Step>, ticket_at: u64) -> Vec<str>
     needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
@@ -217,8 +233,11 @@ priv fn walk_steps(ports: Vec<u16>, pki: TestPki, profile: Profile, steps: Vec<S
     let s = Session.with_roots(SessionOptions { profile, timeout_ms: 4000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return ends
     for i in 0..steps.len() {
         let step = steps[i]
-        provide { Later(step.at * 1_000_000_000) } {
-            ends.push(visit(mut s, Request { url: "https://$HOST:${ports[step.host]}/a", method: step.method.clone() }))
+        let r = Request { url: "https://$HOST:${ports[step.host]}/a", method: step.method.clone() }
+        if step.held == 0 {
+            provide { Later(step.at * 1_000_000_000) } { ends.push(visit(mut s, move r)) }
+        } else {
+            ends.push(visit_and_hold(mut s, move r, step.at, step.held))
         }
         if !ends[i].starts_with("200 ") { break }
         if i == ticket_at { plant_ticket(mut s) }
@@ -291,15 +310,17 @@ test "past the limit the connection unused the longest goes first, and its ticke
     }
 }
 
-test "100 hosts leave no more than the limit open, the last ones used" {
+test "many hosts leave no more than the limit open, the last ones used" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        let steps = range(0, 100)
-        steps.append_move(range(100 - IDLE_LINKS_MAX, 100))
+        // No more, as some systems allow a process only 256 descriptors.
+        let hosts = IDLE_LINKS_MAX + 13
+        let steps = range(0, hosts)
+        steps.append_move(range(hosts - IDLE_LINKS_MAX, hosts))
         steps.push(Step { host: 0 })
-        let walked = run_walks(100, .Firefox160, [steps], NO_TICKET)?
+        let walked = run_walks(hosts, .Firefox160, [steps], NO_TICKET)?
         let saw = walked[0].clone()
-        let fresh = [i for i in 0u64..100]
-        fresh.push(100 + IDLE_LINKS_MAX)
+        let fresh = [i for i in 0..hosts]
+        fresh.push(hosts + IDLE_LINKS_MAX)
         assert fresh_steps(saw) == fresh
     }
 }
@@ -341,6 +362,30 @@ test "a connection idle for longer than the browser keeps one is closed as that 
             let says_goaway = host == 0 && profile.h2().goaway_on_close
             assert saw[2].bye == if says_goaway { goaway.to_vec() } else { [] }
         }
+    }
+}
+
+test "a connection is idle from the end of its answer, not from when its stream is closed" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for host in [0u64, 1] {
+            // Held for less than the limit, then for more.
+            let steps: Vec<Step> = [Step { host, held: 200 }, Step { host, at: 200, held: 301 }, Step { host, method: "POST", at: 501 }]
+            let walked = run_walks(2, .Chrome154, [steps], NO_TICKET)?
+            assert fresh_steps(walked[0]) == [0, 2]
+        }
+    }
+}
+
+test "a full house gives up the connection of a stream closed late, not one used since" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // Server 32 answers first and its stream is closed last.
+        let steps: Vec<Step> = [Step { host: h, at: 100 } for h in 0..IDLE_LINKS_MAX]
+        steps.push(Step { host: IDLE_LINKS_MAX, at: 50, held: 100 })
+        for h in [0u64, IDLE_LINKS_MAX] { steps.push(Step { host: h, at: 150 }) }
+        let walked = run_walks(IDLE_LINKS_MAX + 1, .Chrome154, [steps], NO_TICKET)?
+        let fresh = [i for i in 0..=IDLE_LINKS_MAX]
+        fresh.push(IDLE_LINKS_MAX + 2)
+        assert fresh_steps(walked[0]) == fresh
     }
 }
 

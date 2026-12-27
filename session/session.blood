@@ -367,10 +367,9 @@ priv fn Session.open_once(mut s: Session, mut f: HeaderFacts, extra: Vec<Header>
 }
 
 /// Puts a still-usable connection back into `s.links`, or closes it otherwise.
-priv fn Session.return_link(mut s: Session, move link: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Session.return_link(mut s: Session, move link: Link) needs { std.sys.Net, std.sys.Poll } {
     s.collect_tickets(mut link)
     if link.usable {
-        link.idle_since = std.sys.Clock.now()
         s.links.push_linear(move link)
         let n = s.links.len_linear()
         if n > IDLE_LINKS_MAX {
