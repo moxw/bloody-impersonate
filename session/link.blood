@@ -67,6 +67,10 @@ priv struct Link {
     priv is_h2: bool
     /// Whether another request can go out.
     priv usable: bool
+    /// When it was last put away, on `Clock.now`.
+    priv idle_since: u64
+    /// Nanoseconds it may sit idle and still be used again.
+    priv idle_max: u64
     /// Arrived and not yet read.
     priv rx: std.bytes.Bytes
     /// To be sent with whatever goes out next.
@@ -76,6 +80,19 @@ priv struct Link {
 priv const H2_REFUSED_STREAM: u32 = 7
 /// The most of an HTTP/1.1 request sealed and sent at once, so that no big body is held sealed too.
 priv const H1_SEND_STEP: u64 = 262144
+
+/// Nanoseconds a browser keeps an idle connection. Something on the way may forget one without a
+/// word, and a request sent on it then gets no answer at all. Chromium's is
+/// `used_idle_socket_timeout`; Firefox's are `network.http.keep-alive.timeout` and
+/// `network.http.http2.timeout`. Safari's isn't published, so it gets the shortest.
+priv fn idle_limit(family: HeaderFamily, is_h2: bool) -> u64 {
+    let seconds: u64 = match family {
+        .Chromium => 300
+        .Firefox => if is_h2 { 170 } else { 115 }
+        .Safari17 | .Safari18 => 115
+    }
+    seconds * 1_000_000_000
+}
 
 /// Response status, headers and protocol state right after the head arrives on a `Link`.
 priv struct LinkHead {
@@ -112,7 +129,8 @@ priv fn open_link(options: SessionOptions, url: http.Url, roots: tls.TrustStore,
         tx.clear()
         h2 = .Some(client)
     }
-    Link { to: "${url.host}:${url.port}", conn, h2, is_h2, usable: true, rx: std.bytes.Bytes.new(), tx }
+    let idle_max = idle_limit(profile_headers(profile).family, is_h2)
+    Link { to: "${url.host}:${url.port}", conn, h2, is_h2, usable: true, idle_since: 0, idle_max, rx: std.bytes.Bytes.new(), tx }
 }
 
 priv fn close_link(move l: Link) needs { std.sys.Net, std.sys.Poll } {
