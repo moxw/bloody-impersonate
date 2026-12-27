@@ -375,12 +375,6 @@ priv fn wait_fd_with(
     }
 }
 
-/// Waits until `fd` can be read, or written when `write` is set.
-priv fn wait_fd(fd: std.os.Fd, mut poller: std.sys.Poller, write: bool, deadline: u64) needs { std.sys.Poll, std.sys.Clock } fails { ConnError } {
-    let events: Vec<std.sys.PollEvent> = []
-    wait_fd_with(fd, mut poller, mut events, write, deadline)?
-}
-
 /// Writes out all of `tx`.
 priv fn flush_fd(fd: std.os.Fd, mut poller: std.sys.Poller, mut tx: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ConnError } {
     let events: Vec<std.sys.PollEvent> = []

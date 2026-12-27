@@ -291,7 +291,7 @@ priv fn link_open_head_h1(mut l: Link, f: HeaderFacts, headers: Vec<Header>, bod
     } catch {
         error => {
             let (status, resp_headers) = answer_before_hangup(mut l, mut reply, move error)?
-            let wire_done = h1_is_done(reply)
+            let wire_done = reply.done
             return LinkHead { status, headers: resp_headers, h1: .Some(reply), wire_done }
         }
     }
@@ -301,7 +301,7 @@ priv fn link_open_head_h1(mut l: Link, f: HeaderFacts, headers: Vec<Header>, bod
             error => fail Lost { error: .H1 { error }, again: if error is .Truncated { .IfIdempotent } else { .Never } }
         }
         if got is .Some((status, resp_headers)) {
-            let wire_done = h1_is_done(reply)
+            let wire_done = reply.done
             if wire_done { l.usable = open && h1_keeps_open(reply, l.rx) }
             return LinkHead { status, headers: resp_headers, h1: .Some(reply), wire_done }
         }
@@ -394,12 +394,12 @@ priv fn link_read_wire(
         failed = true
         fail .Connection { error: .CutShort }
     }
-    h1_set_max_body(mut reply, max_total)
+    reply.max_body = max_total
     loop {
         let before = out.len()
-        if !l.rx.is_empty() || h1_is_done(reply) || h1_peer_closed(reply) {
+        if !l.rx.is_empty() || reply.done || reply.peer_closed {
             let rx_before = l.rx.len()
-            let done = try { h1_advance_body(mut reply, mut l.rx, h1_peer_closed(reply), max_take, mut out)? } catch {
+            let done = try { h1_advance_body(mut reply, mut l.rx, reply.peer_closed, max_take, mut out)? } catch {
                 error => {
                     failed = true
                     l.usable = false
@@ -435,7 +435,7 @@ priv fn link_read_wire(
                 fail lost.error
             }
         }
-        if !open { h1_mark_closed(mut reply) }
+        if !open { reply.peer_closed = true }
     }
 }
 

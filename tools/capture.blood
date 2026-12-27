@@ -373,10 +373,6 @@ priv fn capture_h2_start(tls_info: Option<CaptureTls>, mut out: std.bytes.Bytes)
 priv fn capture_h2_sniff(mut st: CaptureH2State, fresh: [u8]) {
     if st.opening_done || fresh.len == 0 { return }
     let room = MAX_H2_OPENING_BYTES - st.raw_opening.len()
-    if room == 0 {
-        st.opening_done = true
-        return
-    }
     let take = std.num.min(room, fresh.len)
     st.raw_opening.push_bytes(fresh[0..take])
     if (try bloody_impersonate.H2Opening.parse(st.raw_opening)).ok() is .Some(o) {
@@ -480,14 +476,17 @@ priv fn generate_localhost_pki(now: std.time.Timestamp, ca_key: [u8; 32], leaf_k
     LocalhostPki { ca_der, leaf_der, leaf_key_pem }
 }
 
-priv fn capture_tls_server_from_pki(pki: LocalhostPki) -> tls.TlsServer fails { tls.ServerConfigError } {
-    let key = tls.ServerKey.from_pem(pki.leaf_key_pem)?
-    let identity = tls.ServerIdentity { chain: [pki.leaf_der.clone()], key: move key, names: ["localhost"] }
+priv fn capture_server_of(move identity: tls.ServerIdentity) -> tls.TlsServer fails { tls.ServerConfigError } {
     tls.TlsServer.from_config(tls.ServerConfig {
         identities: [move identity]
         fallback: .Some(0)
         alpn: ["h2", "http/1.1"]
     })?
+}
+
+priv fn capture_tls_server_from_pki(pki: LocalhostPki) -> tls.TlsServer fails { tls.ServerConfigError } {
+    let key = tls.ServerKey.from_pem(pki.leaf_key_pem)?
+    capture_server_of(tls.ServerIdentity { chain: [pki.leaf_der.clone()], key: move key, names: ["localhost"] })?
 }
 
 priv fn build_capture_server(cfg: CaptureArgs, now: std.time.Timestamp, mut ca_pem_out: std.bytes.Bytes) -> tls.TlsServer
@@ -500,13 +499,7 @@ priv fn build_capture_server(cfg: CaptureArgs, now: std.time.Timestamp, mut ca_p
         } catch {
             err => fail CaptureFailed { text: "invalid certificate or key PEM: ${std.text.show(err)}" }
         }
-        return try {
-            tls.TlsServer.from_config(tls.ServerConfig {
-                identities: [move identity]
-                fallback: .Some(0)
-                alpn: ["h2", "http/1.1"]
-            })?
-        } catch {
+        return try { capture_server_of(move identity)? } catch {
             err => fail CaptureFailed { text: "invalid TLS server config: ${std.text.show(err)}" }
         }
     }
@@ -635,6 +628,19 @@ priv fn finish_session(move session: tls.Session, clean: bool, fd: std.os.Fd, mu
     }
 }
 
+/// Opens every whole record in `rx`. Answers whether the peer closed, and whether a record was bad
+/// or `plain` grew past `most`.
+priv fn open_records(mut session: tls.Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes, most: u64) -> (bool, bool) {
+    loop {
+        match (try session.open(mut rx, mut plain, mut tx)) {
+            .Ok(.Data) | .Ok(.Handled) => if plain.len() > most { return (false, true) }
+            .Ok(.NeedMore) => return (false, false)
+            .Ok(.PeerClosed) => return (true, false)
+            .Err(_) => return (false, true)
+        }
+    }
+}
+
 priv fn serve_h2_conn(
     move session: tls.Session,
     id: u64,
@@ -661,28 +667,8 @@ priv fn serve_h2_conn(
         return
     }
     loop {
-        let peer_closed = false
-        let open_err = false
         let mark = plain.len()
-        loop {
-            match (try session.open(mut rx, mut plain, mut tx)) {
-                .Ok(.Data) | .Ok(.Handled) => {
-                    if plain.len() > 2_097_152 {
-                        open_err = true
-                        break
-                    }
-                }
-                .Ok(.NeedMore) => break
-                .Ok(.PeerClosed) => {
-                    peer_closed = true
-                    break
-                }
-                .Err(_) => {
-                    open_err = true
-                    break
-                }
-            }
-        }
+        let (peer_closed, open_err) = open_records(mut session, mut rx, mut plain, mut tx, 2_097_152)
         if plain.len() > mark {
             capture_h2_sniff(mut st, plain.view_range(mark, plain.len()))
             if !h2_saved && st.opening_done {
@@ -737,27 +723,7 @@ priv fn serve_h1_conn(
     let req_deadline = std.num.min(bloody_impersonate.deadline_in(FIRST_REQ_TIMEOUT_MS), conn_deadline)
     let clean = true
     loop {
-        let peer_closed = false
-        let open_err = false
-        loop {
-            match (try session.open(mut rx, mut plain, mut tx)) {
-                .Ok(.Data) | .Ok(.Handled) => {
-                    if plain.len() > MAX_H1_HEAD + 16384 {
-                        open_err = true
-                        break
-                    }
-                }
-                .Ok(.NeedMore) => break
-                .Ok(.PeerClosed) => {
-                    peer_closed = true
-                    break
-                }
-                .Err(_) => {
-                    open_err = true
-                    break
-                }
-            }
-        }
+        let (peer_closed, open_err) = open_records(mut session, mut rx, mut plain, mut tx, MAX_H1_HEAD + 16384)
         if !tx.is_empty() && !capture_flush(fd, mut poller, mut tx, req_deadline) {
             clean = false
             break
@@ -804,14 +770,12 @@ priv fn handle_capture_job(move job: CaptureJob, raw_dir: Option<str>)
     let tx = std.bytes.Bytes.new()
     let sniffer = sniffer_new()
     let established: Option<(tls.Session, tls.ServerPeer)> = loop (hs = hs) {
-        if rx.is_empty() {
-            let mark = rx.len()
-            if capture_recv(fd, mut poller, mut rx, hs_deadline) == 0 {
-                let _ = hs.abort()
-                break .None
-            }
-            sniffer_feed(mut sniffer, rx.view_range(mark, rx.len()))
+        let mark = rx.len()
+        if capture_recv(fd, mut poller, mut rx, hs_deadline) == 0 {
+            let _ = hs.abort()
+            break .None
         }
+        sniffer_feed(mut sniffer, rx.view_range(mark, rx.len()))
         let progress = try { hs.step(mut rx, mut tx)? } catch {
             tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => {
                 if !tx.is_empty() { let _ = capture_flush(fd, mut poller, mut tx, bloody_impersonate.deadline_in(CLOSE_FLUSH_MS)) }
@@ -827,15 +791,7 @@ priv fn handle_capture_job(move job: CaptureJob, raw_dir: Option<str>)
         }
         match move progress {
             .Established { session, peer } => break .Some((session, peer))
-            .NeedMore { hs: next } => {
-                let mark = rx.len()
-                if capture_recv(fd, mut poller, mut rx, hs_deadline) == 0 {
-                    let _ = next.abort()
-                    break .None
-                }
-                sniffer_feed(mut sniffer, rx.view_range(mark, rx.len()))
-                continue(next)
-            }
+            .NeedMore { hs: next } => continue(next)
         }
     }
     if sniffer.complete { save_raw_hex(raw_dir, id, "hello", sniffer.raw) }

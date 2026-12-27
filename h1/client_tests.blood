@@ -159,7 +159,7 @@ test "h1_advance_head and h1_advance_body stream bounded pieces without false tr
     let rx = std.bytes.Bytes.new()
     rx.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
     let (status, _) = h1_advance_head(mut r, mut rx, false)? ?? fail H1Error.Truncated
-    assert status == 200 && !h1_is_done(r)
+    assert status == 200 && !r.done
     let out = std.bytes.Bytes.new()
     let pieces: u64 = 0
     while !h1_advance_body(mut r, mut rx, true, 7, mut out)? { pieces += 1 }
@@ -180,5 +180,5 @@ test "h1_advance_head and h1_advance_body stream bounded pieces without false tr
     let rx3 = std.bytes.Bytes.new()
     rx3.push_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
     let (st3, _) = h1_advance_head(mut r3, mut rx3, false)? ?? fail H1Error.Truncated
-    assert st3 == 200 && h1_is_done(r3) && h1_keeps_open(r3, rx3)
+    assert st3 == 200 && r3.done && h1_keeps_open(r3, rx3)
 }

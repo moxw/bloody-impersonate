@@ -268,107 +268,32 @@ priv fn record_frame12(rx: [u8], keyed: bool, alg: tls.AeadAlg) -> tls.Frame fai
     if rx.len < tls.RECORD_HEADER_LEN + len { .Partial } else { .Whole { kind, len } }
 }
 
+/// HMAC over `parts` joined, leaving no keyed state behind.
+priv fn hmac_parts(hash: tls.HashAlg, secret: [u8], parts: [[u8]], mut out: [u8]) requires out.len == hash.len() {
+    let m = tls.Hmac.new(hash, secret)
+    for p in parts { m.update(p) }
+    m.finish_into_wipe(mut out)
+    m.wipe()
+}
+
 /// TLS 1.2 PRF (RFC 5246 §5): P_hash(secret, label || seed).
-priv fn tls12_prf(hash: tls.HashAlg, secret: [u8], label: str, seed: [u8], mut out: [u8]) {
-    if out.len == 0 { return }
-    match hash {
-        .Sha256 => p_hash_sha256(secret, label, seed, mut out)
-        .Sha384 => p_hash_sha384(secret, label, seed, mut out)
-        .Sha512 => p_hash_sha512(secret, label, seed, mut out)
-    }
-}
-
-priv fn p_hash_sha256(secret: [u8], label: str, seed: [u8], mut out: [u8]) {
-    let base = std.crypto.HmacSha256.new(secret)
-    let a: [u8; 32] = [0; 32]
-    let next_a: [u8; 32] = [0; 32]
-    let block: [u8; 32] = [0; 32]
-    let m0 = base.fork()
-    m0.update(label)
-    m0.update(seed)
-    m0.finish_into_wipe(mut a)
-    let off: u64 = 0
-    while off < out.len {
-        let m = base.fork()
-        m.update(a)
-        m.update(label)
-        m.update(seed)
-        m.finish_into_wipe(mut block)
-        let take = std.num.min(32, out.len - off)
-        let _ = std.slice.copy_bytes(mut out[off..off + take], block[0..take])
-        off += take
-        if off < out.len {
-            let ma = base.fork()
-            ma.update(a)
-            ma.finish_into_wipe(mut next_a)
-            let _ = std.slice.copy_bytes(mut a, next_a)
-        }
-    }
-    base.wipe()
-    std.mem.volatile_zero(mut a)
-    std.mem.volatile_zero(mut next_a)
-    std.mem.volatile_zero(mut block)
-}
-
-priv fn p_hash_sha384(secret: [u8], label: str, seed: [u8], mut out: [u8]) {
-    let base = std.crypto.HmacSha384.new(secret)
+priv fn tls12_prf(hash: tls.HashAlg, secret: [u8], label: str, seed: [u8], mut out: [u8]) requires hash.len() <= 48 {
+    let n = hash.len()
     let a: [u8; 48] = [0; 48]
     let next_a: [u8; 48] = [0; 48]
     let block: [u8; 48] = [0; 48]
-    let m0 = base.fork()
-    m0.update(label)
-    m0.update(seed)
-    m0.finish_into_wipe(mut a)
+    hmac_parts(hash, secret, [label, seed], mut a[0..n])
     let off: u64 = 0
     while off < out.len {
-        let m = base.fork()
-        m.update(a)
-        m.update(label)
-        m.update(seed)
-        m.finish_into_wipe(mut block)
-        let take = std.num.min(48, out.len - off)
+        hmac_parts(hash, secret, [a[0..n], label, seed], mut block[0..n])
+        let take = std.num.min(n, out.len - off)
         let _ = std.slice.copy_bytes(mut out[off..off + take], block[0..take])
         off += take
         if off < out.len {
-            let ma = base.fork()
-            ma.update(a)
-            ma.finish_into_wipe(mut next_a)
+            hmac_parts(hash, secret, [a[0..n]], mut next_a[0..n])
             let _ = std.slice.copy_bytes(mut a, next_a)
         }
     }
-    base.wipe()
-    std.mem.volatile_zero(mut a)
-    std.mem.volatile_zero(mut next_a)
-    std.mem.volatile_zero(mut block)
-}
-
-priv fn p_hash_sha512(secret: [u8], label: str, seed: [u8], mut out: [u8]) {
-    let base = std.crypto.HmacSha512.new(secret)
-    let a: [u8; 64] = [0; 64]
-    let next_a: [u8; 64] = [0; 64]
-    let block: [u8; 64] = [0; 64]
-    let m0 = base.fork()
-    m0.update(label)
-    m0.update(seed)
-    m0.finish_into_wipe(mut a)
-    let off: u64 = 0
-    while off < out.len {
-        let m = base.fork()
-        m.update(a)
-        m.update(label)
-        m.update(seed)
-        m.finish_into_wipe(mut block)
-        let take = std.num.min(64, out.len - off)
-        let _ = std.slice.copy_bytes(mut out[off..off + take], block[0..take])
-        off += take
-        if off < out.len {
-            let ma = base.fork()
-            ma.update(a)
-            ma.finish_into_wipe(mut next_a)
-            let _ = std.slice.copy_bytes(mut a, next_a)
-        }
-    }
-    base.wipe()
     std.mem.volatile_zero(mut a)
     std.mem.volatile_zero(mut next_a)
     std.mem.volatile_zero(mut block)
@@ -932,9 +857,7 @@ priv fn tls12_on_finished(mut c: TlsClient, msg: [u8], mut tx: std.bytes.Bytes) 
             bytes: std.mem.replace(mut c.v12.pending_ticket, std.bytes.Bytes.new()),
             psk: psk_bytes(c.v12.master),
         }
-        if c.tickets.len() >= TICKETS_MAX {
-            if (try c.tickets.remove(0)) is .Ok(old) { old.wipe() }
-        }
+        // The only one: TLS 1.2 brings tickets in the handshake alone.
         c.tickets.push(move ticket)
     }
     std.mem.volatile_zero(mut c.v12.master)

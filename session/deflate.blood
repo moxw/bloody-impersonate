@@ -363,9 +363,15 @@ priv fn deflate_emit_byte(mut d: DeflateDecoder, b: u8, single_buf: bool, mut ou
     out.push(b)
 }
 
+/// Goes on to the next block, or past the last one to what ends the stream (at a byte boundary).
 @inline
-priv fn vec_push_bytes(mut out: Vec<u8>, src: [u8]) {
-    let _ = out.write_spare_u8(src.len()) { w => w.push_bytes(src) }
+priv fn deflate_end_block(mut d: DeflateDecoder) {
+    if d.last_block {
+        bitbuf_align_drop(mut d.bits)
+        d.phase = if d.is_zlib { .Trailer } else { .Done }
+    } else {
+        d.phase = .BlockHeader
+    }
 }
 
 /// Appends the tail `<= 32 KiB` of `src` into the circular 32 KiB sliding window using bulk copies.
@@ -580,12 +586,7 @@ priv fn deflate_fast_litlen(
     d.bits = BitBuf { buf: bits, count }
     d.total = total
     if hit_eob {
-        if d.last_block {
-            bitbuf_align_drop(mut d.bits)
-            d.phase = if d.is_zlib { .Trailer } else { .Done }
-        } else {
-            d.phase = .BlockHeader
-        }
+        deflate_end_block(mut d)
     }
     if !single_buf && !(d.phase is .Done | .Trailer) && out.len() > fast_start {
         deflate_win_append(mut d, out.view_of()[fast_start..out.len()])
@@ -658,11 +659,7 @@ priv fn deflate_push_bounded(mut d: DeflateDecoder, chunk: [u8], max_step_out: u
                     if (len ^ 0xffff) != nlen { fail .Broken }
                     d.stored_rem = len
                     if len == 0 {
-                        d.phase = if d.last_block {
-                            if d.is_zlib { .Trailer } else { .Done }
-                        } else {
-                            .BlockHeader
-                        }
+                        deflate_end_block(mut d)
                     } else {
                         d.phase = .StoredData
                     }
@@ -682,7 +679,7 @@ priv fn deflate_push_bounded(mut d: DeflateDecoder, chunk: [u8], max_step_out: u
                     if d.stored_rem > 0 && mut_room > 0 && pos < chunk.len() {
                         let take = std.num.min(std.num.min(d.stored_rem, mut_room), chunk.len() - pos)
                         let slice = chunk[pos..pos + take]
-                        vec_push_bytes(mut out, slice)
+                        out.push_bytes(slice)
                         d.total += take
                         d.stored_rem -= take
                         pos += take
@@ -691,11 +688,7 @@ priv fn deflate_push_bounded(mut d: DeflateDecoder, chunk: [u8], max_step_out: u
                         }
                     }
                     if d.stored_rem == 0 {
-                        d.phase = if d.last_block {
-                            if d.is_zlib { .Trailer } else { .Done }
-                        } else {
-                            .BlockHeader
-                        }
+                        deflate_end_block(mut d)
                     } else if out.len() - orig_out >= budget || pos >= chunk.len() {
                         break
                     }
@@ -791,12 +784,7 @@ priv fn deflate_push_bounded(mut d: DeflateDecoder, chunk: [u8], max_step_out: u
                                 let len = (e0 & 15).to_u64()
                                 d.bits.buf >>= len
                                 d.bits.count -= len
-                                if d.last_block {
-                                    bitbuf_align_drop(mut d.bits)
-                                    d.phase = if d.is_zlib { .Trailer } else { .Done }
-                                } else {
-                                    d.phase = .BlockHeader
-                                }
+                                deflate_end_block(mut d)
                                 continue
                             }
                         }
@@ -811,12 +799,7 @@ priv fn deflate_push_bounded(mut d: DeflateDecoder, chunk: [u8], max_step_out: u
                     if sym < 256 {
                         deflate_emit_byte(mut d, sym.to_u8(), single_buf, mut out)
                     } else if sym == 256 {
-                        if d.last_block {
-                            bitbuf_align_drop(mut d.bits)
-                            d.phase = if d.is_zlib { .Trailer } else { .Done }
-                        } else {
-                            d.phase = .BlockHeader
-                        }
+                        deflate_end_block(mut d)
                     } else if sym <= 285 {
                         let idx = (sym - 257).to_u64()
                         let base = std.compress.deflate.LENGTH_BASE[idx]

@@ -180,14 +180,6 @@ priv fn read_fields(mut d: HpackDecoder, block: [u8]) -> Vec<Header> fails { Bad
     hpack_read_headers(mut d, block)?
 }
 
-priv fn octets_to_str(src: [u8]) -> str {
-    std.text.from_utf8_slice(src) ?? {
-        let out: str = ""
-        for b in src { std.text.push_scalar(mut out, b.to_u32()) }
-        out
-    }
-}
-
 /// Akamai's fingerprint: settings, window update, PRIORITY frames and pseudo-header order.
 pub fn H2Opening.akamai_text(o: H2Opening) -> str {
     let settings = std.text.join(["${s.id}:${s.value}" for s in o.settings], ";")

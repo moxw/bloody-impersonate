@@ -1,12 +1,10 @@
 /// WHATWG URL normalization and RFC 6265bis cookie guards for `Session`.
 /// Uses `std.url` (WHATWG URL Standard) for caller URLs, `Referer` headers and `Location`
-/// redirects, and guards `http.CookieJar` for multi-label public suffixes, the 400-day
-/// lifetime cap, and schemeful / PSL-aware SameSite evaluation.
+/// redirects, and guards `http.CookieJar` for multi-label public suffixes and schemeful /
+/// PSL-aware SameSite evaluation.
 /// Tests: session/url_cookie_tests.blood, session/session_tests.blood.
 namespace bloody_impersonate
 
-/// RFC 6265bis §5.6.1 / §5.6.2: maximum persistent cookie lifetime (400 days in seconds).
-priv const COOKIE_MAX_LIFETIME_SECS: i64 = 34_560_000
 /// RFC 6265bis §5.6: attributes whose trimmed value exceeds 1024 octets are ignored.
 priv const COOKIE_ATTR_VALUE_MAX: u64 = 1024
 /// Per-domain cookie cap matching Chrome/Brave and Firefox (180), up from pkg/http's 50.
@@ -111,145 +109,10 @@ priv fn cookie_is_cross_site(f: HeaderFacts) -> bool {
         || f.page is .Some(_) && f.site is .CrossSite && profile_headers(f.profile).family is .Firefox
 }
 
-/// Whether `val` (trimmed `Max-Age` attribute value, RFC 6265bis §5.6.2) is valid, and if so
-/// whether it exceeds the 400-day cap.
-priv fn cookie_max_age_over_cap(val: str) -> Option<bool> {
-    let bs: [u8] = val
-    let n = bs.len()
-    if n == 0 { return .None }
-    let neg = bs[0] == '-'
-    let i: u64 = if neg { 1 } else { 0 }
-    if i >= n { return .None }
-    let cap: u64 = COOKIE_MAX_LIFETIME_SECS.to_u64()
-    let acc: u64 = 0
-    let over = false
-    while i < n {
-        let b = bs[i]
-        if !std.text.is_ascii_digit(b) { return .None }
-        if !neg && !over {
-            let d = (b - '0').to_u64()
-            if acc > cap / 10 || (acc == cap / 10 && d > cap % 10) {
-                over = true
-            } else {
-                acc = acc * 10 + d
-            }
-        }
-        i += 1
-    }
-    if neg { .Some(false) } else { .Some(over) }
-}
-
-priv fn cookie_date_delim(b: u8) -> bool {
-    b == '\t'
-        || (b >= ' ' && b <= '/')
-        || (b >= ';' && b <= '@')
-        || (b >= '[' && b <= '`')
-        || (b >= '{' && b <= '~')
-}
-
-priv fn cookie_date_1_or_2(bs: [u8], at: u64, to: u64, mut next: u64) -> Option<u32> {
-    if at >= to || !std.text.is_ascii_digit(bs[at]) { return .None }
-    let v = (bs[at] - '0').to_u32()
-    let i = at + 1
-    if i < to && std.text.is_ascii_digit(bs[i]) {
-        v = v * 10 + (bs[i] - '0').to_u32()
-        i += 1
-    }
-    next = i
-    .Some(v)
-}
-
-priv fn cookie_date_time(bs: [u8], from: u64, to: u64) -> Option<(u32, u32, u32)> {
-    let i = from
-    let h = cookie_date_1_or_2(bs, i, to, mut i)?
-    if i >= to || bs[i] != ':' { return .None }
-    i += 1
-    let m = cookie_date_1_or_2(bs, i, to, mut i)?
-    if i >= to || bs[i] != ':' { return .None }
-    i += 1
-    let s = cookie_date_1_or_2(bs, i, to, mut i)?
-    if i < to && std.text.is_ascii_digit(bs[i]) { return .None }
-    .Some((h, m, s))
-}
-
-priv fn cookie_date_digits(bs: [u8], from: u64, to: u64, min_len: u64, max_len: u64) -> Option<u32> {
-    let i = from
-    let v: u32 = 0
-    while i < to && std.text.is_ascii_digit(bs[i]) {
-        if i - from < max_len { v = v * 10 + (bs[i] - '0').to_u32() }
-        i += 1
-    }
-    let dlen = i - from
-    if dlen < min_len || dlen > max_len { .None } else { .Some(v) }
-}
-
-priv fn cookie_date_month(bs: [u8], from: u64, to: u64) -> Option<u8> {
-    if to - from < 3 { return .None }
-    let a = (bs[from] | 0x20u8).to_u32()
-    let b = (bs[from + 1] | 0x20u8).to_u32()
-    let c = (bs[from + 2] | 0x20u8).to_u32()
-    match (a << 16) | (b << 8) | c {
-        0x6a616e => .Some(1u8)
-        0x666562 => .Some(2u8)
-        0x6d6172 => .Some(3u8)
-        0x617072 => .Some(4u8)
-        0x6d6179 => .Some(5u8)
-        0x6a756e => .Some(6u8)
-        0x6a756c => .Some(7u8)
-        0x617567 => .Some(8u8)
-        0x736570 => .Some(9u8)
-        0x6f6374 => .Some(10u8)
-        0x6e6f76 => .Some(11u8)
-        0x646563 => .Some(12u8)
-        _ => .None
-    }
-}
-
-/// RFC 6265bis §5.1.1 cookie-date parser returning Unix epoch seconds, used to enforce the
-/// 400-day cap on `Expires` before delegating storage to `http.CookieJar`.
-priv fn cookie_expires_secs(val: str) -> Option<i64> {
-    let bs: [u8] = val
-    let to = bs.len()
-    let found_time = false
-    let found_day = false
-    let found_month = false
-    let found_year = false
-    let hour: u32 = 0
-    let minute: u32 = 0
-    let second: u32 = 0
-    let day: u32 = 0
-    let month: u8 = 0
-    let year: u32 = 0
-    let i: u64 = 0
-    while i < to {
-        while i < to && cookie_date_delim(bs[i]) { i += 1 }
-        let t0 = i
-        while i < to && !cookie_date_delim(bs[i]) { i += 1 }
-        if t0 >= i { break }
-        if !found_time && cookie_date_time(bs, t0, i) is .Some((h, m, s)) {
-            hour = h; minute = m; second = s; found_time = true
-        } else if !found_day && cookie_date_digits(bs, t0, i, 1, 2) is .Some(d) {
-            day = d; found_day = true
-        } else if !found_month && cookie_date_month(bs, t0, i) is .Some(mo) {
-            month = mo; found_month = true
-        } else if !found_year && cookie_date_digits(bs, t0, i, 2, 4) is .Some(y) {
-            year = y; found_year = true
-        }
-    }
-    if !found_time || !found_day || !found_month || !found_year { return .None }
-    if year >= 70 && year <= 99 { year += 1900 } else if year <= 69 { year += 2000 }
-    if day < 1 || day > 31 || year < 1601 || hour > 23 || minute > 59 || second > 59 { return .None }
-    let date = try { std.time.date(year.to_i32(), std.time.Month(month), std.time.Day(day.to_u8()))? } catch { std.Malformed { .. } => return .None }
-    let days = std.time.days_from_civil(date)
-    let tod = hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()
-    try { .Some(days.checked_mul(86_400)?.checked_add(tod)?) } catch { std.Overflow { .. } => .None }
-}
-
-/// Validates and normalizes a `Set-Cookie` header for `f` at `now` before passing it to
-/// `http.CookieJar`: enforces cross-site SameSite storage rules, refuses or host-only-downgrades
-/// known multi-label public suffixes (RFC 6265bis §5.7 step 5), and caps persistent lifetimes at
-/// 400 days (RFC 6265bis §5.6.1 / §5.6.2).
-priv fn prepare_set_cookie(f: HeaderFacts, header: str, now: i64) -> Option<str> {
+/// Validates and normalizes a `Set-Cookie` header for `f` before passing it to `http.CookieJar`:
+/// enforces cross-site SameSite storage rules, and refuses or host-only-downgrades known multi-label
+/// public suffixes (RFC 6265bis §5.7 step 5).
+priv fn prepare_set_cookie(f: HeaderFacts, header: str) -> Option<str> {
     let hb: [u8] = header
     let hn = hb.len()
     if http.field_value_end(hb, 0, hn) < hn { return .None }
@@ -262,59 +125,28 @@ priv fn prepare_set_cookie(f: HeaderFacts, header: str, now: i64) -> Option<str>
     let is_host_prefix = name.len() >= 7 && name[0..7].eq_ignore_ascii_case("__host-")
 
     let domain_attr: Option<str> = .None
-    let max_age_over: Option<bool> = .None
-    let expires_at: Option<i64> = .None
-
     let rest = header[semi + 1..hn].clone()
     for part in rest.split(";") {
-        let (k, v, has_eq) = match (try part.find("=")) {
-            .Ok(aeq) => (trim_ows(part[0..aeq]), trim_ows(part[aeq + 1..part.len()]), true)
-            .Err(_) => (trim_ows(part), "", false)
-        }
-        if v.len() > COOKIE_ATTR_VALUE_MAX { continue }
-        if k.eq_ignore_ascii_case("domain") {
-            if !v.is_empty() { domain_attr = .Some(v) }
-        } else if has_eq && k.eq_ignore_ascii_case("max-age") {
-            if cookie_max_age_over_cap(v) is .Some(over) { max_age_over = .Some(over) }
-        } else if has_eq && k.eq_ignore_ascii_case("expires") {
-            if cookie_expires_secs(v) is .Some(t) { expires_at = .Some(t) }
-        }
+        let aeq = part.find("=") ?? continue
+        let v = trim_ows(part[aeq + 1..part.len()])
+        if v.is_empty() || v.len() > COOKIE_ATTR_VALUE_MAX { continue }
+        if trim_ows(part[0..aeq]).eq_ignore_ascii_case("domain") { domain_attr = .Some(v) }
     }
 
-    let strip_domain = false
-    if domain_attr is .Some(raw_dom) {
-        let trimmed = if raw_dom.starts_with(".") { raw_dom[1..raw_dom.len()].clone() } else { raw_dom.clone() }
-        let dom = std.text.lower(trimmed)
-        if is_known_public_suffix(dom) {
-            if std.text.lower(f.url.host) != dom || is_host_prefix { return .None }
-            strip_domain = true
+    let .Some(raw_dom) = domain_attr else { return .Some(header.clone()) }
+    let dom = std.text.lower(raw_dom)
+    if dom.starts_with(".") { dom = dom[1..dom.len()].clone() }
+    if !is_known_public_suffix(dom) { return .Some(header.clone()) }
+    if std.text.lower(f.url.host) != dom || is_host_prefix { return .None }
+    let out = pair.clone()
+    for part in rest.split(";") {
+        let k = match (try part.find("=")) {
+            .Ok(aeq) => trim_ows(part[0..aeq])
+            .Err(_) => trim_ows(part)
         }
+        if k.eq_ignore_ascii_case("domain") { continue }
+        out.push(";")
+        out.push(part)
     }
-
-    let cap_needed = match max_age_over {
-        .Some(over) => over
-        .None => match expires_at {
-            .Some(t) => now <= std.i64.MAX - COOKIE_MAX_LIFETIME_SECS && t > now + COOKIE_MAX_LIFETIME_SECS
-            .None => false
-        }
-    }
-
-    if !strip_domain && !cap_needed { return .Some(header.clone()) }
-    let out = if strip_domain {
-        let rebuilt = pair.clone()
-        for part in rest.split(";") {
-            let k = match (try part.find("=")) {
-                .Ok(aeq) => trim_ows(part[0..aeq])
-                .Err(_) => trim_ows(part)
-            }
-            if k.eq_ignore_ascii_case("domain") { continue }
-            rebuilt.push(";")
-            rebuilt.push(part)
-        }
-        rebuilt
-    } else {
-        header.clone()
-    }
-    if cap_needed { out.push("; Max-Age=34560000") }
     .Some(out)
 }

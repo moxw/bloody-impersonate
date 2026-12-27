@@ -270,7 +270,7 @@ priv fn Session.open_until(mut s: Session, move r: Request, deadline: u64) -> Re
         let stream = s.open_once(mut f, headers, body, deadline)?
         for h in stream.headers {
             if h.name == "set-cookie" {
-                if prepare_set_cookie(f, h.value, now) is .Some(cooked) {
+                if prepare_set_cookie(f, h.value) is .Some(cooked) {
                     let _ = s.cookies.store_set_cookie(f.url.host, f.url.target, true, cooked, now)
                 }
             }

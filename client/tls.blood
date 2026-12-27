@@ -531,17 +531,12 @@ priv fn take_messages(mut c: TlsClient, roots: tls.TrustStore, now: std.time.Tim
                 c.cert_requested = true
                 c.messages.push_bytes(msg)
             }
-            .Certificate if kind == HS_CERTIFICATE => {
-                let cert = read_certificate(msg[4..msg.len], c.spec, c.name, roots, now)?
-                c.leaf = cert.leaf
-                c.trust = roots.fingerprint()
-                c.delegated = cert.delegated
-                c.messages.push_bytes(msg)
-                c.phase = .CertificateVerify
-            }
-            .Certificate if kind == HS_COMPRESSED_CERTIFICATE => {
-                let body = read_compressed_certificate(msg, c.spec)?
-                let cert = read_certificate(body, c.spec, c.name, roots, now)?
+            .Certificate if kind == HS_CERTIFICATE || kind == HS_COMPRESSED_CERTIFICATE => {
+                let cert = if kind == HS_CERTIFICATE {
+                    read_certificate(msg[4..msg.len], c.spec, c.name, roots, now)?
+                } else {
+                    read_certificate(read_compressed_certificate(msg, c.spec)?, c.spec, c.name, roots, now)?
+                }
                 c.leaf = cert.leaf
                 c.trust = roots.fingerprint()
                 c.delegated = cert.delegated
