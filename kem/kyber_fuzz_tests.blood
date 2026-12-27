@@ -71,11 +71,6 @@ test "KyberKey.open round-trips valid encapsulations and implicitly rejects muta
         ky_encrypt(bad_pk, m, g[32..64], mut sink)
         assert sink.len() == KYBER_CIPHERTEXT_LEN
 
-        // Barrett reduction stays exact up to ky_mul_add's true worst-case input (2*3328^2 + 3328 = 22,154,496).
-        let x: u32 = (fuzz_prng(mut s) % 22_154_497).to_u32()
-        let (q, r) = ky_divmod(x)
-        assert q == x / 3329 && r == x % 3329
-
         // Decapsulation on a zeroized key must not trap.
         key.zeroize()
         let _ = key.open(rnd)

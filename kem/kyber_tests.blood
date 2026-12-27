@@ -45,12 +45,68 @@ test "round-3 Kyber-768 agrees with CIRCL" {
     )?
 }
 
-test "Barrett division is exact over every input Kyber gives it" {
-    // Products stay under q^2 + 2q, compression inputs under 2^10 * q + 1664.
-    for q in 0u32..3340 {
-        for r in [0u32, 1u32, 1664u32, 3327u32, 3328u32] {
-            let (quotient, rest) = ky_divmod(q * 3329 + r)
-            assert quotient == q && rest == r
+/// x mod q in 0..q-1, the slow way.
+priv fn ky_slow_mod(x: i64) -> i64 {
+    let r = x % 3329
+    if r < 0 { r + 3329 } else { r }
+}
+
+test "reductions are right for every 16-bit input" {
+    let x: i64 = -32768
+    while x < 32768 {
+        let row: [i16; 16] = [0; 16]
+        for i in 0u64..16 { row[i] = (x + i.to_i64()).to_i16() }
+        let v = std.simd.i16x16.from_array(row)
+        let near = ky_barrett(v).to_array()
+        for z in [1i16, -1i16, 1353i16, 1441i16, 1664i16, -1664i16, 3328i16, -3328i16] {
+            let product = ky_fqmul(v, ky_splat(z)).to_array()
+            for i in 0u64..16 {
+                let got = product[i].to_i64()
+                assert got > -3329 && got < 3329
+                assert ky_slow_mod(got * 65536) == ky_slow_mod(row[i].to_i64() * z.to_i64())
+            }
         }
+        for i in 0u64..16 {
+            let got = near[i].to_i64()
+            assert got >= -1664 && got <= 1664
+            assert ky_slow_mod(got) == ky_slow_mod(row[i].to_i64())
+        }
+        x += 16
+    }
+}
+
+test "compression is exact for every coefficient" {
+    for x in 0u64..3329 {
+        assert ky_compress10(x.to_i16()) == ((x << 10) + 1664) / 3329 % 1024
+        assert ky_compress(x.to_i16(), 4).to_u64() == ((x << 4) + 1664) / 3329 % 16
+        assert ky_compress(x.to_i16(), 1).to_u64() == ((x << 1) + 1664) / 3329 % 2
+    }
+}
+
+test "multiplying through the NTT is multiplying mod x^256 + 1" (seed: u64) {
+    let state = seed | 1
+    // The largest inputs each step allows, then random ones.
+    for round in 0u64..4 {
+        let a: [i16; 256] = [0; 256]
+        let b: [i16; 256] = [0; 256]
+        for i in 0u64..256 {
+            a[i] = if round == 0 { 3329 } else if round == 1 { -3329 } else { (fuzz_prng(mut state) % 6659).to_i64().wrapping_sub(3329).to_i16() }
+            b[i] = if round < 2 { 3329 } else { (fuzz_prng(mut state) % 6659).to_i64().wrapping_sub(3329).to_i16() }
+        }
+        let want: [i64; 256] = [0; 256]
+        for i in 0u64..256 {
+            for j in 0u64..256 {
+                let term = a[i].to_i64() * b[j].to_i64()
+                if i + j < 256 { want[i + j] += term } else { want[i + j - 256] -= term }
+            }
+        }
+        ky_ntt(mut a)
+        ky_ntt(mut b)
+        let got: [i16; 256] = [0; 256]
+        // Three products are the most a sum here ever holds.
+        for _ in 0u64..3 { ky_mul_add(mut got, a, b) }
+        ky_inverse_ntt(mut got)
+        ky_canon(mut got)
+        for i in 0u64..256 { assert got[i].to_i64() == ky_slow_mod(3 * want[i]) }
     }
 }

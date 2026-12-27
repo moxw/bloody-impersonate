@@ -14,190 +14,311 @@ pub const KYBER_CIPHERTEXT_LEN: u64 = 1088
 @derive(Copy, Eq, Show)
 pub enum KyberKind { MlKem768, Round3 }
 
-priv const KY_Q: u32 = 3329
+priv const KY_Q: i16 = 3329
 priv const KY_K: u64 = 3
+/// 2^32 mod q: `ky_fqmul` by it puts back the 2^16 that a product lost.
+priv const KY_R2: i16 = 1353
+/// 2^32 / 128 mod q: the same, and the division that ends an inverse NTT.
+priv const KY_R2_128: i16 = 1441
 
-/// 17^bitrev7(i) mod q (FIPS 203 Appendix A).
-priv const KY_ZETAS: [u16; 128] = [
-    1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
-    296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
-    289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
-    2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
-    17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
-    1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
-    1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
-    2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+// How polynomials are laid out. A polynomial is 256 i16s, seen as 16 rows of 16. Plain ones hold
+// coefficient n at place n. NTT-domain ones are transposed, coefficient n at 16 * (n % 16) + n / 16,
+// so that each step below does the same thing to 16 neighbours at once.
+//
+// How big values get: `ky_fqmul` answers within (-q, q) when one factor is within q and the other is
+// any i16, and `ky_barrett` within [-1664, 1664] for any i16. Sums in between are bounded where they
+// are made. Nothing here branches on a coefficient or looks one up in a table.
+
+/// 17^bitrev7(i) * 2^16 mod q for the first four layers (FIPS 203 Appendix A), centred on zero.
+priv const KY_ZETAS: [i16; 16] = [
+    -1044, -758, -359, -1517, 1493, 1422, 287, 202, -171, 622, 1577, 182, 962, -1202, -1474, 1468,
+]
+
+/// The same for the last three layers, one vector for every group of rows: length 8, then 4, then 2.
+/// The length-2 vectors are also the gammas of `ky_mul_add`.
+priv const KY_ROW_ZETAS: [i16; 112] = [
+    573, -1325, 264, 383, -829, 1458, -1602, -130, -681, 1017, 732, 608, -1542, 411, -205, -1571,
+    1223, -552, -1293, -282, 516, -320, -1618, 126, -853, -271, 107, -247, -398, -1508, 448, 677,
+    652, 1015, 1491, -1544, -8, -666, -1162, 1469, -90, 830, -1421, -951, 961, -725, -1065, -1275,
+    -1103, -1251, 422, -291, -246, -777, -1590, 418, 817, 1322, -1215, -874, -1185, -1510, -108, 958,
+    430, 871, 587, -460, 778, 1483, 644, 329, 1097, -1285, -136, 220, -1530, -854, -308, -1460,
+    555, 1550, 177, 1574, 1159, -602, -872, -156, 603, -1465, 1218, -1187, -1278, -870, 996, 1522,
+    843, 105, -235, 1653, -147, 1119, 349, -75, 610, 384, -1335, -1659, 794, 478, 991, 1628,
+]
+
+/// `KY_ROW_ZETAS` in the order the inverse goes: length 2, then 4, then 8.
+priv const KY_ROW_ZETAS_INVERSE: [i16; 112] = [
+    1628, 991, 478, 794, -1659, -1335, 384, 610, -75, 349, 1119, -147, 1653, -235, 105, 843,
+    1522, 996, -870, -1278, -1187, 1218, -1465, 603, -156, -872, -602, 1159, 1574, 177, 1550, 555,
+    -1460, -308, -854, -1530, 220, -136, -1285, 1097, 329, 644, 1483, 778, -460, 587, 871, 430,
+    958, -108, -1510, -1185, -874, -1215, 1322, 817, 418, -1590, -777, -246, -291, 422, -1251, -1103,
+    -1275, -1065, -725, 961, -951, -1421, 830, -90, 1469, -1162, -666, -8, -1544, 1491, 1015, 652,
+    677, 448, -1508, -398, -247, 107, -271, -853, 126, -1618, -320, 516, -282, -1293, -552, 1223,
+    -1571, -205, 411, -1542, 608, 732, 1017, -681, -130, -1602, 1458, -829, 383, 264, -1325, 573,
 ]
 
 /// A client's key pair, all of it derived from 64 bytes of seed.
 pub struct KyberKey {
     priv kind: KyberKind
     /// The secret vector, in the NTT domain.
-    priv s: [u16; 768]
+    priv s: [i16; 768]
+    /// The public matrix `public` ends with the seed of, for the encryption `open_into` repeats.
+    priv matrix: Vec<i16>
     priv public: Vec<u8>
-    /// SHA3-256 of `public`.
-    priv public_hash: [u8; 32]
     /// What a refused ciphertext's key is made from.
     priv z: [u8; 32]
 }
 
-/// floor(x / q) and x mod q without a division (Barrett).
+@inline(always)
+priv fn ky_splat(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
+@inline(always)
+priv fn ky_row(f: [i16], at: u64) -> simd<i16, 16> { std.simd.i16x16.load_slice(f, at) }
+
+/// The high halves of the 32-bit products (one `vpmulhw`).
+@inline(always)
 @overflow(wrap)
-priv fn ky_divmod(x: u32) -> (u32, u32) {
-    let quotient: u32 = ((x.to_u64() * 1290167) >> 32).to_u32()
-    let rest: u32 = x - quotient * KY_Q
-    // rest < 2q: take q away once more unless that would borrow; black_box keeps LLVM from
-    // folding the mask into a branch or conditional move.
-    let over: u32 = (1u32 - ((rest - KY_Q) >> 31)).black_box()
-    let mask: u32 = (0u32 - over).black_box()
-    (quotient + over, rest - (KY_Q & mask))
+priv fn ky_mulhi(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    let high: [i16; 16] = [0; 16]
+    for i in 0u64..16 { high[i] = ((x[i].to_i32() * y[i].to_i32()) >> 16).to_i16() }
+    std.simd.i16x16.from_array(high)
 }
 
-priv fn ky_reduce(x: u32) -> u16 { ky_divmod(x).1.to_u16() }
+/// a * b / 2^16 mod q (Montgomery). -3327 is 1/q mod 2^16.
+@inline(always)
+@overflow(wrap)
+priv fn ky_fqmul(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let m = (a * b) * ky_splat(-3327)
+    ky_mulhi(a, b).wrapping_sub(ky_mulhi(m, ky_splat(KY_Q)))
+}
 
+/// The number nearest zero that is x mod q (Barrett).
+@inline(always)
 @overflow(wrap)
-priv fn ky_mul(a: u16, b: u16) -> u16 { ky_reduce(a.to_u32() * b.to_u32()) }
-@overflow(wrap)
-priv fn ky_add(a: u16, b: u16) -> u16 { ky_reduce(a.to_u32() + b.to_u32()) }
-@overflow(wrap)
-priv fn ky_sub(a: u16, b: u16) -> u16 { ky_reduce(a.to_u32() + KY_Q - b.to_u32()) }
+priv fn ky_barrett(x: simd<i16, 16>) -> simd<i16, 16> {
+    let high = ky_mulhi(x, ky_splat(20159)).to_array()
+    for i in 0u64..16 { high[i] = (high[i] + 512) >> 10 }
+    x.wrapping_sub(std.simd.i16x16.from_array(high) * ky_splat(KY_Q))
+}
 
-/// FIPS 203 Algorithm 9.
-priv fn ky_ntt(mut f: [u16]) requires f.len == 256 {
+/// Reduces every coefficient to within [-1664, 1664].
+priv fn ky_reduce(mut f: [i16]) requires f.len == 256 {
+    for i in 0u64..16 { ky_barrett(ky_row(f, 16 * i)).store_slice(mut f, 16 * i) }
+}
+
+/// Reduces every coefficient to 0..q-1, the form that is sent.
+@overflow(wrap)
+priv fn ky_canon(mut f: [i16]) requires f.len == 256 {
+    for i in 0u64..16 {
+        let row = ky_barrett(ky_row(f, 16 * i)).to_array()
+        for j in 0u64..16 { row[j] = row[j] + ((row[j] >> 15) & KY_Q) }
+        std.simd.i16x16.from_array(row).store_slice(mut f, 16 * i)
+    }
+}
+
+/// Between the plain layout and the NTT-domain one, either way.
+priv fn ky_transpose(mut f: [i16]) requires f.len == 256 {
+    let from: [i16; 256] = [0; 256]
+    let _ = std.slice.copy_from(mut from, f)
+    for i in 0u64..16 {
+        for j in 0u64..16 { f[16 * j + i] = from[16 * i + j] }
+    }
+    std.mem.volatile_zero_slice<i16>(mut from)
+}
+
+@inline(always)
+priv fn ky_forward(mut f: [i16], low: u64, high: u64, zeta: simd<i16, 16>) {
+    let a = ky_row(f, low)
+    let t = ky_fqmul(ky_row(f, high), zeta)
+    a.wrapping_sub(t).store_slice(mut f, high)
+    a.wrapping_add(t).store_slice(mut f, low)
+}
+
+@inline(always)
+priv fn ky_backward(mut f: [i16], low: u64, high: u64, zeta: simd<i16, 16>) {
+    let a = ky_row(f, low)
+    let b = ky_row(f, high)
+    a.wrapping_add(b).store_slice(mut f, low)
+    ky_fqmul(b.wrapping_sub(a), zeta).store_slice(mut f, high)
+}
+
+/// FIPS 203 Algorithm 9, plain to NTT layout. Takes coefficients within q; each of the seven layers
+/// adds less than q, so they stay under 8q < 2^15.
+priv fn ky_ntt(mut f: [i16]) requires f.len == 256 {
     let k: u64 = 1
     let len: u64 = 128
-    while len >= 2 {
+    while len >= 16 {
         let start: u64 = 0
         while start < 256 {
-            let zeta = KY_ZETAS[k]
+            let zeta = ky_splat(KY_ZETAS[k])
             k += 1
-            for j in start..start + len {
-                let t = ky_mul(zeta, f[j + len])
-                f[j + len] = ky_sub(f[j], t)
-                f[j] = ky_add(f[j], t)
+            let j = start
+            while j < start + len {
+                ky_forward(mut f, j, j + len, zeta)
+                j += 16
             }
             start += 2 * len
         }
         len = len / 2
     }
+    ky_transpose(mut f)
+    let zeta = ky_row(KY_ROW_ZETAS, 0)
+    for j in 0u64..8 { ky_forward(mut f, 16 * j, 16 * j + 128, zeta) }
+    for h in 0u64..2 {
+        let zeta4 = ky_row(KY_ROW_ZETAS, 16 + 16 * h)
+        for j in 0u64..4 { ky_forward(mut f, 128 * h + 16 * j, 128 * h + 16 * j + 64, zeta4) }
+    }
+    for h in 0u64..4 {
+        let zeta2 = ky_row(KY_ROW_ZETAS, 48 + 16 * h)
+        for j in 0u64..2 { ky_forward(mut f, 64 * h + 16 * j, 64 * h + 16 * j + 32, zeta2) }
+    }
+    ky_reduce(mut f)
 }
 
-/// FIPS 203 Algorithm 10.
-priv fn ky_inverse_ntt(mut f: [u16]) requires f.len == 256 {
-    let k: u64 = 127
-    let len: u64 = 2
+/// FIPS 203 Algorithm 10, NTT to plain layout, times 2^16: that undoes what `ky_mul_add` leaves
+/// out. A layer at most doubles a coefficient, so reducing before the first and the fifth keeps
+/// them under 8q.
+priv fn ky_inverse_ntt(mut f: [i16]) requires f.len == 256 {
+    ky_reduce(mut f)
+    for h in 0u64..4 {
+        let zeta2 = ky_row(KY_ROW_ZETAS_INVERSE, 16 * h)
+        for j in 0u64..2 { ky_backward(mut f, 64 * h + 16 * j, 64 * h + 16 * j + 32, zeta2) }
+    }
+    for h in 0u64..2 {
+        let zeta4 = ky_row(KY_ROW_ZETAS_INVERSE, 64 + 16 * h)
+        for j in 0u64..4 { ky_backward(mut f, 128 * h + 16 * j, 128 * h + 16 * j + 64, zeta4) }
+    }
+    let zeta = ky_row(KY_ROW_ZETAS_INVERSE, 96)
+    for j in 0u64..8 { ky_backward(mut f, 16 * j, 16 * j + 128, zeta) }
+    ky_transpose(mut f)
+    let k: u64 = 15
+    let len: u64 = 16
     while len <= 128 {
+        if len == 32 { ky_reduce(mut f) }
         let start: u64 = 0
         while start < 256 {
-            let zeta = KY_ZETAS[k]
+            let zeta1 = ky_splat(KY_ZETAS[k])
             k -= 1
-            for j in start..start + len {
-                let t = f[j]
-                f[j] = ky_add(t, f[j + len])
-                f[j + len] = ky_mul(zeta, ky_sub(f[j + len], t))
+            let j = start
+            while j < start + len {
+                ky_backward(mut f, j, j + len, zeta1)
+                j += 16
             }
             start += 2 * len
         }
         len = len * 2
     }
-    for i in 0u64..256 { f[i] = ky_mul(f[i], 3303) }
+    for i in 0u64..16 { ky_fqmul(ky_row(f, 16 * i), ky_splat(KY_R2_128)).store_slice(mut f, 16 * i) }
 }
 
-/// Adds the product of two NTT-domain polynomials to `acc` (FIPS 203 Algorithms 11 and 12).
+/// Adds the product of two NTT-domain polynomials, over 2^16, to `acc` (FIPS 203 Algorithms 11 and
+/// 12). `b` must be reduced. Each call adds less than 2q, so `acc` has room for four from zero.
 @overflow(wrap)
-priv fn ky_mul_add(mut acc: [u16], a: [u16], b: [u16]) requires acc.len == 256 && a.len == 256 && b.len == 256 {
-    for i in 0u64..128 {
-        let at = 2 * i
-        let zeta = KY_ZETAS[64 + i / 2]
-        let gamma: u16 = if i % 2 == 0 { zeta } else { KY_Q.to_u16() - zeta }
-        let high = ky_mul(ky_mul(a[at + 1], b[at + 1]), gamma)
-        acc[at] = ky_reduce(acc[at].to_u32() + a[at].to_u32() * b[at].to_u32() + high.to_u32())
-        acc[at + 1] = ky_reduce(acc[at + 1].to_u32() + a[at].to_u32() * b[at + 1].to_u32() + a[at + 1].to_u32() * b[at].to_u32())
+priv fn ky_mul_add(mut acc: [i16], a: [i16], b: [i16]) requires acc.len == 256 && a.len == 256 && b.len == 256 {
+    for h in 0u64..4 {
+        let gamma = ky_row(KY_ROW_ZETAS, 48 + 16 * h)
+        for j in 0u64..2 {
+            let even = 64 * h + 32 * j
+            let odd = even + 16
+            let a0 = ky_row(a, even)
+            let a1 = ky_row(a, odd)
+            let b0 = ky_row(b, even)
+            let b1 = ky_row(b, odd)
+            let high = ky_fqmul(ky_fqmul(a1, b1), gamma)
+            let sum = ky_row(acc, even).wrapping_add(ky_fqmul(a0, b0))
+            (if j == 0 { sum.wrapping_add(high) } else { sum.wrapping_sub(high) }).store_slice(mut acc, even)
+            ky_row(acc, odd).wrapping_add(ky_fqmul(a0, b1)).wrapping_add(ky_fqmul(a1, b0)).store_slice(mut acc, odd)
+        }
     }
 }
 
-/// Entry (row, column) of the public matrix, by rejection (FIPS 203 Algorithm 7).
-priv fn ky_matrix_entry(rho: [u8], row: u64, column: u64, mut out: [u16]) requires rho.len == 32 && out.len == 256 {
+/// Entry (row, column) of the public matrix, by rejection (FIPS 203 Algorithm 7), in NTT layout.
+@overflow(wrap)
+priv fn ky_matrix_entry(rho: [u8], row: u64, column: u64, mut out: [i16]) requires rho.len == 32 && out.len == 256 {
     let xof = std.crypto.Shake128.new()
     xof.update(rho)
     let place: [u8; 2] = [column.to_u8(), row.to_u8()]
     xof.update(place)
     let block: [u8; 168] = [0; 168]
+    // Every candidate is written and only the good ones are counted, so a block may overrun 256.
+    let found: [i16; 368] = [0; 368]
     let n: u64 = 0
     while n < 256 {
         xof.squeeze(mut block)
-        let i: u64 = 0
-        while i < 168 && n < 256 {
-            let middle = block[i + 1].to_u16()
-            let first: u16 = block[i].to_u16() | ((middle & 15) << 8)
-            let second: u16 = (middle >> 4) | (block[i + 2].to_u16() << 4)
-            if first < 3329 { out[n] = first; n += 1 }
-            if second < 3329 && n < 256 { out[n] = second; n += 1 }
-            i += 3
+        for i in 0u64..56 {
+            let middle = block[3 * i + 1].to_u32()
+            let first: u32 = block[3 * i].to_u32() | ((middle & 15) << 8)
+            let second: u32 = (middle >> 4) | (block[3 * i + 2].to_u32() << 4)
+            found[n] = first.to_i16()
+            n += ((first - 3329) >> 31).to_u64()
+            found[n] = second.to_i16()
+            n += ((second - 3329) >> 31).to_u64()
         }
+    }
+    for i in 0u64..16 {
+        for j in 0u64..16 { out[16 * j + i] = found[16 * i + j] }
     }
 }
 
-/// A small polynomial from the binomial distribution with eta = 2 (FIPS 203 Algorithm 8).
-priv fn ky_noise(seed: [u8], nonce: u8, mut out: [u16]) requires seed.len == 32 && out.len == 256 {
+/// The whole matrix, row by row.
+priv fn ky_matrix(rho: [u8]) -> Vec<i16> requires rho.len == 32 {
+    let matrix = Vec.filled<i16>(256 * KY_K * KY_K, 0)
+    for i in 0u64..KY_K * KY_K {
+        ky_matrix_entry(rho, i / KY_K, i % KY_K, mut matrix.items.slice_mut(256 * i, 256 * i + 256))
+    }
+    matrix
+}
+
+/// A small polynomial from the binomial distribution with eta = 2 (FIPS 203 Algorithm 8), plain.
+@overflow(wrap)
+priv fn ky_noise(seed: [u8], nonce: u8, mut out: [i16]) requires seed.len == 32 && out.len == 256 {
     let input: [u8; 33] = [0; 33]
     let _ = std.slice.copy_bytes(mut input[0..32], seed)
     input[32] = nonce
     let bits: [u8; 128] = [0; 128]
     std.crypto.shake256_into(input, mut bits)
-    for i in 0u64..256 {
-        let nibble = (bits[i / 2] >> (4 * (i % 2)).to_u8()) & 15
-        let up: u16 = ((nibble & 1) + ((nibble >> 1) & 1)).to_u16()
-        let down: u16 = (((nibble >> 2) & 1) + (nibble >> 3)).to_u16()
-        out[i] = ky_sub(up, down)
+    for i in 0u64..128 {
+        let b = bits[i].to_i16()
+        out[2 * i] = (b & 1) + ((b >> 1) & 1) - ((b >> 2) & 1) - ((b >> 3) & 1)
+        out[2 * i + 1] = ((b >> 4) & 1) + ((b >> 5) & 1) - ((b >> 6) & 1) - (b >> 7)
     }
     std.mem.volatile_zero(mut input)
     std.mem.volatile_zero(mut bits)
 }
 
-/// Appends `f` packed at `bits` bits a coefficient, low bits first (FIPS 203 Algorithm 5).
-priv fn ky_pack(f: [u16], bits: u32, mut out: std.bytes.Bytes) requires bits >= 1 && bits <= 12 {
-    let held: u32 = 0
-    let have: u32 = 0
-    for c in f {
-        held = held | (c.to_u32() << have)
-        have += bits
-        while have >= 8 {
-            out.push_byte((held & 255).to_u8())
-            held = held >> 8
-            have -= 8
-        }
+/// Appends a canonical polynomial at 12 bits a coefficient, low bits first (FIPS 203 Algorithm 5).
+@overflow(wrap)
+priv fn ky_pack12(f: [i16], mut out: std.bytes.Bytes) requires f.len == 256 {
+    let packed: [u8; 384] = [0; 384]
+    for i in 0u64..128 {
+        let two: u32 = f[2 * i].to_u32() | (f[2 * i + 1].to_u32() << 12)
+        packed[3 * i] = two.to_u8()
+        packed[3 * i + 1] = (two >> 8).to_u8()
+        packed[3 * i + 2] = (two >> 16).to_u8()
+    }
+    out.push_bytes(packed)
+}
+
+/// Reads 12-bit coefficients, 0 to 4095 (FIPS 203 Algorithm 6).
+@overflow(wrap)
+priv fn ky_unpack12(src: [u8], mut out: [i16]) requires src.len == 384 && out.len == 256 {
+    for i in 0u64..128 {
+        let middle = src[3 * i + 1].to_i16()
+        out[2 * i] = src[3 * i].to_i16() | ((middle & 15) << 8)
+        out[2 * i + 1] = (middle >> 4) | (src[3 * i + 2].to_i16() << 4)
     }
 }
 
-/// Reads `out.len` coefficients of `bits` bits each (FIPS 203 Algorithm 6).
-priv fn ky_unpack(src: [u8], bits: u32, mut out: [u16]) requires bits >= 1 && bits <= 12 && src.len * 8 == out.len * bits.to_u64() {
-    let held: u32 = 0
-    let have: u32 = 0
-    let at: u64 = 0
-    for c in mut out {
-        while have < bits {
-            held = held | (src[at].to_u32() << have)
-            have += 8
-            at += 1
-        }
-        c = (held & ((1u32 << bits) - 1)).to_u16()
-        held = held >> bits
-        have -= bits
-    }
-}
-
-/// round(2^bits / q * x) mod 2^bits (FIPS 203 §4.2.1).
+/// round(2^10 / q * x) mod 2^10 for x in 0..q-1 (FIPS 203 §4.2.1), without a division.
+@inline(always)
 @overflow(wrap)
-priv fn ky_compress(x: u16, bits: u32) -> u16 {
-    (ky_divmod((x.to_u32() << bits) + 1664).0 & ((1u32 << bits) - 1)).to_u16()
-}
+priv fn ky_compress10(x: i16) -> u64 { ((((x.to_u64() << 10) + 1665) * 1290167) >> 32) & 1023 }
 
-/// round(q / 2^bits * y).
+/// round(2^bits / q * x) mod 2^bits for x in 0..q-1 and `bits` 1 or 4.
+@inline(always)
 @overflow(wrap)
-priv fn ky_decompress(y: u16, bits: u32) -> u16 {
-    ((y.to_u32() * KY_Q + (1u32 << (bits - 1))) >> bits).to_u16()
-}
+priv fn ky_compress(x: i16, bits: u32) -> u8 { (((((x.to_u32() << bits) + 1665) * 80635) >> 28) & ((1u32 << bits) - 1)).to_u8() }
 
 /// The key pair `d` and `z` stand for (FIPS 203 Algorithms 13 and 16).
 pub fn KyberKey.from_seed(kind: KyberKind, d: [u8; 32], z: [u8; 32]) -> KyberKey {
@@ -206,29 +327,35 @@ pub fn KyberKey.from_seed(kind: KyberKind, d: [u8; 32], z: [u8; 32]) -> KyberKey
     input[32] = KY_K.to_u8()
     let g: [u8; 64] = [0; 64]
     std.crypto.sha3_512_into(input[0..if kind is .MlKem768 { 33u64 } else { 32u64 }], mut g)
-    let s: [u16; 768] = [0; 768]
-    let t: [u16; 768] = [0; 768]
+    let s: [i16; 768] = [0; 768]
     for i in 0u64..KY_K {
         ky_noise(g[32..64], i.to_u8(), mut s[256 * i..256 * i + 256])
         ky_ntt(mut s[256 * i..256 * i + 256])
-        ky_noise(g[32..64], (KY_K + i).to_u8(), mut t[256 * i..256 * i + 256])
-        ky_ntt(mut t[256 * i..256 * i + 256])
     }
-    let entry: [u16; 256] = [0; 256]
-    for row in 0u64..KY_K {
-        for column in 0u64..KY_K {
-            ky_matrix_entry(g[0..32], row, column, mut entry)
-            ky_mul_add(mut t[256 * row..256 * row + 256], entry, s[256 * column..256 * column + 256])
-        }
-    }
+    let matrix = ky_matrix(g[0..32])
     let public = std.bytes.Bytes.with_capacity(KYBER_PUBLIC_LEN)
-    ky_pack(t, 12, mut public)
+    let noise: [i16; 256] = [0; 256]
+    for row in 0u64..KY_K {
+        let t: [i16; 256] = [0; 256]
+        for column in 0u64..KY_K {
+            let at = 256 * (KY_K * row + column)
+            ky_mul_add(mut t, matrix[at..at + 256], s[256 * column..256 * column + 256])
+        }
+        ky_noise(g[32..64], (KY_K + row).to_u8(), mut noise)
+        ky_ntt(mut noise)
+        for i in 0u64..16 {
+            ky_fqmul(ky_row(t, 16 * i), ky_splat(KY_R2)).wrapping_add(ky_row(noise, 16 * i)).store_slice(mut t, 16 * i)
+        }
+        ky_canon(mut t)
+        ky_transpose(mut t)
+        ky_pack12(t, mut public)
+    }
     public.push_bytes(g[0..32])
-    let public_hash = std.crypto.sha3_256(public)
     std.mem.volatile_zero(mut input)
     std.mem.volatile_zero(mut g)
-    let key = KyberKey { kind, s, public: public.into_vec(), public_hash, z }
-    std.mem.volatile_zero_slice<u16>(mut s)
+    std.mem.volatile_zero_slice<i16>(mut noise)
+    let key = KyberKey { kind, s, matrix, public: public.into_vec(), z }
+    std.mem.volatile_zero_slice<i16>(mut s)
     key
 }
 
@@ -237,69 +364,97 @@ pub fn KyberKey.public(k: KyberKey) -> [u8] from { k } { k.public.view_of() }
 
 /// Overwrites the secret half.
 pub fn KyberKey.zeroize(mut k: KyberKey) {
-    std.mem.volatile_zero_slice<u16>(mut k.s)
+    std.mem.volatile_zero_slice<i16>(mut k.s)
     std.mem.volatile_zero(mut k.z)
 }
 
 /// K-PKE.Encrypt (FIPS 203 Algorithm 14): `message` under `public` with the coins `r`.
 priv fn ky_encrypt(public: [u8], message: [u8], r: [u8], mut out: std.bytes.Bytes)
     requires public.len == KYBER_PUBLIC_LEN && message.len == 32 && r.len == 32 {
-    let t: [u16; 768] = [0; 768]
-    ky_unpack(public[0..1152], 12, mut t)
-    // Only a peer's key can hold a coefficient over q, and this package encrypts to its own.
-    for i in 0u64..768 { t[i] = ky_reduce(t[i].to_u32()) }
-    let y: [u16; 768] = [0; 768]
+    ky_encrypt_with(ky_matrix(public[1152..1184]), public, message, r, mut out)
+}
+
+/// `ky_encrypt` with the matrix `public` stands for already made.
+@overflow(wrap)
+priv fn ky_encrypt_with(matrix: [i16], public: [u8], message: [u8], r: [u8], mut out: std.bytes.Bytes)
+    requires matrix.len == 2304 && public.len == KYBER_PUBLIC_LEN && message.len == 32 && r.len == 32 {
+    let y: [i16; 768] = [0; 768]
     for i in 0u64..KY_K {
         ky_noise(r, i.to_u8(), mut y[256 * i..256 * i + 256])
         ky_ntt(mut y[256 * i..256 * i + 256])
     }
-    let entry: [u16; 256] = [0; 256]
-    let noise: [u16; 256] = [0; 256]
-    let sum: [u16; 256] = [0; 256]
+    let noise: [i16; 256] = [0; 256]
+    let sum: [i16; 256] = [0; 256]
+    let packed: [u8; 320] = [0; 320]
     for column in 0u64..KY_K {
         sum = [0; 256]
         for row in 0u64..KY_K {
-            ky_matrix_entry(public[1152..1184], row, column, mut entry)
-            ky_mul_add(mut sum, entry, y[256 * row..256 * row + 256])
+            let at = 256 * (KY_K * row + column)
+            ky_mul_add(mut sum, matrix[at..at + 256], y[256 * row..256 * row + 256])
         }
         ky_inverse_ntt(mut sum)
         ky_noise(r, (KY_K + column).to_u8(), mut noise)
-        for i in 0u64..256 { sum[i] = ky_compress(ky_add(sum[i], noise[i]), 10) }
-        ky_pack(sum, 10, mut out)
+        for i in 0u64..256 { sum[i] = sum[i] + noise[i] }
+        ky_canon(mut sum)
+        for i in 0u64..64 {
+            let four = ky_compress10(sum[4 * i]) | (ky_compress10(sum[4 * i + 1]) << 10) | (ky_compress10(sum[4 * i + 2]) << 20) | (ky_compress10(sum[4 * i + 3]) << 30)
+            for j in 0u64..5 { packed[5 * i + j] = (four >> (8 * j).to_u32()).to_u8() }
+        }
+        out.push_bytes(packed)
     }
     sum = [0; 256]
-    for i in 0u64..KY_K { ky_mul_add(mut sum, t[256 * i..256 * i + 256], y[256 * i..256 * i + 256]) }
+    // A peer's key can hold a coefficient over q, up to 4095. The product takes that.
+    let t: [i16; 256] = [0; 256]
+    for i in 0u64..KY_K {
+        ky_unpack12(public[384 * i..384 * i + 384], mut t)
+        ky_transpose(mut t)
+        ky_mul_add(mut sum, t, y[256 * i..256 * i + 256])
+    }
     ky_inverse_ntt(mut sum)
     ky_noise(r, (2 * KY_K).to_u8(), mut noise)
-    let bits: [u16; 256] = [0; 256]
-    ky_unpack(message, 1, mut bits)
-    for i in 0u64..256 { sum[i] = ky_compress(ky_add(ky_add(sum[i], noise[i]), ky_decompress(bits[i], 1)), 4) }
-    ky_pack(sum, 4, mut out)
-    std.mem.volatile_zero_slice<u16>(mut y)
-    std.mem.volatile_zero_slice<u16>(mut noise)
-    std.mem.volatile_zero_slice<u16>(mut sum)
-    std.mem.volatile_zero_slice<u16>(mut bits)
+    for i in 0u64..256 {
+        let bit = ((message[i / 8] >> (i % 8).to_u8()) & 1).to_i16()
+        // 1665 is q / 2, rounded: a set bit's place in the ciphertext.
+        sum[i] = sum[i] + noise[i] + ((0i16 - bit) & 1665)
+    }
+    ky_canon(mut sum)
+    for i in 0u64..128 { packed[i] = ky_compress(sum[2 * i], 4) | (ky_compress(sum[2 * i + 1], 4) << 4) }
+    out.push_bytes(packed[0..128])
+    std.mem.volatile_zero_slice<i16>(mut y)
+    std.mem.volatile_zero_slice<i16>(mut noise)
+    std.mem.volatile_zero_slice<i16>(mut sum)
+    std.mem.volatile_zero(mut packed)
 }
 
 /// K-PKE.Decrypt (FIPS 203 Algorithm 15), writing the 32-byte message directly into `out`.
-priv fn ky_decrypt_into(s: [u16; 768], ciphertext: [u8], mut out: [u8]) requires ciphertext.len == KYBER_CIPHERTEXT_LEN && out.len == 32 {
-    let u: [u16; 768] = [0; 768]
-    ky_unpack(ciphertext[0..960], 10, mut u)
-    let product: [u16; 256] = [0; 256]
+@overflow(wrap)
+priv fn ky_decrypt_into(s: [i16; 768], ciphertext: [u8], mut out: [u8]) requires ciphertext.len == KYBER_CIPHERTEXT_LEN && out.len == 32 {
+    let u: [i16; 256] = [0; 256]
+    let product: [i16; 256] = [0; 256]
     for i in 0u64..KY_K {
-        for j in 0u64..256 { u[256 * i + j] = ky_decompress(u[256 * i + j], 10) }
-        ky_ntt(mut u[256 * i..256 * i + 256])
-        ky_mul_add(mut product, s[256 * i..256 * i + 256], u[256 * i..256 * i + 256])
+        let part: [u8] = ciphertext[320 * i..320 * i + 320]
+        for j in 0u64..64 {
+            let four = part[5 * j].to_u64() | (part[5 * j + 1].to_u64() << 8) | (part[5 * j + 2].to_u64() << 16) | (part[5 * j + 3].to_u64() << 24) | (part[5 * j + 4].to_u64() << 32)
+            // round(q / 2^10 * c)
+            for n in 0u64..4 { u[4 * j + n] = ((((four >> (10 * n).to_u32()) & 1023) * 3329 + 512) >> 10).to_i16() }
+        }
+        ky_ntt(mut u)
+        ky_mul_add(mut product, u, s[256 * i..256 * i + 256])
     }
     ky_inverse_ntt(mut product)
-    let v: [u16; 256] = [0; 256]
-    ky_unpack(ciphertext[960..1088], 4, mut v)
-    for i in 0u64..32 { out[i] = 0 }
-    for i in 0u64..256 {
-        let bit = ky_compress(ky_sub(ky_decompress(v[i], 4), product[i]), 1).to_u8()
-        out[i / 8] = out[i / 8] | (bit << (i % 8).to_u8())
+    let v: [u8] = ciphertext[960..1088]
+    for i in 0u64..128 {
+        // round(q / 2^4 * c)
+        product[2 * i] = (((v[i].to_i32() & 15) * 3329 + 8) >> 4).to_i16() - product[2 * i]
+        product[2 * i + 1] = (((v[i].to_i32() >> 4) * 3329 + 8) >> 4).to_i16() - product[2 * i + 1]
     }
-    std.mem.volatile_zero_slice<u16>(mut product)
+    ky_canon(mut product)
+    for i in 0u64..32 {
+        let byte: u8 = 0
+        for j in 0u64..8 { byte = byte | (ky_compress(product[8 * i + j], 1) << j.to_u8()) }
+        out[i] = byte
+    }
+    std.mem.volatile_zero_slice<i16>(mut product)
 }
 
 /// Writes the 32-byte shared secret in `ciphertext` directly into `out` (FIPS 203 Algorithm 18),
@@ -308,19 +463,18 @@ priv fn ky_decrypt_into(s: [u16; 768], ciphertext: [u8], mut out: [u8]) requires
 pub fn KyberKey.open_into(k: KyberKey, ciphertext: [u8], mut out: [u8]) requires ciphertext.len == KYBER_CIPHERTEXT_LEN && out.len == 32 {
     let input: [u8; 64] = [0; 64]
     ky_decrypt_into(k.s, ciphertext, mut input[0..32])
-    let _ = std.slice.copy_bytes(mut input[32..64], k.public_hash)
+    let _ = std.slice.copy_bytes(mut input[32..64], std.crypto.sha3_256(k.public))
     let g: [u8; 64] = [0; 64]
     std.crypto.sha3_512_into(input, mut g)
     let again = std.bytes.Bytes.with_capacity(KYBER_CIPHERTEXT_LEN)
-    ky_encrypt(k.public, input[0..32], g[32..64], mut again)
+    ky_encrypt_with(k.matrix, k.public, input[0..32], g[32..64], mut again)
     // Branchless equality in both dev and release; wipe `again` because re-encryption of a tampered
     // ciphertext derives from secret `m'` and `r'`.
-    let diff: u64 = 0
-    for i in 0u64..KYBER_CIPHERTEXT_LEN {
-        diff = (diff | (again.byte(i) ^ ciphertext[i]).to_u64()).black_box()
-    }
+    let diff: u8 = 0
+    let made: [u8] = again.view_of()
+    for i in 0u64..KYBER_CIPHERTEXT_LEN { diff = diff | (made[i] ^ ciphertext[i]) }
     again.zeroize()
-    let same: u8 = std.crypto.ct_is_zero_u64(diff).to_u8()
+    let same: u8 = std.crypto.ct_is_zero_u64(diff.to_u64().black_box()).to_u8()
     match k.kind {
         .MlKem768 => {
             let refused = std.crypto.Shake256.new()
