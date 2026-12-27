@@ -96,3 +96,8 @@ test "a connection carries data over a socket and tells a close from a cut" {
         }
     }
 }
+
+test "localhost names are never looked up" {
+    for name in ["localhost", "LocalHost", "localhost.", "app.localhost", "a.b.localhost."] { assert is_localhost(name) }
+    for name in ["localhost.com", "notlocalhost", "local", "", ".", "127.0.0.1"] { assert !is_localhost(name) }
+}

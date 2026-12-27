@@ -45,10 +45,22 @@ priv fn left_until(deadline: u64) -> u64 needs { std.sys.Clock } fails { ConnErr
     deadline - now
 }
 
+/// Whether `host` always means this computer. Browsers never look such names up (RFC 6761 §6.3), so
+/// no resolver can point them elsewhere.
+priv fn is_localhost(host: str) -> bool {
+    let name = std.text.lower(host)
+    let name = if name.ends_with(".") { name[..name.len() - 1].clone() } else { name }
+    name == "localhost" || name.ends_with(".localhost")
+}
+
 /// Dials the first of the host's addresses that answers. Each gets an even part of the time left.
 priv fn dial(host: str, port: u16, deadline: u64) -> std.os.Fd needs { std.sys.Dns, std.sys.Net, std.sys.Clock } fails { ConnError } {
     let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
-    let names = try { std.sys.Dns.resolve(bare)? } catch { error => fail .Dns { error } }
+    let names: Vec<str> = if is_localhost(bare) {
+        ["::1", "127.0.0.1"]
+    } else {
+        try { std.sys.Dns.resolve(bare)? } catch { error => fail .Dns { error } }
+    }
     let addrs = std.sys.SocketAddr.from_dns(names, port) ?? fail .Dns { error: .NotFound { host: bare } }
     let last: ConnError = .Dns { error: .NotFound { host: bare } }
     for i in 0u64..addrs.len() {
