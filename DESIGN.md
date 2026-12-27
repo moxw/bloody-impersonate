@@ -4,11 +4,11 @@ A pure-Blood HTTPS client whose TLS ClientHello and HTTP/2 opening are the ones 
 
 Blood's cryptography is pre-alpha and unaudited, and so is ours. That is accepted for this project; the README says so.
 
-## What Blood v0.0.24 gives us
+## What Blood v0.0.25 gives us
 
 `pkg/tls` seals its ClientHello and its state machine, but exports the parts underneath. So this package writes its own handshake on those parts, with no fork and no vendored copy.
 
-| Need | Blood v0.0.24 | What we do |
+| Need | Blood v0.0.25 | What we do |
 |---|---|---|
 | Record protection | `tls.HalfConn`, `record_frame`, `push_plain_record`: public | Use `record_frame` and `push_plain_record`; own `HalfConn13` over `std.crypto` AEADs so TLS 1.3 strips trailing padding from the end instead of scanning the whole record |
 | Key schedule | `tls.KeySchedule` is public, but takes a 32-byte secret only | Own schedule over the public `hkdf_extract` and `derive_secret`, since a hybrid secret is 64 bytes |
