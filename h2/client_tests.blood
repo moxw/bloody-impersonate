@@ -370,3 +370,94 @@ test "frames for a stream that is over are dropped, as browsers do" {
     let res = try c.advance(mut bad, mut out)
     assert res == .Ok(.None) && c.ready()
 }
+
+/// A client that has sent all it may of a POST with `size` bytes of body, on stream 1.
+priv fn uploading(size: u64) -> H2Client {
+    let out = std.bytes.Bytes.new()
+    let c = H2Client.start(Profile.Chrome154.h2(), 100, mut out)
+    c.send(request_fields("masp", "POST", HOST, "/", []), .None, Vec.filled<u8>(size, 'x'), mut out)
+    c.greeted = true
+    c
+}
+
+priv fn credit(stream: u32, more: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_window_update(mut out, stream, more)
+    out
+}
+
+test "an upload outlives any number of small WINDOW_UPDATEs and PINGs" {
+    let ping = frame(FRAME_PING, 0, 0, b"12345678")
+    let size: u64 = 4_000_000
+    // Credit for every 1 KB on the stream and the connection, with a PING each time.
+    let c = uploading(size)
+    let rx = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let back: u64 = 0
+    while back < size {
+        rx.push_bytes(credit(1, 1024))
+        rx.push_bytes(credit(0, 1024))
+        rx.push_bytes(ping)
+        back += 1024
+        assert c.advance(mut rx, mut out)? is .None
+        out.clear()
+    }
+    assert c.stream.sent == size
+    // Credit for all of it at once, then a PING for every 16 KB.
+    c = uploading(size)
+    rx.push_bytes(credit(1, 1 << 30))
+    rx.push_bytes(credit(0, 1 << 30))
+    for _ in 0u64..5000 { rx.push_bytes(ping) }
+    assert c.advance(mut rx, mut out)? is .None
+    rx.push_bytes(frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, b"\x88"))
+    assert c.advance(mut rx, mut out)? is .Some(r) && r.status == 200
+}
+
+/// How many frames the client takes, going round `frames`, before it gives up, and the bytes of
+/// body it had sent by then.
+priv fn flood(move c: H2Client, frames: Vec<std.bytes.Bytes>) -> (u64, u64) {
+    let out = std.bytes.Bytes.new()
+    let taken: u64 = 0
+    loop {
+        let rx = frames[taken % frames.len()].clone()
+        let end = try c.advance(mut rx, mut out)
+        out.clear()
+        if end is .Err(e) {
+            assert e == H2Error.Protocol { code: H2_ENHANCE_YOUR_CALM }
+            return (taken, c.stream.sent)
+        }
+        taken += 1
+        assert taken <= 200_000
+    }
+}
+
+test "a flood during or after an upload ends in proportion to the bytes sent" {
+    let ping = frame(FRAME_PING, 0, 0, b"12345678")
+    // The windows let 65535 bytes go. PINGs, and credit for one window while the other holds the
+    // upload back, let no more go.
+    for f in [ping.clone(), credit(0, 1), credit(1, 1)] {
+        assert flood(uploading(1_000_000), [f.clone()]) == (65535 / 16 + 1000, 65535)
+    }
+    // One byte at a time on both: each pair lets one more byte go, which pays for a 16th of a frame.
+    let (taken, sent) = flood(uploading(1_000_000), [credit(1, 1), credit(0, 1)])
+    assert taken == sent / 16 + 1000 && sent > 65535 && sent <= 65535 + taken / 2
+    // The body is all sent, and credit far beyond it comes.
+    assert flood(uploading(16_000), [credit(0, 1000), credit(1, 1000), ping.clone()]) == (2000, 16_000)
+    // Nothing was sent, or too little to pay.
+    assert flood(waiting(100), [credit(0, 1)]) == (1000, 0)
+    assert flood(uploading(15), [credit(0, 1)]) == (1000, 15)
+    // Only these two kinds are paid for.
+    for f in [frame(FRAME_SETTINGS, 0, 0, b""), frame(FRAME_PRIORITY, 0, 1, b"12345"), frame(99, 0, 0, b"")] {
+        assert flood(uploading(1_000_000), [f.clone()]) == (1000, 65535)
+    }
+}
+
+test "credit for a stream that is over spends what its upload left, once" {
+    let c = uploading(16_000)
+    let out = std.bytes.Bytes.new()
+    let done = frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, b"\x88")
+    assert c.advance(mut done, mut out)? is .Some(_)
+    // A request with no body adds nothing: 1000 frames are paid for, and 1000 more are let by.
+    c.send(request_fields("masp", "GET", HOST, "/", []), .None, [], mut out)
+    assert flood(move c, [credit(1, 1)]) == (2000, 0)
+}
