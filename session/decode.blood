@@ -176,11 +176,16 @@ priv fn stream_decoder_feed(mut sd: StreamDecoder, bytes: [u8]) {
 priv fn stream_decoder_whole(mut sd: StreamDecoder, body: [u8], mut out: std.bytes.Bytes) -> Option<StreamDecodeStep> {
     if body.len() > STREAM_WHOLE_MAX || sd.layers.len() != 1 { return .None }
     sd.scratch.clear()
-    // Else the decoders may double it past what they are allowed to fill.
-    sd.scratch.reserve(STREAM_DECODE_STEP)
+    // Room is made first for gzip and brotli, which may else double it past what they are allowed to fill.
     let ok = match sd.layers[0] {
-        .Gzip { .. } => (try std.compress.gzip.decompress_into(body, STREAM_DECODE_STEP, mut sd.scratch)).is_ok()
-        .Brotli { .. } => (try brotli.decompress_into(body, STREAM_DECODE_STEP, mut sd.scratch)).is_ok()
+        .Gzip { .. } => {
+            sd.scratch.reserve(STREAM_DECODE_STEP)
+            (try std.compress.gzip.decompress_into(body, STREAM_DECODE_STEP, mut sd.scratch)).is_ok()
+        }
+        .Brotli { .. } => {
+            sd.scratch.reserve(STREAM_DECODE_STEP)
+            (try brotli.decompress_into(body, STREAM_DECODE_STEP, mut sd.scratch)).is_ok()
+        }
         .Deflate { .. } if body.len() >= 2 && deflate_is_zlib_header(body[0], body[1]) =>
             (try std.compress.deflate.inflate_zlib_into(body, std.compress.deflate.Options { max_out: STREAM_DECODE_STEP, size_hint: STREAM_DECODE_STEP }, mut sd.scratch)).is_ok()
         _ => false

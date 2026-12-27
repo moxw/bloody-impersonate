@@ -265,6 +265,7 @@ test "one go is only for one coding, at most `STREAM_WHOLE_MAX` in and one step 
     ] {
         let sd = new_stream_decoder(enc)
         assert stream_decoder_whole(mut sd, std.text.from_hex(hex)?.view_of(), mut out) is .None
+        assert sd.scratch.cap() == 0
     }
     // Too long, though valid.
     let long = std.text.from_hex(VEC_GZ_MSG)?
