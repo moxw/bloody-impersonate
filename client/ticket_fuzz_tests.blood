@@ -5,7 +5,6 @@ namespace bloody_impersonate
 
 test "read_new_session_ticket and on_new_session_ticket never trap and enforce RFC 8446 rules" (seed: u64) {
     let s = seed ^ 0xd1b54a32d192ed03
-    if s == 0 { s = 1 }
     let base_plain = build_nst(3600, 0x11223344, b"\x00\x01", b"opaque-ticket-data", b"")
     let base_early = build_nst(3600, 0x11223344, b"\x00", b"opaque", b"\x00\x2a\x00\x04\x00\x00\x40\x00")
     let base_unk = build_nst(7200, 0x55667788, b"", b"tok", b"\xfe\xed\x00\x03abc")
@@ -85,7 +84,7 @@ test "read_new_session_ticket and on_new_session_ticket never trap and enforce R
                 srv.seal(.Handshake, nst, mut rx)
             }
         } else if mode == 1 {
-            // Exact boundary ticket lengths: 16384 (kept) and 16385 (silently dropped, valid wire).
+            // The longest ticket kept, in two records.
             let exact = build_nst(600, 1, b"\x01", Vec.filled<u8>(TICKET_MAX_LEN, 0x55), b"")
             srv.seal(.Handshake, exact.view_of()[0..16000], mut rx)
             srv.seal(.Handshake, exact.view_of()[16000..exact.len()], mut rx)
@@ -130,7 +129,6 @@ test "read_new_session_ticket and on_new_session_ticket never trap and enforce R
 
 test "Ticket expiry, usability, and obfuscated age never trap on boundary timestamps" (seed: u64) {
     let s = seed ^ 0x94d049bb133111eb
-    if s == 0 { s = 1 }
     let spec = Profile.Chrome154.hello()
     let name = tls.ServerName.parse(HOST)?
     let other_name = tls.ServerName.parse("other.example.com")?
@@ -167,7 +165,6 @@ test "Ticket expiry, usability, and obfuscated age never trap on boundary timest
 
 test "hostile ServerHello pre_shared_key answers and mutated OpenSSL resumption replays never trap or forge" (seed: u64) {
     let s = seed ^ 0xbf58476d1ce4e5b9
-    if s == 0 { s = 1 }
     let roots = tls.TrustStore.new()
 
     // 1. Mutated / hostile ServerHello pre_shared_key answers.
@@ -291,7 +288,6 @@ test "hostile ServerHello pre_shared_key answers and mutated OpenSSL resumption 
 
 test "binders across HelloRetryRequest stay exact, pre_shared_key stays last, and dropped tickets are rejected" (seed: u64) {
     let s = seed ^ 0x6c62272e07bb0142
-    if s == 0 { s = 1 }
     let roots = tls.TrustStore.new()
 
     for _ in 0u64..6 {

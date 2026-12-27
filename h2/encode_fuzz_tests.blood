@@ -10,7 +10,7 @@ priv fn fuzz_header_str(mut s: u64, max_len: u64, ascii_only: bool) -> str {
             let pick = fuzz_prng(mut s) % 30
             if pick < 26 { (97u64 + pick).to_u8() } else if pick == 26 { '-' } else if pick == 27 { '_' } else if pick == 28 { ':' } else { '0' }
         } else {
-            // Mix ASCII printable, control-ish, and valid UTF-8 chars.
+            // Printable ASCII and tabs.
             let pick = fuzz_prng(mut s) % 100
             if pick < 95 { (32 + pick).to_u8() } else { '\t' }
         }
@@ -78,7 +78,6 @@ priv fn decode_raw_headers(mut d: http.Hpack, block: [u8]) -> Vec<Header> fails 
 
 test "every byte 0..=255 and random byte sequences survive Huffman coding through http.Hpack" (seed: u64) {
     let s = seed ^ 0x123456789abcdef1
-    if s == 0 { s = 1 }
     // Every single byte value 0..=255 individually.
     for b in 0u64..256 {
         let raw: Vec<u8> = [b.to_u8()]
@@ -114,7 +113,6 @@ test "every byte 0..=255 and random byte sequences survive Huffman coding throug
 
 test "HPACK encoder round-trips equal via http.Hpack for both styles across random table resizes" (seed: u64) {
     let s = seed ^ 0xfedcba9876543211
-    if s == 0 { s = 1 }
     // `http.Hpack` holds 4096 bytes at most, so only this package's decoder follows larger tables.
     for (style, most) in [(HpackStyle.Chromium, 4096u64), (HpackStyle.Firefox, 4096u64), (HpackStyle.Chromium, 65536u64), (HpackStyle.Firefox, 65536u64)] {
         let e = hpack_encoder(style)
@@ -153,7 +151,6 @@ test "HPACK encoder round-trips equal via http.Hpack for both styles across rand
 
 test "H2Opening.parse never traps on mutated or random openings" (seed: u64) {
     let s = seed ^ 0x3c6ef372fe94f82b
-    if s == 0 { s = 1 }
     let bases: Vec<Vec<u8>> = [
         std.text.from_hex(CAPTURE_BRAVE_158_H2)?
         std.text.from_hex(CAPTURE_FIREFOX_161_H2)?

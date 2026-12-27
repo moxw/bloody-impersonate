@@ -342,44 +342,6 @@ test "a session caches one single-use ticket per host:port, drops expired ones, 
     }
 }
 
-/// Serves one HTTP/2 request and echoes the received `cookie` and
-/// `sec-fetch-site` headers in the response body.
-priv fn rev_serve_samesite(listener: std.os.Fd, pki: TestPki) needs { std.sys.Net } {
-    let fd = std.sys.Net.accept(listener) ?? return
-    defer { std.sys.Net.close(move fd) ?? () }
-    let rx = std.bytes.Bytes.new()
-    let tx = std.bytes.Bytes.new()
-    let .Some(session) = test_accept(fd, pki, "h2", mut rx, mut tx) else { return }
-    let plain = std.bytes.Bytes.new()
-    let out = std.bytes.Bytes.new()
-    let h2 = http.H2Conn.open(.Server, http.H2Config { max_body: 1_000_000 }, mut out)
-    let _ = send_tls(fd, mut session, mut out, mut tx)
-    let seen = ""
-    let stream_id: u32 = 0
-    while stream_id == 0 {
-        let at: u64 = 0
-        while stream_id == 0 {
-            let .Some(event) = (h2.receive(plain, mut at, mut out) ?? .None) else { break }
-            let http.H2Event.Message { stream, message } = event else { continue }
-            stream_id = stream
-            for h in message.headers {
-                let name = h.name.view_of().to_str() ?? ""
-                let value = h.value.view_of().to_str() ?? ""
-                if name == "cookie" || name == "sec-fetch-site" { seen.push("$name=$value|") }
-            }
-        }
-        plain.consume(at)
-        let _ = send_tls(fd, mut session, mut out, mut tx)
-        if stream_id == 0 && !recv_tls(fd, mut session, mut rx, mut plain, mut tx) { break }
-    }
-    if stream_id != 0 {
-        h2.respond(stream_id, http.H2Message.response(200, seen), mut out) ?? ()
-        let _ = send_tls(fd, mut session, mut out, mut tx)
-    }
-    session.close_notify(mut tx)
-    std.sys.Net.send(fd, tx) ?? ()
-}
-
 priv fn rev_client_samesite(port: u16, pki: TestPki) -> str
     needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let roots = test_roots(pki) ?? tls.TrustStore.new()
@@ -388,14 +350,15 @@ priv fn rev_client_samesite(port: u16, pki: TestPki) -> str
     let now = test_now().ns / 1_000_000_000
     let _ = s.cookies.store_set_cookie(HOST, "/", true, "strict_sid=1; Path=/; Secure; SameSite=Strict", now)
     let _ = s.cookies.store_set_cookie(HOST, "/", true, "lax_sid=2; Path=/; Secure; SameSite=Lax", now)
-    let resp = s.request(Request {
+    let saw = visit(mut s, Request {
         url: "https://$HOST:$port/action"
         method: "POST"
         mode: .Fetch
         headers: [Header { name: "Referer", value: "https://other.invalid/page" }]
         body: [1]
-    }) ?? return ""
-    resp.body.view_of().to_str() ?? ""
+    })
+    let _ = visit(mut s, Request { url: "https://$HOST:$port/end" })
+    saw
 }
 
 test "a request from another site carries no SameSite cookies" {
@@ -405,7 +368,7 @@ test "a request from another site carries no SameSite cookies" {
             let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
             defer { std.sys.Net.close(move ln) ?? () }
             let port = std.sys.Net.local_port(ln) ?? 0
-            let (_, saw) = all { rev_serve_samesite(ln, pki), rev_client_samesite(port, pki) }
+            let (_, saw) = all { serve_site(ln, pki, 0), rev_client_samesite(port, pki) }
             assert saw.contains("sec-fetch-site=cross-site")
             assert !saw.contains("strict_sid=1") && !saw.contains("lax_sid=2")
         }
@@ -897,23 +860,6 @@ priv fn serve_stall(listener: std.os.Fd, release: std.sync.Channel<u64>) needs {
     std.sys.Net.close(move fd) ?? ()
 }
 
-/// Accepts one TCP connection, reads the HTTP CONNECT head, and replies 407.
-priv fn serve_proxy_407(listener: std.os.Fd) needs { std.sys.Net } {
-    let fd = std.sys.Net.accept(listener) ?? return
-    defer { std.sys.Net.close(move fd) ?? () }
-    let rx = std.bytes.Bytes.new()
-    while !rx.view_of().ends_with("\r\n\r\n") {
-        if (std.sys.Net.recv_upto(fd, mut rx, 4096) ?? 0) == 0 { return }
-    }
-    std.sys.Net.send(fd, b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n") ?? ()
-}
-
-/// Accepts one TCP connection and immediately closes it without speaking.
-priv fn serve_eof(listener: std.os.Fd) needs { std.sys.Net } {
-    let fd = std.sys.Net.accept(listener) ?? return
-    std.sys.Net.close(move fd) ?? ()
-}
-
 priv fn fetch_error_real(move options: SessionOptions, url: str) -> Option<RequestError>
     needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let s = Session.with_roots(move options, tls.TrustStore.new()) ?? return .None
@@ -960,14 +906,14 @@ test "RequestError predicates classify real timeout, DNS, cert, and proxy errors
             defer { std.sys.Net.close(move ln_p) ?? () }
             let pp = std.sys.Net.local_port(ln_p) ?? 0
             let proxy = Proxy.parse("http://127.0.0.1:$pp")?
-            let (_, opt_proxy) = all { serve_proxy_407(ln_p), fetch_error_real(SessionOptions { timeout_ms: 8000, proxy: .Some(proxy.clone()) }, "https://$HOST:443/") }
+            let (_, opt_proxy) = all { serve_canned(ln_p, [std.bytes.of_str("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")], 0), fetch_error_real(SessionOptions { timeout_ms: 8000, proxy: .Some(proxy.clone()) }, "https://$HOST:443/") }
             let err_proxy = opt_proxy ?? { assert false; return }
             assert err_proxy.is_proxy() && !err_proxy.is_timeout() && !err_proxy.is_dns() && !err_proxy.is_cert()
 
             // 4. Real abrupt EOF (CutShort) is none of the four.
             let ln_e = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 2 })?
             let pe = std.sys.Net.local_port(ln_e) ?? 0
-            let (_, opt_eof) = all { serve_eof(ln_e), fetch_error_real(SessionOptions { timeout_ms: 8000 }, "https://$HOST:$pe/") }
+            let (_, opt_eof) = all { serve_canned(ln_e, [], 0), fetch_error_real(SessionOptions { timeout_ms: 8000 }, "https://$HOST:$pe/") }
             std.sys.Net.close(move ln_e) ?? ()
             let err_eof = opt_eof ?? { assert false; return }
             assert !err_eof.is_timeout() && !err_eof.is_dns() && !err_eof.is_cert() && !err_eof.is_proxy()

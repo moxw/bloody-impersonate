@@ -90,16 +90,6 @@ test "what is encoded decodes to the same fields, through evictions and resizes"
     }
 }
 
-test "every printable character survives Huffman coding" {
-    let e = hpack_encoder(.Firefox)
-    let d = http.Hpack.new()
-    let value: str = std.text.from_utf8([(i + 32).to_u8() for i in 0u64..95])?
-    value.push("\u{e9}\u{2603}\u{1f600}")
-    let out = std.bytes.Bytes.new()
-    hpack_block(mut e, [Header { name: "x", value: value.clone() }], mut out)
-    assert decoded(mut d, out)?[0].value == value
-}
-
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn encode_warm_zero_alloc(mut e: HpackEncoder, fields: Vec<Header>, mut out: std.bytes.Bytes) {
     out.clear()

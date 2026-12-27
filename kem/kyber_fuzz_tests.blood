@@ -24,7 +24,6 @@ priv fn expected_implicit_reject(kind: KyberKind, z: [u8; 32], ciphertext: [u8])
 
 test "KyberKey.open round-trips valid encapsulations and implicitly rejects mutated/malformed ciphertexts" (seed: u64) {
     let s = seed ^ 0x1f83d9abfb41bd6b
-    if s == 0 { s = 1 }
     for kind in [KyberKind.MlKem768, KyberKind.Round3] {
         let d = seed_32(test_seed(seed), "fuzz kyber d")
         let z = seed_32(test_seed(seed), "fuzz kyber z")
@@ -79,7 +78,6 @@ test "KyberKey.open round-trips valid encapsulations and implicitly rejects muta
 
 test "push_shared_secret refuses malformed peer shares for every group without trapping" (seed: u64) {
     let s = seed ^ 0x5be0cd19137e2179
-    if s == 0 { s = 1 }
     let groups: Vec<u16> = [GROUP_X25519, GROUP_P256, GROUP_P384, GROUP_X25519_MLKEM768, GROUP_X25519_KYBER768, 0x9999]
     let kseed = test_seed(seed)
     let kept: Option<KyberKey> = .None

@@ -1,6 +1,6 @@
 /// The TLS 1.3 key schedule (RFC 8446 §7.1). `tls.KeySchedule` takes a 32-byte shared secret and a
 /// hybrid key exchange gives 64, so this package walks the schedule itself.
-/// Tests: client/tls_tests.blood, where two servers written by others agree with it.
+/// Tests: client/replay_tests.blood and client/tls_tests.blood, where servers written by others agree with it.
 namespace bloody_impersonate
 
 /// The schedule's current secret and the traffic secrets of its stage. A hash shorter than 48

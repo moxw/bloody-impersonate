@@ -93,7 +93,6 @@ priv fn fuzz_hpack_block(mut s: u64) -> Vec<u8> {
 
 test "read_huffman agrees with http.Hpack on arbitrary and mutated byte strings" (seed: u64) {
     let s = seed ^ 0x428a2f98d728ae22
-    if s == 0 { s = 1 }
     let hr = huffman_reader()
     let matched: u64 = 0
     for _ in 0u64..80 {
@@ -144,7 +143,6 @@ test "read_huffman agrees with http.Hpack on arbitrary and mutated byte strings"
 
 test "hpack_read agrees with http.Hpack on valid and hostile HPACK blocks" (seed: u64) {
     let s = seed ^ 0x7137449123ef65cd
-    if s == 0 { s = 1 }
     // Part 1: stateful valid multi-block round-trip comparing hpack_read vs http.Hpack.
     for style in [HpackStyle.Chromium, HpackStyle.Firefox] {
         let e = hpack_encoder(style)
@@ -189,7 +187,6 @@ test "hpack_read agrees with http.Hpack on valid and hostile HPACK blocks" (seed
 
 test "hpack_read handles 65536-byte dynamic tables, deep indices, and evictions" (seed: u64) {
     let s = seed ^ 0xb5c0fbcfec4d3b2f
-    if s == 0 { s = 1 }
     let d = hpack_decoder(65536)
     let block = std.bytes.Bytes.new()
     // Raise capacity to 65536, then insert 150 distinct small entries (indices 62..211).

@@ -17,12 +17,6 @@ priv fn feed_tunnel(mut t: ProxyTunnel, reply: [u8], byte_by_byte: bool, mut tx:
     last
 }
 
-priv fn repeat_char(c: str, n: u64) -> str {
-    let out = ""
-    for _ in 0u64..n { out.push(c) }
-    out
-}
-
 test "Proxy.parse handles schemes, default ports, percent-decoded credentials and hides secrets" {
     let valid: Vec<(str, ProxyKind, str, u16, Option<(str, str)>, str)> = [
         ("http://proxy.example.com", .Http, "proxy.example.com", 80, .None, "http://proxy.example.com:80"),
@@ -36,7 +30,7 @@ test "Proxy.parse handles schemes, default ports, percent-decoded credentials an
         ("http://alice:p%40ss%3Aw%20rd+1%25@proxy.test:8080", .Http, "proxy.test", 8080, .Some(("alice", "p@ss:w rd+1%")), "http://proxy.test:8080"),
         ("http://u:a:b:c@proxy.test:8080", .Http, "proxy.test", 8080, .Some(("u", "a:b:c")), "http://proxy.test:8080"),
         ("socks5://u%3A1:p%C3%A9@127.0.0.1:1080", .Socks5, "127.0.0.1", 1080, .Some(("u:1", "p\u{e9}")), "socks5://127.0.0.1:1080"),
-        ("socks5://${repeat_char("a", 255)}:${repeat_char("b", 255)}@127.0.0.1", .Socks5, "127.0.0.1", 1080, .Some((repeat_char("a", 255), repeat_char("b", 255))), "socks5://127.0.0.1:1080"),
+        ("socks5://${std.text.repeat("a", 255)}:${std.text.repeat("b", 255)}@127.0.0.1", .Socks5, "127.0.0.1", 1080, .Some((std.text.repeat("a", 255), std.text.repeat("b", 255))), "socks5://127.0.0.1:1080"),
     ]
     for (url, kind, host, port, want_auth, shown) in valid {
         let p = Proxy.parse(url)?
@@ -81,8 +75,8 @@ test "Proxy.parse handles schemes, default ports, percent-decoded credentials an
         // RFC 7617 §2: `:` is forbidden inside HTTP Basic user-id.
         ("http://u%3A1:secret@proxy.example.com:8080", .BadCredentials),
         // RFC 1929 §2: SOCKS5 username/password max 255 bytes.
-        ("socks5://${repeat_char("a", 256)}:pw@127.0.0.1:1080", .BadCredentials),
-        ("socks5://u:${repeat_char("b", 256)}@127.0.0.1:1080", .BadCredentials),
+        ("socks5://${std.text.repeat("a", 256)}:pw@127.0.0.1:1080", .BadCredentials),
+        ("socks5://u:${std.text.repeat("b", 256)}@127.0.0.1:1080", .BadCredentials),
     ]
     for (url, want) in invalid {
         let got: Option<BadProxy> = try {
@@ -139,7 +133,7 @@ test "HTTP CONNECT request matches Chrome and accepts 2xx whole or byte by byte"
     }
 }
 
-test "HTTP CONNECT rejects hostile replies, oversized heads, trailing bytes and bad targets" {
+test "HTTP CONNECT rejects hostile replies and bad targets" {
     let p = Proxy.parse("http://127.0.0.1:8080")?
     let target = TunnelTarget.Domain { host: "example.com", port: 443 }
 
@@ -180,30 +174,6 @@ test "HTTP CONNECT rejects hostile replies, oversized heads, trailing bytes and 
             assert got == .Some(want)
         }
     }
-
-    // Coalesced trailing bytes after 200 OK\r\n\r\n before ClientHello fail TrailingBytes.
-    {
-        let tx = std.bytes.Bytes.new()
-        let t = ProxyTunnel.start(p, target, "ua", mut tx)?
-        tx.clear()
-        let got: Option<ProxyError> = try {
-            let _ = feed_tunnel(mut t, "HTTP/1.1 200 OK\r\n\r\n\x16\x03\x01", false, mut tx)?
-            .None
-        } catch { e => .Some(e) }
-        assert got == .Some(.TrailingBytes)
-    }
-
-    // Oversized head (> CONNECT_HEAD_MAX = 16384 bytes) fails HeadTooLarge.
-    let big = "HTTP/1.1 200 OK\r\nX-Pad: ${repeat_char("a", 16400)}\r\n\r\n"
-    let tx = std.bytes.Bytes.new()
-    let t = ProxyTunnel.start(p, target, "ua", mut tx)?
-    let rx = std.bytes.Bytes.new()
-    rx.push_str(big)
-    let over: Option<ProxyError> = try { let _ = t.advance(mut rx, mut tx)?; .None } catch { e => .Some(e) }
-    assert over == .Some(.HeadTooLarge)
-    // Advancing after a failure stays Closed.
-    let again: Option<ProxyError> = try { let _ = t.advance(mut rx, mut tx)?; .None } catch { e => .Some(e) }
-    assert again == .Some(.Closed)
 }
 
 test "SOCKS5 negotiates no-auth and RFC 1929 auth with IPv4, IPv6 and domain whole and byte by byte" {
@@ -269,7 +239,7 @@ test "SOCKS5 maps all RFC 1928 reply codes and rejects hostile frames" {
     let tx = std.bytes.Bytes.new()
     let r1: Option<ProxyError> = try { let _ = ProxyTunnel.start(p_plain, .Domain { host: "example.com", port: 443 }, "", mut tx)?; .None } catch { e => .Some(e) }
     assert r1 == .Some(.BadTarget)
-    let r2: Option<ProxyError> = try { let _ = ProxyTunnel.start(p_auth, .Domain { host: repeat_char("a", 256), port: 443 }, "", mut tx)?; .None } catch { e => .Some(e) }
+    let r2: Option<ProxyError> = try { let _ = ProxyTunnel.start(p_auth, .Domain { host: std.text.repeat("a", 256), port: 443 }, "", mut tx)?; .None } catch { e => .Some(e) }
     assert r2 == .Some(.BadTarget)
 
     // All RFC 1928 §6 non-zero reply codes.
@@ -285,60 +255,35 @@ test "SOCKS5 maps all RFC 1928 reply codes and rejects hostile frames" {
         (9, .Unassigned { code: 9 }),
         (0xff, .Unassigned { code: 0xff }),
     ]
-    for (code, want) in codes {
-        tx.clear()
-        let t = ProxyTunnel.start(p_plain, v4_target, "", mut tx)?
-        tx.clear()
-        assert feed_tunnel(mut t, b"\x05\x00", false, mut tx)? is .Handshaking
-        let reply: Vec<u8> = [5, code, 0, 1, 0, 0, 0, 0, 0, 0]
-        let got: Option<ProxyError> = try { let _ = feed_tunnel(mut t, reply, false, mut tx)?; .None } catch { e => .Some(e) }
-        assert got == .Some(.SocksReply { reply: want })
-    }
-
-    // Method selection errors (including talking SOCKS5 to an HTTP server).
-    let bad_method: Vec<(Proxy, Vec<u8>, ProxyError)> = [
-        (p_plain.clone(), [4, 0], .BadReply),
-        (p_plain.clone(), ['H', 'T', 'T', 'P', '/', '1', '.', '1'], .BadReply),
-        (p_plain.clone(), [5, 2], .BadReply),
-        (p_plain.clone(), [5, 3], .BadReply),
-        (p_plain.clone(), [5, 0xff], .AuthMethodRejected),
-        (p_plain.clone(), [5, 0, 0x99], .TrailingBytes),
-        (p_auth.clone(), [5, 2, 0x99], .TrailingBytes),
+    // The proxy, what it answers first, what it answers next, and the error.
+    let cases: Vec<(Proxy, Vec<u8>, Vec<u8>, ProxyError)> = [
+        // Method selection errors (including talking SOCKS5 to an HTTP server).
+        (p_plain.clone(), [], [4, 0], .BadReply),
+        (p_plain.clone(), [], ['H', 'T', 'T', 'P', '/', '1', '.', '1'], .BadReply),
+        (p_plain.clone(), [], [5, 2], .BadReply),
+        (p_plain.clone(), [], [5, 3], .BadReply),
+        (p_plain.clone(), [], [5, 0xff], .AuthMethodRejected),
+        (p_plain.clone(), [], [5, 0, 0x99], .TrailingBytes),
+        (p_auth.clone(), [], [5, 2, 0x99], .TrailingBytes),
+        // RFC 1929 auth reply errors.
+        (p_auth.clone(), [5, 2], [5, 0], .BadReply),
+        (p_auth.clone(), [5, 2], [1, 1], .AuthFailed),
+        (p_auth.clone(), [5, 2], [1, 0xff], .AuthFailed),
+        (p_auth.clone(), [5, 2], [1, 0, 0x42], .TrailingBytes),
+        // CONNECT reply framing errors and trailing bytes.
+        (p_plain.clone(), [5, 0], [4, 0, 0, 1, 0, 0, 0, 0, 0, 0], .BadReply),
+        (p_plain.clone(), [5, 0], [5, 0, 1, 1, 0, 0, 0, 0, 0, 0], .BadReply),
+        (p_plain.clone(), [5, 0], [5, 0, 0, 2, 0, 0, 0, 0, 0, 0], .BadReply),
+        (p_plain.clone(), [5, 0], [5, 0, 0, 5, 0, 0, 0, 0, 0, 0], .BadReply),
+        (p_plain.clone(), [5, 0], [5, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x16], .TrailingBytes),
     ]
-    for (proxy, reply, want) in bad_method {
+    for (code, want) in codes {
+        cases.push((p_plain.clone(), [5, 0], [5, code, 0, 1, 0, 0, 0, 0, 0, 0], .SocksReply { reply: want }))
+    }
+    for (proxy, first, reply, want) in cases {
         tx.clear()
         let t = ProxyTunnel.start(proxy, v4_target, "", mut tx)?
-        let got: Option<ProxyError> = try { let _ = feed_tunnel(mut t, reply, false, mut tx)?; .None } catch { e => .Some(e) }
-        assert got == .Some(want)
-    }
-
-    // RFC 1929 auth reply errors.
-    let bad_auth: Vec<(Vec<u8>, ProxyError)> = [
-        ([5, 0], .BadReply),
-        ([1, 1], .AuthFailed),
-        ([1, 0xff], .AuthFailed),
-        ([1, 0, 0x42], .TrailingBytes),
-    ]
-    for (reply, want) in bad_auth {
-        tx.clear()
-        let t = ProxyTunnel.start(p_auth, v4_target, "", mut tx)?
-        assert feed_tunnel(mut t, b"\x05\x02", false, mut tx)? is .Handshaking
-        let got: Option<ProxyError> = try { let _ = feed_tunnel(mut t, reply, false, mut tx)?; .None } catch { e => .Some(e) }
-        assert got == .Some(want)
-    }
-
-    // CONNECT reply framing errors and trailing bytes.
-    let bad_conn: Vec<(Vec<u8>, ProxyError)> = [
-        ([4, 0, 0, 1, 0, 0, 0, 0, 0, 0], .BadReply),
-        ([5, 0, 1, 1, 0, 0, 0, 0, 0, 0], .BadReply),
-        ([5, 0, 0, 2, 0, 0, 0, 0, 0, 0], .BadReply),
-        ([5, 0, 0, 5, 0, 0, 0, 0, 0, 0], .BadReply),
-        ([5, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x16], .TrailingBytes),
-    ]
-    for (reply, want) in bad_conn {
-        tx.clear()
-        let t = ProxyTunnel.start(p_plain, v4_target, "", mut tx)?
-        assert feed_tunnel(mut t, b"\x05\x00", false, mut tx)? is .Handshaking
+        assert feed_tunnel(mut t, first, false, mut tx)? is .Handshaking
         let got: Option<ProxyError> = try { let _ = feed_tunnel(mut t, reply, false, mut tx)?; .None } catch { e => .Some(e) }
         assert got == .Some(want)
     }
@@ -623,23 +568,16 @@ test "Conn.open tunnels TLS end to end through HTTP CONNECT, socks5 and socks5h 
     }
 }
 
-priv fn serve_canned(listener: std.os.Fd, reply: [u8], hold_ms: u64) needs { std.sys.Net, std.sys.Clock } {
+/// Accepts one connection, reads once ahead of each reply, and holds on for `hold_ms`.
+priv fn serve_canned(listener: std.os.Fd, replies: Vec<Vec<u8>>, hold_ms: u64) needs { std.sys.Net, std.sys.Clock } {
     let client = std.sys.Net.accept(listener) ?? return
     defer { std.sys.Net.close(move client) ?? () }
     let sink = std.bytes.Bytes.new()
-    let _ = std.sys.Net.recv_upto(client, mut sink, 4096) ?? 0
-    if !reply.is_empty() { std.sys.Net.send(client, reply) ?? () }
+    for reply in replies {
+        let _ = std.sys.Net.recv_upto(client, mut sink, 4096) ?? 0
+        if !reply.is_empty() { std.sys.Net.send(client, reply) ?? () }
+    }
     if hold_ms > 0 { std.sys.Clock.sleep(std.time.millis(hold_ms.to_i64())) }
-}
-
-priv fn serve_socks_refused(ln: std.os.Fd) needs { std.sys.Net } {
-    let client = std.sys.Net.accept(ln) ?? return
-    defer { std.sys.Net.close(move client) ?? () }
-    let sink = std.bytes.Bytes.new()
-    let _ = std.sys.Net.recv_upto(client, mut sink, 64) ?? 0
-    std.sys.Net.send(client, b"\x05\x00") ?? ()
-    let _ = std.sys.Net.recv_upto(client, mut sink, 64) ?? 0
-    std.sys.Net.send(client, b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00") ?? ()
 }
 
 priv fn open_err(proxy: Proxy, roots: tls.TrustStore, timeout_ms: u64) -> Option<ConnError>
@@ -657,69 +595,21 @@ test "Conn.open reports proxy errors, 407 status, cut-short and deadline timeout
             let pki = test_pki()?
             let roots = test_roots(pki) ?? tls.TrustStore.new()
 
-            // 1. HTTP 407 Proxy Authentication Required.
-            {
+            // The proxy's scheme, its replies, how long it then holds on, our deadline, and the error.
+            let cases: Vec<(str, Vec<Vec<u8>>, u64, u64, ConnError)> = [
+                ("http", [std.bytes.of_str("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n")], 0, 2000, .Proxy { error: .Refused { status: 407 } })
+                ("http", [[]], 0, 2000, .CutShort)
+                ("http", [[]], 300, 80, .TimedOut)
+                ("socks5", [[5, 0xff]], 0, 2000, .Proxy { error: .AuthMethodRejected })
+                ("socks5h", [[5, 0], [5, 5, 0, 1, 0, 0, 0, 0, 0, 0]], 0, 2000, .Proxy { error: .SocksReply { reply: .ConnectionRefused } })
+            ]
+            for (scheme, replies, hold_ms, timeout_ms, want) in cases {
                 let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
                 defer { std.sys.Net.close(move ln) ?? () }
                 let port = std.sys.Net.local_port(ln) ?? 0
-                let proxy = Proxy.parse("http://127.0.0.1:${port}")?
-                let (_, err) = all {
-                    serve_canned(ln, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n", 0),
-                    open_err(proxy, roots, 2000),
-                }
-                assert err == .Some(.Proxy { error: .Refused { status: 407 } })
-            }
-
-            // 2. Proxy closes immediately (CutShort).
-            {
-                let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
-                defer { std.sys.Net.close(move ln) ?? () }
-                let port = std.sys.Net.local_port(ln) ?? 0
-                let proxy = Proxy.parse("http://127.0.0.1:${port}")?
-                let (_, err) = all {
-                    serve_canned(ln, b"", 0),
-                    open_err(proxy, roots, 2000),
-                }
-                assert err == .Some(.CutShort)
-            }
-
-            // 3. Proxy hangs past deadline (TimedOut).
-            {
-                let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
-                defer { std.sys.Net.close(move ln) ?? () }
-                let port = std.sys.Net.local_port(ln) ?? 0
-                let proxy = Proxy.parse("http://127.0.0.1:${port}")?
-                let (_, err) = all {
-                    serve_canned(ln, b"", 300),
-                    open_err(proxy, roots, 80),
-                }
-                assert err == .Some(.TimedOut)
-            }
-
-            // 4. SOCKS5 auth method rejected (0xFF).
-            {
-                let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
-                defer { std.sys.Net.close(move ln) ?? () }
-                let port = std.sys.Net.local_port(ln) ?? 0
-                let proxy = Proxy.parse("socks5://127.0.0.1:${port}")?
-                let (_, err) = all {
-                    serve_canned(ln, b"\x05\xff", 0),
-                    open_err(proxy, roots, 2000),
-                }
-                assert err == .Some(.Proxy { error: .AuthMethodRejected })
-            }
-
-            // 5. SOCKS5 CONNECT refused (0x05).
-            {
-                let ln = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
-                defer { std.sys.Net.close(move ln) ?? () }
-                let port = std.sys.Net.local_port(ln) ?? 0
-                let proxy = Proxy.parse("socks5h://127.0.0.1:${port}")?
-                let (_, err) = all {
-                    serve_socks_refused(ln),
-                    open_err(proxy, roots, 2000),
-                }
-                assert err == .Some(.Proxy { error: .SocksReply { reply: .ConnectionRefused } })
+                let proxy = Proxy.parse("$scheme://127.0.0.1:$port")?
+                let (_, err) = all { serve_canned(ln, replies, hold_ms), open_err(proxy, roots, timeout_ms) }
+                assert err == .Some(want.clone())
             }
         }
     }

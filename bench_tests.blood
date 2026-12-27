@@ -1,4 +1,4 @@
-/// Micro-benchmarks for `blood bench`: ClientHello, TLS 1.3 handshake, HPACK, and HTTP/2 data path.
+/// Micro-benchmarks for `blood bench`: ClientHello, ML-KEM key generation, HPACK, and HTTP/2 data path.
 /// Tests: run with `blood bench`.
 namespace bloody_impersonate
 
@@ -8,8 +8,7 @@ priv fn bench_seed(n: u64) -> [u8; 32] {
     out
 }
 
-pub fn bench_hello_chrome154(mut b: std.perf.Bencher) -> u64 {
-    let spec = Profile.Chrome154.hello()
+priv fn bench_hello(mut b: std.perf.Bencher, spec: HelloSpec) -> u64 {
     let out = std.bytes.Bytes.with_capacity(2048)
     let i: u64 = 0
     let acc: u64 = 0
@@ -22,19 +21,9 @@ pub fn bench_hello_chrome154(mut b: std.perf.Bencher) -> u64 {
     acc
 }
 
-pub fn bench_hello_firefox160(mut b: std.perf.Bencher) -> u64 {
-    let spec = Profile.Firefox160.hello()
-    let out = std.bytes.Bytes.with_capacity(2048)
-    let i: u64 = 0
-    let acc: u64 = 0
-    while b.step() {
-        out.clear()
-        spec.write_into("example.com", bench_seed(i), mut out) ?? ()
-        acc = acc.wrapping_add(out.len())
-        i += 1
-    }
-    acc
-}
+pub fn bench_hello_chrome154(mut b: std.perf.Bencher) -> u64 { bench_hello(mut b, Profile.Chrome154.hello()) }
+
+pub fn bench_hello_firefox160(mut b: std.perf.Bencher) -> u64 { bench_hello(mut b, Profile.Firefox160.hello()) }
 
 pub fn bench_mlkem768_keygen(mut b: std.perf.Bencher) -> u64 {
     let i: u64 = 0

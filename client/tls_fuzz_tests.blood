@@ -2,60 +2,27 @@
 /// Tests: client/flight.blood, client/tls.blood.
 namespace bloody_impersonate
 
-/// A valid TLS 1.3 ServerHello body matching `spec` and `session_id` (for mutation fuzzing).
-priv fn sample_server_hello(session_id: [u8; 32], retry: bool) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    out.push_byte(HS_SERVER_HELLO)
-    let msg = open_len(mut out, 3)
-    out.push_u16_be(TLS_1_2)
-    if retry {
-        out.push_bytes(std.crypto.sha256("HelloRetryRequest"))
-    } else {
-        let rnd: [u8; 32] = [0x42; 32]
-        out.push_bytes(rnd)
-    }
-    out.push_byte(32)
-    out.push_bytes(session_id)
-    out.push_u16_be(0x1301)
-    out.push_byte(0)
-    let exts = open_len(mut out, 2)
-    // supported_versions = 0x0304
-    out.push_u16_be(EXT_SUPPORTED_VERSIONS)
-    out.push_u16_be(2)
-    out.push_u16_be(TLS_1_3)
-    // key_share
-    out.push_u16_be(EXT_KEY_SHARE)
-    if retry {
-        out.push_u16_be(2)
-        out.push_u16_be(GROUP_P256)
-    } else {
-        out.push_u16_be(36)
-        out.push_u16_be(GROUP_X25519)
-        out.push_u16_be(32)
-        let pubk: [u8; 32] = [9; 32]
-        out.push_bytes(pubk)
-    }
-    close_len(mut out, exts, 2)
-    close_len(mut out, msg, 3)
-    out.into_vec()
-}
-
 test "server flight parsers never trap on mutated or random handshake messages" (seed: u64) {
     let s = seed ^ 0xa54ff53a5f1d36f1
-    if s == 0 { s = 1 }
     let pki = test_pki()?
     let roots = test_roots(pki)?
     let host_name = tls.ServerName.parse(HOST)?
     let spec = Profile.Firefox160.hello()
-    let sid: [u8; 32] = [0x11; 32]
+    let hello_seed = test_seed(1)
+    let sid = seed_32(hello_seed, "session id")
 
-    let sh_base = sample_server_hello(sid, false)
-    let hrr_base = sample_server_hello(sid, true)
+    // Out of their records: a ServerHello, and a retry that asks for P-256.
+    let sh_record = synthetic_server_hello(hello_seed, 0x1301, false, sh_exts(true, .None))
+    let hrr_record = synthetic_server_hello(hello_seed, 0x1301, true, b"\x00\x2b\x00\x02\x03\x04\x00\x33\x00\x02\x00\x17")
+    let sh_base = std.slice.to_vec(sh_record.view_range(tls.RECORD_HEADER_LEN, sh_record.len()))
+    let hrr_base = std.slice.to_vec(hrr_record.view_range(tls.RECORD_HEADER_LEN, hrr_record.len()))
+    let _ = read_server_hello(sh_base, spec, sid)?
+    let _ = read_server_hello(hrr_base, spec, sid)?
     let ee_base: Vec<u8> = std.slice.to_vec(b"\x08\x00\x00\x0b\x00\x09\x00\x10\x00\x05\x00\x03\x02h2")
     let cert_base = certificate_body(pki.leaf, b"\x00\x05\x00\x01\x01")
     let z_base = compressed_message(CERT_ZLIB, 100, std.compress.deflate.deflate_zlib(Vec.filled<u8>(100, 0x33)))
     let zs_base = compressed_message(CERT_ZSTD, 100, std.compress.zstd.compress(Vec.filled<u8>(100, 0x33)))
-    let cv_base = signed_verify("transcript")
+    let cv_base = dc_sign_cv_p256(LEAF_KEY, 0x0403, "transcript")
 
     for _ in 0u64..25 {
         let m_sh = fuzz_mutate_bytes(if fuzz_prng(mut s) % 2 == 0 { sh_base.view_of() } else { hrr_base.view_of() }, mut s)
@@ -120,7 +87,6 @@ priv fn capture_handshake_records(p: Profile, seed_n: u64) -> (TlsClient, tls.Tr
 
 test "TlsClient.advance never traps on mutated handshake records split at arbitrary bytes" (seed: u64) {
     let s = seed ^ 0x510e527fade682d1
-    if s == 0 { s = 1 }
     let p = PROFILES[fuzz_prng(mut s) % PROFILES.len()]
     let (c, roots, records) = capture_handshake_records(p, seed)?
     let wire = std.bytes.Bytes.new()
@@ -231,7 +197,6 @@ priv fn connected_with_server_half(seed_n: u64) -> (TlsClient, tls.HalfConn, [u8
 
 test "TlsClient.advance refuses floods and protocol violations after handshake" (seed: u64) {
     let s = seed ^ 0x9b05688c2b3e6c1f
-    if s == 0 { s = 1 }
     // Two attacks a seed, so that the default 8 seeds make all 11.
     for k in 0u64..2 {
         let attack = (seed * 2 + k) % 11

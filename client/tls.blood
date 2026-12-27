@@ -1,4 +1,4 @@
-/// A TLS 1.3 client (RFC 8446) that opens with any `HelloSpec`. It does no I/O: bytes from the
+/// A TLS 1.3 (RFC 8446) and TLS 1.2 client that opens with any `HelloSpec`. It does no I/O: bytes from the
 /// server go in, bytes for the server come out. Unaudited, like the cryptography under it.
 /// Tests: client/tls_tests.blood.
 namespace bloody_impersonate
@@ -293,7 +293,7 @@ pub fn TlsClient.suite(c: TlsClient) -> tls.CipherSuite { c.suite }
 /// Whether this connection resumed from a session ticket.
 pub fn TlsClient.resumed(c: TlsClient) -> bool { c.phase is .Connected && c.resumed }
 
-/// Drains the NewSessionTickets received after the handshake (at most the newest two).
+/// Drains the NewSessionTickets received so far (at most the newest two).
 pub fn TlsClient.take_tickets(mut c: TlsClient) -> Vec<Ticket> { std.mem.replace(mut c.tickets, []) }
 
 /// Takes every whole record at the front of `rx`, appends the application data they carry to

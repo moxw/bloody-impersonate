@@ -34,7 +34,6 @@ priv fn fuzz_feed_cuts(mut t: ProxyTunnel, bytes: [u8], mut s: u64, mut tx: std.
 
 test "Proxy.parse never traps on mutated or random URLs and Show never leaks credentials" (seed: u64) {
     let s = seed ^ 0x4be98134a5976fd3
-    if s == 0 { s = 1 }
     let bases: Vec<str> = [
         "http://user:S3CR3T_TOK@proxy.example.com:8080/"
         "socks5://alice:S3CR3T_TOK@127.0.0.1:1080"
@@ -71,7 +70,6 @@ test "Proxy.parse never traps on mutated or random URLs and Show never leaks cre
 
 test "HTTP CONNECT handles arbitrary byte cuts, rejects hostile/mutated and oversized replies, and stays Closed" (seed: u64) {
     let s = seed ^ 0x517cc1b727220a95
-    if s == 0 { s = 1 }
     let proxy = Proxy.parse("http://al:pw@127.0.0.1:8080")?
     let target = TunnelTarget.Domain { host: "example.com", port: 443 }
 
@@ -185,7 +183,6 @@ test "HTTP CONNECT handles arbitrary byte cuts, rejects hostile/mutated and over
 
 test "SOCKS5 handles arbitrary byte cuts, rejects hostile/oversized replies at every phase, and stays Closed" (seed: u64) {
     let s = seed ^ 0x9e3779b97f4a7c15
-    if s == 0 { s = 1 }
     let p_noauth = Proxy.parse("socks5://127.0.0.1:1080")?
     let p_auth = Proxy.parse("socks5h://user:pass@127.0.0.1:1080")?
     let v4_target = TunnelTarget.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 443 }

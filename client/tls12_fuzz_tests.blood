@@ -50,7 +50,6 @@ priv fn assert_tls_stays_failed(mut c: TlsClient, roots: tls.TrustStore, now: st
 
 test "TLS 1.2 record_frame12 and half12_open never trap and reject every tampered record" (seed: u64) {
     let s = seed ^ 0x243f6a8885a308d3
-    if s == 0 { s = 1 }
     let algs: Vec<tls.AeadAlg> = [.Aes128Gcm, .Aes256Gcm, .ChaCha20Poly1305]
     let kinds: Vec<tls.RecordKind> = [.Handshake, .Alert, .ApplicationData]
     let key: [u8; 32] = seed_32(test_seed(seed), "fuzz12 key")
@@ -114,7 +113,6 @@ test "TLS 1.2 record_frame12 and half12_open never trap and reject every tampere
 
 test "TLS 1.2 handshake message parsers never trap on mutated or random bodies" (seed: u64) {
     let s = seed ^ 0x13198a2e03707344
-    if s == 0 { s = 1 }
     let r_cert = recording_tls12_cert_status()
     let r_cr = recording_tls12_certreq_noticket()
     let recs_cs = split_records(std.text.from_hex(r_cert.bytes)?)
@@ -190,7 +188,6 @@ test "TLS 1.2 handshake message parsers never trap on mutated or random bodies" 
 
 test "TLS 1.2 recorded handshakes match under random cuts and never trap on mutations or wrong orders" (seed: u64) {
     let s = seed ^ 0xa4093822299f31d0
-    if s == 0 { s = 1 }
 
     // 1. Valid recordings split at random byte boundaries always succeed and yield exact plaintext.
     let valid_recs = tls12_open_recordings()
@@ -364,7 +361,6 @@ priv fn connected_tls12_with_server() -> (TlsClient, HalfConn12, tls.TrustStore,
 
 test "TLS 1.2 refuses post-handshake floods, hostile alerts and plaintext" (seed: u64) {
     let s = seed ^ 0x082efa98ec4e6c89
-    if s == 0 { s = 1 }
 
     // Hostile post-handshake attacks must fail and stay failed (2 per seed covers all 12 across 8 seeds).
     for k in 0u64..2 {

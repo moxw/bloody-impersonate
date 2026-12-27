@@ -13,7 +13,7 @@ priv const HS_CLIENT_KEY_EXCHANGE: u8 = 16
 priv const HS_CERTIFICATE_STATUS: u8 = 22
 
 /// Maximum records protected under one TLS 1.2 key before refusing with SeqOverflow: 2^24,
-/// staying under AES-GCM's 2^24.5 full-record limit (RFC 5246 §6.1, matching `pkg/tls`).
+/// staying under AES-GCM's 2^24.5 full-record limit (RFC 8446 §5.5, matching `pkg/tls`).
 priv const RECORD_LIMIT12: u64 = 16_777_216
 /// AES-GCM explicit nonce length on the wire (RFC 5288 §3).
 priv const GCM_EXPLICIT_LEN: u64 = 8

@@ -50,14 +50,14 @@ H2Spec ─────> H2Client  (bytes in, bytes out) ──────┤
 
 - **A spec is data.** `HelloSpec` lists suites and extensions in wire order. A new browser version is a new list, not new code.
 - **One seed per connection.** Every random byte and private key comes from 32 random bytes by label (`hello/seed.blood`). Hellos replay in tests, and private keys are derived again instead of stored. The one exception is the ML-KEM key, kept from the hello until the server answers and then wiped, since making it twice is slow.
-- **Sans-I/O.** The handshake takes bytes and returns bytes. Sockets live in one file at the edge.
+- **Sans-I/O.** The handshake takes bytes and returns bytes. Sockets live in `client/conn.blood` and `client/proxy.blood`, at the edge.
 - **Fail closed.** Whatever a hello offers but we can't finish (CBC suites, P-521 signatures) ends in a named error. Certificates are always verified.
 
 ## How parity is checked
 
 1. **Against published values.** Every profile's JA3N and JA4 are compared with values a separate Python script worked out from curl-impersonate's signature files. The script is not in this repo; it agrees with the published hashes where a file has them.
-2. **Against real browsers.** `fixtures/` holds what Firefox 161 and Brave 158 sent. The Firefox hello must equal the capture byte for byte once keys and randoms are blanked; Chrome's must have the same extension bodies. On HTTP/2 the whole opening, and the field block of every later request, must equal the captures byte for byte.
-3. **Against real servers.** `client/replay_tests.blood` decrypts answers recorded from OpenSSL 3.5, BoringSSL, NSS and Google with `tools/record.blood`, and every profile runs a handshake with `tls.TlsServer`.
+2. **Against real browsers.** `fixtures/` holds what Firefox 161 and Brave 158 sent. The Firefox hello must equal the capture byte for byte once keys and randoms are blanked; Chrome's must have the same extension bodies, trust anchors aside. On HTTP/2 the whole opening, and the field block of every later request, must equal the captures byte for byte.
+3. **Against real servers.** `client/replay_tests.blood` decrypts answers recorded from OpenSSL 3.5, BoringSSL, NSS and Google (`tools/record.blood` records full handshakes, not resumed ones), and every profile runs a handshake with `tls.TlsServer`.
 4. **Live.** `https://tls.peet.ws/api/all` reports what it saw of each profile.
 
 JA3 and JA4 miss details a stricter server can see. We found these in the captures and match:
