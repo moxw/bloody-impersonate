@@ -31,6 +31,8 @@ priv const BLOCK_MAX: u64 = 262144
 priv const H2_IDLE_MAX: u64 = 1000
 /// Bytes of request body that pay for one WINDOW_UPDATE or PING, which then doesn't count as idle.
 priv const UPLOAD_PER_FRAME: u64 = 16
+/// The most of a request body `Session` frames at once, so that no big body is held framed too.
+priv const H2_SEND_STEP: u64 = 262144
 /// Bytes of body that must arrive before trusting a larger Content-Length hint to pre-reserve.
 priv const CL_RESERVE_GATE: u64 = 262144
 
@@ -67,6 +69,8 @@ priv struct H2Stream {
     priv id: u32
     /// What is left to send of the body starts here.
     priv sent: u64
+    priv body_len: u64
+    /// The body itself after `H2Client.send`. `Session` keeps its own and lends it to each step.
     priv body: Vec<u8>
     /// What the server still takes on this stream.
     priv send_window: i64
@@ -122,9 +126,9 @@ pub struct H2Client {
     priv max_body: u64
 }
 
-priv fn new_stream(id: u32, move body: Vec<u8>, send_window: i64) -> H2Stream {
+priv fn new_stream(id: u32, body_len: u64, send_window: i64) -> H2Stream {
     H2Stream {
-        id, sent: 0, body, send_window, unreturned: 0, released: 0, status: 0, headers: [],
+        id, sent: 0, body_len, body: [], send_window, unreturned: 0, released: 0, status: 0, headers: [],
         head: false, expects: .None, received: 0, got: std.bytes.Bytes.new(), reserved: false, ended: false,
     }
 }
@@ -138,7 +142,7 @@ pub fn H2Client.start(move spec: H2Spec, max_body: u64, mut out: std.bytes.Bytes
     let table_limit = spec_setting(spec, SETTINGS_HEADER_TABLE_SIZE, 4096).to_u64()
     H2Client {
         encoder: hpack_encoder(spec.hpack)
-        decoder: hpack_decoder(table_limit), next_id: spec.first_stream, spec, stream: new_stream(0, [], 0), busy: false,
+        decoder: hpack_decoder(table_limit), next_id: spec.first_stream, spec, stream: new_stream(0, 0, 0), busy: false,
         send_window: 65535, unreturned: 0, released: 0, conn_window, stream_window, frame_max,
         peer_stream_window: 65535, peer_frame_max: 16384,
         tx_block: std.bytes.Bytes.new(), block: std.bytes.Bytes.new(), block_open: .None,
@@ -174,6 +178,12 @@ pub fn H2Client.apply_alps(mut c: H2Client, frames: [u8]) fails { H2Error } {
 /// Appends a request: `fields` in order, pseudo-headers included, then as much of `body` as the
 /// server takes for now. `priority` goes in its HEADERS.
 pub fn H2Client.send(mut c: H2Client, fields: Vec<Header>, priority: Option<StreamPriority>, move body: Vec<u8>, mut out: std.bytes.Bytes) requires c.ready() {
+    h2_send(mut c, fields, priority, body, std.u64.MAX, mut out)
+    c.stream.body = move body
+}
+
+/// `H2Client.send`, but leaves the body with the caller and stops framing it once `out` holds `most_out` bytes.
+priv fn h2_send(mut c: H2Client, fields: Vec<Header>, priority: Option<StreamPriority>, body: [u8], most_out: u64, mut out: std.bytes.Bytes) requires c.ready() {
     let id = c.next_id
     c.next_id += 2
     c.tx_block.clear()
@@ -190,7 +200,7 @@ pub fn H2Client.send(mut c: H2Client, fields: Vec<Header>, priority: Option<Stre
         let flags: u8 = if last { FLAG_END_HEADERS } else { 0 }
         if at == 0 {
             if priority is .Some(_) { flags = flags | FLAG_PRIORITY }
-            if body.is_empty() { flags = flags | FLAG_END_STREAM }
+            if body.len == 0 { flags = flags | FLAG_END_STREAM }
         }
         push_frame_header(mut out, n, if at == 0 { FRAME_HEADERS } else { FRAME_CONTINUATION }, flags, id)
         out.push_bytes(c.tx_block.view_range(at, at + n))
@@ -198,28 +208,33 @@ pub fn H2Client.send(mut c: H2Client, fields: Vec<Header>, priority: Option<Stre
         if last { break }
     }
     if c.spec.stream_window_update > 0 { push_window_update(mut out, id, c.spec.stream_window_update) }
-    c.stream = new_stream(id, move body, c.peer_stream_window)
+    c.stream = new_stream(id, body.len, c.peer_stream_window)
     for f in fields { if f.name == ":method" { c.stream.head = f.value == "HEAD" } }
     c.busy = true
     c.idle = 0
-    pump_body(mut c, mut out)
+    pump_body(mut c, body, most_out, mut out)
 }
 
-/// Sends what the windows allow of the body that is left.
-priv fn pump_body(mut c: H2Client, mut out: std.bytes.Bytes) {
+/// Whether the windows let more of the body out now.
+priv fn h2_can_send(c: H2Client) -> bool {
+    c.busy && c.stream.sent < c.stream.body_len && std.num.min(c.send_window, c.stream.send_window) > 0
+}
+
+/// Sends what the windows allow of the body that is left, until `out` holds `most_out` bytes.
+priv fn pump_body(mut c: H2Client, body: [u8], most_out: u64, mut out: std.bytes.Bytes) {
     let most = std.num.min(c.peer_frame_max, std.num.max(c.spec.max_data_frame, 1u64))
-    while c.busy && c.stream.sent < c.stream.body.len() {
+    while h2_can_send(c) {
         let room = std.num.min(c.send_window, c.stream.send_window)
-        if room <= 0 { return }
         let from = c.stream.sent
-        let left = c.stream.body.len() - from
+        let left = c.stream.body_len - from
         let n = std.num.min(std.num.min(room.to_u64(), most), left)
         push_frame_header(mut out, n, FRAME_DATA, if n == left { FLAG_END_STREAM } else { 0 }, c.stream.id)
-        out.push_bytes(c.stream.body.view_of()[from..from + n])
+        out.push_bytes(body[from..from + n])
         c.stream.sent += n
         c.stream.send_window -= n.to_i64()
         c.send_window -= n.to_i64()
         c.unspent += n
+        if out.len() >= most_out { return }
     }
 }
 
@@ -229,23 +244,27 @@ priv fn broken_h2(code: u32) -> H2Error { H2Error.Protocol { code } }
 /// the response once it is whole. After a failure other than `Reset` the connection is over, and
 /// `out` ends with what to tell the server.
 pub fn H2Client.advance(mut c: H2Client, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Option<Response> fails { H2Error } {
-    c.step(mut rx, mut out, false, false)?
+    let body = std.mem.replace(mut c.stream.body, [])
+    c.step(body, mut rx, mut out, false, false)?
+    c.stream.body = move body
     if !c.busy || !c.stream.ended { return .None }
     c.busy = false
     // The answer came before the whole body went: tell the server to expect no more (§8.1).
-    if c.stream.sent < c.stream.body.len() { push_reset(c.stream.id, H2_CANCEL, mut out) }
-    let H2Stream { status, headers, got, .. } = std.mem.replace(mut c.stream, new_stream(0, [], 0))
+    if c.stream.sent < c.stream.body_len { push_reset(c.stream.id, H2_CANCEL, mut out) }
+    let H2Stream { status, headers, got, .. } = std.mem.replace(mut c.stream, new_stream(0, 0, 0))
     .Some(Response { status, headers, body: std.bytes.Bytes.into_vec(move got) })
 }
 
 /// Advances through whole frames in `rx`. When `hold` is true, DATA payload bytes are kept out of
 /// WINDOW_UPDATEs until taken with `h2_take_data`; when `stop_at_head` is true, stops once final
-/// response headers arrive so later DATA frames stay in `rx`.
-priv fn H2Client.step(mut c: H2Client, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, hold: bool, stop_at_head: bool) fails { H2Error } {
+/// response headers arrive so later DATA frames stay in `rx`. It also stops where `out` is full of a
+/// body with more to go: the frames that follow are only taken once that is sent (`h2_can_send`).
+priv fn H2Client.step(mut c: H2Client, body: [u8], mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, hold: bool, stop_at_head: bool) fails { H2Error } {
     let at: u64 = 0
     let end = rx.len()
     defer { rx.consume(at) }
     let frame_max = c.frame_max
+    let most_out = if hold { H2_SEND_STEP } else { std.u64.MAX }
     while end - at >= FRAME_HEADER_LEN {
         let head: [u8] = rx.view_range(at, end)
         let len = std.bytes.load_u24_be(head, 0).to_u64()
@@ -257,7 +276,7 @@ priv fn H2Client.step(mut c: H2Client, mut rx: std.bytes.Bytes, mut out: std.byt
         if head.len < FRAME_HEADER_LEN + len { break }
         try {
             let stream = std.bytes.load_u32_be(head, 5) & 0x7fffffff
-            c.take_frame(head[3], head[4], stream, head[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len], hold, mut out)?
+            c.take_frame(head[3], head[4], stream, head[FRAME_HEADER_LEN..FRAME_HEADER_LEN + len], hold, body, most_out, mut out)?
             // A long upload brings many of these back before any answer. Each byte sent pays once, so
             // a flood of them still ends.
             if (head[3] == FRAME_WINDOW_UPDATE || head[3] == FRAME_PING) && c.unspent >= UPLOAD_PER_FRAME {
@@ -280,7 +299,7 @@ priv fn H2Client.step(mut c: H2Client, mut rx: std.bytes.Bytes, mut out: std.byt
                 if error is .Reset { .. } {
                     // Without `hold`, `on_data` gave the credit back already.
                     if hold { release_held_conn(mut c, mut out) }
-                    c.stream = new_stream(0, [], 0)
+                    c.stream = new_stream(0, 0, 0)
                 }
                 c.busy = false
                 at += FRAME_HEADER_LEN + len
@@ -289,13 +308,14 @@ priv fn H2Client.step(mut c: H2Client, mut rx: std.bytes.Bytes, mut out: std.byt
         }
         at += FRAME_HEADER_LEN + len
         if stop_at_head && c.busy && c.stream.status != 0 { break }
-        if c.busy && c.stream.ended { break }
+        if c.busy && c.stream.ended || hold && h2_can_send(c) { break }
     }
 }
 
 /// Streaming step: holds DATA flow-control credit until `h2_take_data` hands bytes to the caller.
-priv fn h2_step(mut c: H2Client, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, stop_at_head: bool) fails { H2Error } {
-    c.step(mut rx, mut out, true, stop_at_head)?
+/// `upload` is the body given to `h2_send`.
+priv fn h2_step(mut c: H2Client, upload: [u8], mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes, stop_at_head: bool) fails { H2Error } {
+    c.step(upload, mut rx, mut out, true, stop_at_head)?
 }
 
 /// Takes the final response status and headers once received, leaving `status` non-zero so later
@@ -336,19 +356,19 @@ priv fn h2_stream_done(c: H2Client) -> bool { !c.busy || (c.stream.ended && c.st
 /// Completes a finished streaming response, cancelling an unsent request body if needed (§8.1).
 priv fn h2_finish_stream(mut c: H2Client, mut out: std.bytes.Bytes) {
     if !c.busy { return }
-    if c.stream.sent < c.stream.body.len() { push_reset(c.stream.id, H2_CANCEL, mut out) }
+    if c.stream.sent < c.stream.body_len { push_reset(c.stream.id, H2_CANCEL, mut out) }
     c.busy = false
-    c.stream = new_stream(0, [], 0)
+    c.stream = new_stream(0, 0, 0)
 }
 
 /// Cancels an in-flight stream with RST_STREAM CANCEL and releases any unread bytes' connection
 /// window credit so the connection can carry later requests.
 priv fn h2_cancel(mut c: H2Client, mut out: std.bytes.Bytes) {
     if !c.busy { return }
-    if !c.stream.ended || c.stream.sent < c.stream.body.len() { push_reset(c.stream.id, H2_CANCEL, mut out) }
+    if !c.stream.ended || c.stream.sent < c.stream.body_len { push_reset(c.stream.id, H2_CANCEL, mut out) }
     release_held_conn(mut c, mut out)
     c.busy = false
-    c.stream = new_stream(0, [], 0)
+    c.stream = new_stream(0, 0, 0)
 }
 
 priv fn release_held_conn(mut c: H2Client, mut out: std.bytes.Bytes) {
@@ -402,7 +422,7 @@ priv fn was_opened(c: H2Client, id: u32) -> bool { id % 2 == 1 && id >= c.spec.f
 
 priv fn is_current(c: H2Client, id: u32) -> bool { c.busy && c.stream.id == id && !c.stream.ended }
 
-priv fn H2Client.take_frame(mut c: H2Client, kind: u8, flags: u8, stream: u32, body: [u8], hold: bool, mut out: std.bytes.Bytes) fails { H2Error } {
+priv fn H2Client.take_frame(mut c: H2Client, kind: u8, flags: u8, stream: u32, body: [u8], hold: bool, upload: [u8], most_out: u64, mut out: std.bytes.Bytes) fails { H2Error } {
     if !c.greeted && kind != FRAME_SETTINGS { fail broken_h2(H2_PROTOCOL_ERROR) }
     // Nothing may come between the parts of a field block (§4.3).
     if c.block_open is .Some((id, _)) {
@@ -435,7 +455,7 @@ priv fn H2Client.take_frame(mut c: H2Client, kind: u8, flags: u8, stream: u32, b
             on_settings(mut c, body)?
             c.greeted = true
             push_frame_header(mut out, 0, FRAME_SETTINGS, FLAG_ACK, 0)
-            pump_body(mut c, mut out)
+            pump_body(mut c, upload, most_out, mut out)
         }
     } else if kind == FRAME_PING {
         if stream != 0 { fail broken_h2(H2_PROTOCOL_ERROR) }
@@ -452,7 +472,8 @@ priv fn H2Client.take_frame(mut c: H2Client, kind: u8, flags: u8, stream: u32, b
         let last = std.bytes.load_u32_be(body, 0) & 0x7fffffff
         if c.busy && c.stream.id > last { fail .GoAway { code: std.bytes.load_u32_be(body, 4) } }
     } else if kind == FRAME_WINDOW_UPDATE {
-        on_window_update(mut c, stream, body, mut out)?
+        on_window_update(mut c, stream, body)?
+        pump_body(mut c, upload, most_out, mut out)
     } else if kind == FRAME_PUSH_PROMISE {
         // Every profile turns push off.
         fail broken_h2(H2_PROTOCOL_ERROR)
@@ -590,7 +611,7 @@ priv fn on_settings(mut c: H2Client, body: [u8]) fails { H2Error } {
             // The change also moves the window of a stream that still has a body to send (§6.9.2).
             let change = value.to_i64() - c.peer_stream_window
             c.peer_stream_window = value.to_i64()
-            if c.busy && c.stream.sent < c.stream.body.len() {
+            if c.busy && c.stream.sent < c.stream.body_len {
                 c.stream.send_window += change
                 if c.stream.send_window > WINDOW_MAX { fail broken_h2(H2_FLOW_CONTROL_ERROR) }
             }
@@ -604,7 +625,7 @@ priv fn on_settings(mut c: H2Client, body: [u8]) fails { H2Error } {
     }
 }
 
-priv fn on_window_update(mut c: H2Client, stream: u32, body: [u8], mut out: std.bytes.Bytes) fails { H2Error } {
+priv fn on_window_update(mut c: H2Client, stream: u32, body: [u8]) fails { H2Error } {
     if body.len != 4 { fail broken_h2(H2_FRAME_SIZE_ERROR) }
     let more = (std.bytes.load_u32_be(body, 0) & 0x7fffffff).to_i64()
     if more == 0 { fail broken_h2(H2_PROTOCOL_ERROR) }
@@ -617,5 +638,4 @@ priv fn on_window_update(mut c: H2Client, stream: u32, body: [u8], mut out: std.
         c.stream.send_window += more
         if c.stream.send_window > WINDOW_MAX { fail broken_h2(H2_FLOW_CONTROL_ERROR) }
     }
-    pump_body(mut c, mut out)
 }

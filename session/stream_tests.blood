@@ -87,12 +87,12 @@ test "H2Client streaming holds WINDOW_UPDATEs until the caller takes data, and c
     rx.push_bytes(frame(FRAME_DATA, 0, 1, Vec.filled<u8>(16383, 'd')))
 
     // Stop at head first: DATA stays in `rx` untouched.
-    h2_step(mut c, mut rx, mut out, true)?
+    h2_step(mut c, [], mut rx, mut out, true)?
     let (status, _) = h2_take_head(mut c) ?? fail H2Error.TooLarge
     assert status == 200 && h2_buffered_len(c) == 0 && out.is_empty()
 
     // Step DATA frames into `c`: full window received, yet ZERO WINDOW_UPDATEs emitted!
-    h2_step(mut c, mut rx, mut out, false)?
+    h2_step(mut c, [], mut rx, mut out, false)?
     assert h2_buffered_len(c) == 65535 && out.is_empty()
 
     // Take < half window (16384 < 32767): still no WINDOW_UPDATE.

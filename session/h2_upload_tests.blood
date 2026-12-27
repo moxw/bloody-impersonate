@@ -1,0 +1,524 @@
+/// HTTP/2 uploads through a `Session`: what goes on the wire, and that the body outlives whatever a server does.
+namespace bloody_impersonate
+
+/// What a scripted server says, one item to a read, and what it was sent.
+priv struct ScriptState {
+    priv sent: std.bytes.Bytes
+    /// How much more the socket takes. After that it is broken, or just full when `stalls`.
+    priv room: u64
+    priv stalls: bool
+    priv reads: Vec<Vec<u8>>
+    priv next: u64
+}
+
+priv shareable service Script {
+    fn play(reads: Vec<Vec<u8>>, room: u64, stalls: bool)
+    fn take(tx: [u8]) -> u64 fails { std.sys.IoError }
+    fn read() -> Vec<u8>
+    fn sent() -> Vec<u8>
+}
+
+priv layer ScriptStore(): Script {
+    let state: std.sync.Shared<std.sync.Mutex<ScriptState>> = std.sync.Shared.new_mutex<ScriptState>(
+        ScriptState { sent: std.bytes.Bytes.new(), room: std.u64.MAX, stalls: false, reads: [], next: 0 }
+    )
+    fn play(reads: Vec<Vec<u8>>, room: u64, stalls: bool) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.sent.clear()
+            s.room = room
+            s.stalls = stalls
+            s.reads = reads.clone()
+            s.next = 0
+        }
+    }
+    fn take(tx: [u8]) -> u64 fails { std.sys.IoError } {
+        let (took, stalls) = std.sync.Shared.with_mutex(state) { mut s =>
+            let n = std.num.min(tx.len, s.room)
+            s.sent.push_bytes(tx[0..n])
+            if s.room < std.u64.MAX { s.room -= n }
+            (n, s.stalls)
+        }
+        if took == 0 { fail std.sys.io(if stalls { .WouldBlock } else { .BrokenPipe }, "") }
+        took
+    }
+    fn read() -> Vec<u8> {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.next += 1
+            s.reads.get_cloned(s.next - 1) ?? []
+        }
+    }
+    fn sent() -> Vec<u8> { std.sync.Shared.with_mutex(state) { mut s => std.slice.to_vec(s.sent) } }
+}
+
+/// A socket to that server. It hangs up after its last item.
+priv layer ScriptNet: std.sys.Net needs { std.sys.Net, Script } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } { Script.take(tx.view_range(from, tx.len()))? }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let got = Script.read()
+        into.push_bytes(got)
+        got.len()
+    }
+    ..
+}
+
+/// Every wait lasts until it times out.
+priv layer ScriptPoll: std.sys.Poll needs { std.sys.Poll, std.sys.Clock.TestControl } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        std.sys.Clock.TestControl.advance(std.time.nanos(timeout_ns ?? 0))
+        0
+    }
+    ..
+}
+
+/// A TLS 1.3 client past its handshake. Any two seal the same bytes.
+priv fn scripted_tls(p: Profile) -> TlsClient fails { HelloError } {
+    let c = TlsClient.start(p.hello(), HOST, test_seed(41), mut std.bytes.Bytes.new())?
+    c.phase = .Connected
+    c.keyed = true
+    c.ccs_sent = true
+    c.secrets.client = [0x77; 48]
+    install(mut c.write, c.suite, c.secrets.client)
+    c.secrets.server = [0x66; 48]
+    install(mut c.read, c.suite, c.secrets.server)
+    c
+}
+
+priv fn scripted_link(p: Profile) -> Link needs { std.sys.Net, std.sys.Poll } fails { HelloError, std.sys.IoError } {
+    let fd = std.sys.Net.socket(.V4, .Stream)?
+    let poller = try { watch(fd)? } catch {
+        error => {
+            std.sys.Net.close(move fd) ?? ()
+            fail error
+        }
+    }
+    let client = try { scripted_tls(p)? } catch {
+        error => {
+            std.sys.Poll.close(mut poller) ?? ()
+            std.sys.Net.close(move fd) ?? ()
+            fail error
+        }
+    }
+    let conn = Conn {
+        fd, poller, tls: client, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(),
+        events: [], empty_roots: tls.TrustStore.new(), peer_closed: false,
+    }
+    let h2 = H2Client.start(p.h2(), std.u64.MAX, mut std.bytes.Bytes.new())
+    Link {
+        to: "", conn, h2: .Some(h2), is_h2: true, usable: true,
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), body: [], lost: .None,
+    }
+}
+
+priv fn scripted_facts(p: Profile, body_len: u64) -> HeaderFacts fails { http.BadUrl } {
+    HeaderFacts {
+        profile: p, mode: .Navigate, method: "POST", site: .SameOrigin, url: http.parse_url("https://$HOST/up")?,
+        page: .None, tainted: false, cookie: .None, body_len, http2: true,
+    }
+}
+
+/// Each of these as the server seals it.
+priv fn sealed_reads(reads: Vec<std.bytes.Bytes>) -> Vec<Vec<u8>> {
+    let server = tls.HalfConn.from_secret(.Aes128GcmSha256, [0x66; 32])
+    let out: Vec<Vec<u8>> = []
+    for r in reads {
+        let one = std.bytes.Bytes.new()
+        server.seal(.ApplicationData, r, mut one)
+        out.push(std.bytes.Bytes.into_vec(move one))
+    }
+    server.wipe()
+    out
+}
+
+/// Seals whole frames: each DATA frame in a record of its own, and all between two of them in one.
+priv fn seal_frames(mut c: TlsClient, mut frames: std.bytes.Bytes, mut wire: std.bytes.Bytes) fails { TlsError } {
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < frames.len() {
+        let end = at + FRAME_HEADER_LEN + std.bytes.load_u24_be(frames, at).to_u64()
+        if frames.view_of()[at + 3] == FRAME_DATA {
+            if at > from { c.seal(frames.view_range(from, at), mut wire)? }
+            c.seal(frames.view_range(at, end), mut wire)?
+            from = end
+        }
+        at = end
+    }
+    if from < at { c.seal(frames.view_range(from, at), mut wire)? }
+    frames.clear()
+}
+
+/// What goes on the wire when every read is answered by framing all the windows allow at once, as
+/// `H2Client` does by itself, and the status it ends with.
+priv fn framed_at_once(p: Profile, f: HeaderFacts, reads: Vec<std.bytes.Bytes>, body: Vec<u8>) -> (std.bytes.Bytes, u16)
+    fails { HelloError, TlsError, H2Error } {
+    let wire = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let h2 = H2Client.start(p.h2(), std.u64.MAX, mut std.bytes.Bytes.new())
+    let seal = scripted_tls(p)?
+    defer { seal.close(mut std.bytes.Bytes.new()) }
+    h2.send(request_fields(h2.spec.pseudo_order, f.method, authority_of(f.url), f.url.target, []), h2.spec.priority, body.clone(), mut tx)
+    let status: u16 = 0
+    seal_frames(mut seal, mut tx, mut wire)?
+    for r in reads {
+        rx.push_bytes(r)
+        let end = h2.advance(mut rx, mut tx)?
+        seal_frames(mut seal, mut tx, mut wire)?
+        if end is .Some(got) {
+            status = got.status
+            break
+        }
+    }
+    (wire, status)
+}
+
+priv fn patterned(n: u64) -> Vec<u8> { [(i * 7 % 251).to_u8() for i in 0u64..n] }
+
+priv fn window_setting(value: u32) -> std.bytes.Bytes {
+    let s = std.bytes.Bytes.new()
+    s.push_u16_be(SETTINGS_INITIAL_WINDOW_SIZE)
+    s.push_u32_be(value)
+    frame(FRAME_SETTINGS, 0, 0, s)
+}
+
+/// All the credit a body could need, as nginx gives it.
+priv fn huge_windows() -> std.bytes.Bytes {
+    let out = window_setting(1 << 29)
+    out.push_bytes(credit(0, 1 << 29))
+    out
+}
+
+/// What a server might say while it takes an upload on `stream`, cut into reads anywhere between frames.
+priv fn random_reads(stream: u32, seed: u64) -> Vec<std.bytes.Bytes> {
+    let x = seed * 2654435761 % 4294967291
+    let reads: Vec<std.bytes.Bytes> = [window_setting(65535)]
+    for i in 0u64..40 {
+        x = x * 48271 % 2147483647
+        // From a few bytes to more than two steps.
+        let more = (1 + x / 64 % (1 << (4 * (1 + x / 7 % 5)))).to_u32()
+        let part = match x % 9 {
+            0 | 1 => credit(0, more)
+            2 | 3 => credit(stream, more)
+            4 => frame(FRAME_PING, 0, 0, b"12345678")
+            // It can also take credit back.
+            5 => window_setting(more)
+            6 => frame(FRAME_SETTINGS, 0, 0, if i % 2 == 0 { b"\x00\x05\x00\x00\x40\x00" } else { b"\x00\x05\x00\x01\x00\x00" })
+            7 => frame(FRAME_SETTINGS, FLAG_ACK, 0, b"")
+            _ => frame(99, 0, 0, b"unknown")
+        }
+        if x / 11 % 3 == 0 { reads.push(move part) } else { reads[reads.len() - 1].push_bytes(part) }
+    }
+    // Then room for all of it, unless the answer is to come before that.
+    let last = reads.len() - 1
+    if seed % 4 != 0 {
+        reads[last].push_bytes(credit(0, 1 << 28))
+        reads[last].push_bytes(frame(FRAME_PING, 0, 0, b"between."))
+        reads[last].push_bytes(credit(stream, 1 << 28))
+        reads[last].push_bytes(frame(FRAME_PING, 0, 0, b"after..."))
+    }
+    let answer = frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, stream, b"\x88")
+    if seed % 2 == 0 { reads.push(move answer) } else { reads[last].push_bytes(answer) }
+    reads
+}
+
+test "an upload in steps puts the same records on the wire as one framed at once, whatever the windows" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, ScriptStore, ScriptNet, ScriptPoll } {
+        for p in [Profile.Chrome154, Profile.Firefox160, Profile.Safari270] {
+            let stream = p.h2().first_stream
+            for seed in 1u64..=24 {
+                let body = patterned(if seed % 3 == 0 { 300_000 } else { 1_500_000 })
+                let reads = random_reads(stream, seed)
+                let f = scripted_facts(p, body.len())?
+                let (want, status) = framed_at_once(p, f, reads, body)?
+                assert status == 200
+                Script.play(sealed_reads(reads), std.u64.MAX, false)
+                let l = scripted_link(p)?
+                let end = try link_open_head(mut l, f, [], body, deadline_in(1000))
+                let same = std.bytes.eq(Script.sent(), want)
+                let usable = l.usable
+                close_link(move l)
+                assert end is .Ok(LinkHead { status: 200, wire_done: true, .. }) && usable
+                assert same
+            }
+        }
+    }
+}
+
+test "uploads that end at the edge of a frame or a step look as if framed at once" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, ScriptStore, ScriptNet, ScriptPoll } {
+        for p in [Profile.Chrome154, Profile.Firefox160, Profile.Safari270] {
+            let stream = p.h2().first_stream
+            let most = p.h2().max_data_frame
+            // Frames until a step is full. The first 65535 bytes go before any credit comes.
+            let step = (H2_SEND_STEP + most + FRAME_HEADER_LEN - 1) / (most + FRAME_HEADER_LEN) * most
+            for size in [0u64, 1, 16383, 16384, 16385, 65535, 65536, step - 1, step, step + 1, 65535 + step - 1, 65535 + step, 65535 + step + 1, H2_SEND_STEP, 65535 + 3 * step] {
+                let body = patterned(size)
+                let first = huge_windows()
+                first.push_bytes(credit(stream, 1))
+                let reads: Vec<std.bytes.Bytes> = [first, frame(FRAME_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, stream, b"\x88")]
+                let f = scripted_facts(p, size)?
+                let (want, status) = framed_at_once(p, f, reads, body)?
+                assert status == 200
+                Script.play(sealed_reads(reads), std.u64.MAX, false)
+                let l = scripted_link(p)?
+                let end = try link_open_head(mut l, f, [], body, deadline_in(1000))
+                let same = std.bytes.eq(Script.sent(), want)
+                close_link(move l)
+                assert end is .Ok(LinkHead { status: 200, .. })
+                assert same
+            }
+        }
+    }
+}
+
+test "a big upload to a huge window is neither copied nor framed whole" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, ScriptStore, ScriptNet, ScriptPoll } {
+        let p = Profile.Chrome154
+        let body = patterned(8_000_000)
+        let f = scripted_facts(p, body.len())?
+        let reads: Vec<std.bytes.Bytes> = [huge_windows()]
+        Script.play(sealed_reads(reads), std.u64.MAX, false)
+        let l = scripted_link(p)?
+        let end = try link_open_head(mut l, f, [], body, deadline_in(1000))
+        let held = l.tx.cap()
+        let kept = l.conn.tx.cap()
+        close_link(move l)
+        assert end is .Err(Lost { error: .Connection { error: .CutShort }, again: .IfIdempotent })
+        assert held <= 4 * H2_SEND_STEP && kept <= 4 * H2_SEND_STEP
+    }
+}
+
+test "an upload that fails partway sends nothing twice, and an answer already here still counts" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, ScriptStore, ScriptNet, ScriptPoll } {
+        let p = Profile.Chrome154
+        let body = patterned(2_000_000)
+        let f = scripted_facts(p, body.len())?
+        let whole = FLAG_END_HEADERS | FLAG_END_STREAM
+        for (last, ends) in [
+            (std.bytes.Bytes.new(), 0u64)
+            (frame(FRAME_HEADERS, whole, 1, b"\x88"), 1)
+            (frame(FRAME_RST_STREAM, 0, 1, b"\x00\x00\x00\x07"), 2)
+            (frame(FRAME_GOAWAY, 0, 0, b"\x00\x00\x00\x00\x00\x00\x00\x00"), 3)
+        ] {
+            let first = huge_windows()
+            first.push_bytes(last)
+            let reads: Vec<std.bytes.Bytes> = [first]
+            let (want, _) = framed_at_once(p, f, [huge_windows()], body)?
+            // Within the first step, the second, and the last.
+            for stop in [100_000u64, 500_001, want.len() - 5] {
+                for stalls in [true, false] {
+                    Script.play(sealed_reads(reads), stop, stalls)
+                    let l = scripted_link(p)?
+                    let end = try link_open_head(mut l, f, [], body, deadline_in(250))
+                    if ends == 1 {
+                        assert end is .Ok(LinkHead { status: 200, wire_done: true, .. })
+                    } else if ends == 2 {
+                        assert end is .Err(Lost { error: .H2 { error: .Reset { code: 7 } }, again: .Always })
+                    } else if ends == 3 {
+                        assert end is .Err(Lost { error: .H2 { error: .GoAway { .. } }, again: .Always })
+                    } else if stalls {
+                        assert end is .Err(Lost { error: .Connection { error: .TimedOut }, again: .Never })
+                    } else {
+                        assert end is .Err(Lost { error: .Connection { error: .Io { .. } }, again: .IfIdempotent })
+                    }
+                    link_end_stream(mut l, true, false, deadline_in(250))
+                    let usable = l.usable
+                    close_link(move l)
+                    assert !usable && std.bytes.eq(Script.sent(), want.view_range(0, stop))
+                }
+            }
+        }
+    }
+}
+
+/// How a server treats uploads: `window` bytes at first, and as many back as come.
+priv fn serve_h2_uploads(listener: std.os.Fd, pki: TestPki, window: u32) -> Vec<str> needs { std.sys.Net } {
+    let seen: Vec<str> = []
+    let done: Vec<str> = []
+    loop {
+        let fd = std.sys.Net.accept(listener) ?? return seen
+        defer { std.sys.Net.close(move fd) ?? () }
+        seen.push("connection")
+        let rx = std.bytes.Bytes.new()
+        let tx = std.bytes.Bytes.new()
+        let .Some(session) = test_accept(fd, pki, "h2", mut rx, mut tx) else { return seen }
+        defer { session.abort() }
+        let decoder = hpack_decoder(4096)
+        let encoder = hpack_encoder(.Chromium)
+        let out = window_setting(window)
+        if window > 65535 { push_window_update(mut out, 0, window - 65535) }
+        let plain = std.bytes.Bytes.new()
+        while plain.len() < 24 { if !recv_tls(fd, mut session, mut rx, mut plain, mut tx) { return seen } }
+        plain.consume(24)
+        // The upload being taken: its stream, or 0.
+        let stream: u32 = 0
+        let what = ""
+        let body = std.bytes.Bytes.new()
+        let open = true
+        while open {
+            let at: u64 = 0
+            while open && plain.len() - at >= FRAME_HEADER_LEN {
+                let len = std.bytes.load_u24_be(plain, at).to_u64()
+                let end = at + FRAME_HEADER_LEN + len
+                if plain.len() < end { break }
+                let kind = plain.view_of()[at + 3]
+                let flags = plain.view_of()[at + 4]
+                let id = std.bytes.load_u32_be(plain, at + 5) & 0x7fffffff
+                let part: [u8] = plain.view_range(at + FRAME_HEADER_LEN, end)
+                at = end
+                if kind == FRAME_HEADERS {
+                    if flags & FLAG_PRIORITY != 0 { part = part[5..part.len] }
+                    let fields = read_fields(mut decoder, part) ?? return seen
+                    what = "${header_value(fields, ":method") ?? "?"} ${header_value(fields, ":path") ?? "?"}"
+                    stream = id
+                    body.clear()
+                    if done.contains(what) { continue }
+                    done.push(what.clone())
+                    if what == "POST /refuse" {
+                        push_reset(id, H2_REFUSED_STREAM, mut out)
+                    } else if what == "POST /goaway" {
+                        push_goaway(H2_NO_ERROR, mut out)
+                    } else if what == "POST /early" {
+                        push_reply(mut encoder, id, "413", "", "big", true, mut out)
+                    } else if what.ends_with(" /drop") {
+                        open = false
+                    } else {
+                        if what == "POST /early307" { push_reply(mut encoder, id, "307", "/308", "", false, mut out) }
+                        if what == "POST /early200" { push_reply(mut encoder, id, "200", "", "", false, mut out) }
+                        continue
+                    }
+                    seen.push("$what cut")
+                    stream = 0
+                } else if kind == FRAME_DATA {
+                    if len > 0 { push_window_update(mut out, 0, len.to_u32()) }
+                    if id != stream { continue }
+                    body.push_bytes(part)
+                    if flags & FLAG_END_STREAM == 0 {
+                        push_window_update(mut out, id, len.to_u32())
+                        continue
+                    }
+                    seen.push("$what ${body.len()} ${std.bytes.eq(body, patterned(body.len()))}")
+                    stream = 0
+                    if what.contains("/early") && !what.ends_with("/early") {
+                        out.push_bytes(frame(FRAME_DATA, FLAG_END_STREAM, id, "ok"))
+                    } else {
+                        let to = if what.ends_with("/307") { "/308" } else if what.ends_with("/308") { "/got" } else { "" }
+                        push_reply(mut encoder, id, if to == "" { "200" } else { what[what.len() - 3..what.len()].clone() }, to, "ok", true, mut out)
+                    }
+                    if what.ends_with("/end") {
+                        let _ = send_tls(fd, mut session, mut out, mut tx)
+                        return seen
+                    }
+                }
+            }
+            plain.consume(at)
+            if !send_tls(fd, mut session, mut out, mut tx) { break }
+            if open && !recv_tls(fd, mut session, mut rx, mut plain, mut tx) { break }
+        }
+    }
+}
+
+priv fn push_reply(mut e: HpackEncoder, stream: u32, status: str, location: str, body: str, whole: bool, mut out: std.bytes.Bytes) {
+    let fields: Vec<Header> = [Header { name: ":status", value: status.clone() }]
+    if location != "" { fields.push(Header { name: "location", value: location.clone() }) }
+    let block = std.bytes.Bytes.new()
+    hpack_block(mut e, fields, mut block)
+    out.push_bytes(frame(FRAME_HEADERS, FLAG_END_HEADERS, stream, block))
+    if whole { out.push_bytes(frame(FRAME_DATA, FLAG_END_STREAM, stream, body)) }
+}
+
+priv fn upload_each(port: u16, pki: TestPki, profile: Profile, size: u64, asks: Vec<(str, str)>) -> Vec<str>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let s = Session.with_roots(SessionOptions { profile, timeout_ms: 20000 }, test_roots(pki) ?? tls.TrustStore.new()) ?? return []
+    let out = [visit(mut s, Request { url: "https://$HOST:$port$path", method: method.clone(), body: patterned(size) }) for (method, path) in asks]
+    s.close()
+    out
+}
+
+test "an HTTP/2 upload keeps its body through refusals, retries, redirects and early answers" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let asks: Vec<(str, str)> = [
+                ("PUT", "/first"), ("POST", "/refuse"), ("POST", "/goaway"), ("PUT", "/drop"), ("POST", "/307")
+                ("POST", "/early307"), ("POST", "/early200"), ("POST", "/early"), ("POST", "/drop"), ("PUT", "/end")
+            ]
+            let n: u64 = 1_000_000
+            let ok = "$n true"
+            // One window a server's own, the other so big that the whole body goes before its answer is read.
+            for (profile, window) in [(Profile.Chrome154, 65535u32), (Profile.Firefox160, 65535), (Profile.Chrome154, 1 << 30), (Profile.Safari270, 1 << 30)] {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+                let port = std.sys.Net.local_port(listener) ?? 0
+                let (seen, got) = all { serve_h2_uploads(listener, pki, window), upload_each(port, pki, profile, n, asks) }
+                std.sys.Net.close(move listener) ?? ()
+                assert got.len() == 10 && got[8].starts_with("RequestError.Connection")
+                for i in 0u64..10 { assert i == 8 || got[i] == if i == 7 { "413 big" } else { "200 ok" } }
+                assert seen == [
+                    "connection", "PUT /first $ok"
+                    // Refused, it goes again on the same connection.
+                    "POST /refuse cut", "POST /refuse $ok"
+                    "POST /goaway cut", "connection", "POST /goaway $ok"
+                    "PUT /drop cut", "connection", "PUT /drop $ok"
+                    "POST /307 $ok", "POST /308 $ok", "POST /got $ok"
+                    // Redirected before the body was whole: the rest goes first, and then all of it again.
+                    "POST /early307 $ok", "POST /308 $ok", "POST /got $ok"
+                    "POST /early200 $ok"
+                    // The answer to half an upload leaves the connection good for the next.
+                    "POST /early cut"
+                    // A POST the server may have acted on is not sent again.
+                    "POST /drop cut", "connection", "PUT /end $ok"
+                ]
+            }
+        }
+    }
+}
+
+/// Answers HTTP/1.1 uploads on one connection, 307 and 308 to those paths, until one to `/got`.
+priv fn serve_h1_uploads(listener: std.os.Fd, pki: TestPki) -> Vec<str> needs { std.sys.Net } {
+    let seen: Vec<str> = []
+    let fd = std.sys.Net.accept(listener) ?? return seen
+    defer { std.sys.Net.close(move fd) ?? () }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let .Some(session) = test_accept(fd, pki, "http/1.1", mut rx, mut tx) else { return seen }
+    defer { session.abort() }
+    let plain = std.bytes.Bytes.new()
+    loop {
+        let scan: u64 = 0
+        let head = loop {
+            if (try http.scan_head(plain, mut scan)).ok() is .Some(end) { break end }
+            if !recv_tls(fd, mut session, mut rx, mut plain, mut tx) { return seen }
+        }
+        let text = plain.view_range(0, head).to_str() ?? return seen
+        let size: u64 = 0
+        for line in text.split("\r\n") { if line.starts_with("Content-Length: ") { size = std.num.parse_u64(line[16..line.len()]) ?? 0 } }
+        while plain.len() < head + size { if !recv_tls(fd, mut session, mut rx, mut plain, mut tx) { return seen } }
+        let what = text.split(" HTTP/1.1")[0].clone()
+        seen.push("$what $size ${std.bytes.eq(plain.view_range(head, head + size), patterned(size))}")
+        plain.consume(head + size)
+        let out = std.bytes.Bytes.new()
+        out.push_str(if what.ends_with("/307") {
+            "HTTP/1.1 307 T\r\nLocation: /308\r\nContent-Length: 0\r\n\r\n"
+        } else if what.ends_with("/308") {
+            "HTTP/1.1 308 P\r\nLocation: /got\r\nContent-Length: 0\r\n\r\n"
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        })
+        let _ = send_tls(fd, mut session, mut out, mut tx)
+        if what.ends_with("/got") { return seen }
+    }
+}
+
+test "an HTTP/1.1 upload keeps its body through 307 and 308" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        provide { Loopback, CertClock } {
+            let pki = test_pki()?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let port = std.sys.Net.local_port(listener) ?? 0
+            let (seen, got) = all { serve_h1_uploads(listener, pki), upload_each(port, pki, .Chrome154, 300_000, [("POST", "/307")]) }
+            assert got == ["200 ok"]
+            assert seen == ["POST /307 300000 true", "POST /308 300000 true", "POST /got 300000 true"]
+        }
+    }
+}
