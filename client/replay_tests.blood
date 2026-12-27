@@ -188,16 +188,15 @@ priv fn copy_half12(h: HalfConn12) -> HalfConn12 {
 }
 
 /// A second client that stands where `c` does, part way through answering `r` with no ticket and
-/// no delegated credential. `opened` is every protected TLS 1.3 record `c` has taken: `tls.HalfConn` keeps its count to
-/// itself, so the copy opens them again.
-priv fn copy_client(c: TlsClient, r: Recording, opened: Vec<Vec<u8>>) -> TlsClient {
-    let read = unkeyed(c.suite)
-    let write = unkeyed(c.suite)
+/// no delegated credential.
+priv fn copy_client(c: TlsClient, r: Recording) -> TlsClient {
+    let read = half13_unkeyed()
+    let write = half13_unkeyed()
     if c.keyed {
         install(mut read, c.suite, c.secrets.server)
         install(mut write, c.suite, c.secrets.client)
-        let sink = std.bytes.Bytes.new()
-        for rec in opened { let _ = try read.open(rec, mut sink) }
+        read.seq = c.read.seq
+        write.seq = c.write.seq
     }
     let v = c.v12
     TlsClient {
@@ -234,7 +233,6 @@ priv fn only_free_bytes_change(r: Recording, whole: [u8], free: Vec<u64>, want: 
     let now = std.time.Timestamp { ns: r.at * 1_000_000_000 }
     let tx = std.bytes.Bytes.new()
     let c = TlsClient.start(r.profile.hello(), r.host, [r.seed; 32], mut tx)?
-    let opened: Vec<Vec<u8>> = []
     let at: u64 = 0
     for rec in split_records(whole) {
         let end = at + rec.len()
@@ -247,7 +245,7 @@ priv fn only_free_bytes_change(r: Recording, whole: [u8], free: Vec<u64>, want: 
             let rx = std.bytes.Bytes.new()
             rx.push_bytes(rest)
             let plain = std.bytes.Bytes.new()
-            let copy = copy_client(c, r, opened)
+            let copy = copy_client(c, r)
             let went = try copy.advance(roots, now, mut rx, mut plain, mut tx)
             copy.close(mut tx)
             let passed = went is .Ok(.Open) && (want.is_empty() || std.bytes.eq(plain, want))
@@ -257,7 +255,6 @@ priv fn only_free_bytes_change(r: Recording, whole: [u8], free: Vec<u64>, want: 
                 return false
             }
         }
-        if c.keyed && rec[0] == 23 { opened.push(rec.clone()) }
         let rx = std.bytes.Bytes.new()
         rx.push_bytes(rec)
         let took = try c.advance(roots, now, mut rx, mut std.bytes.Bytes.new(), mut tx)

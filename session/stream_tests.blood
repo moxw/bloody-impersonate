@@ -464,6 +464,8 @@ priv fn serve_stalled(listener: std.os.Fd, pki: TestPki, alpn: str, gate: std.sy
         h2.respond_head(stream, h2_head(200, []), false, mut out) ?? ()
         h2.respond_data(stream, b"hi", false, mut out) ?? ()
         let _ = send_tls(fd, mut session, mut out, mut tx)
+        // The header of an alert whose rest never comes: something to wait for, not to spin on.
+        std.sys.Net.send(fd, b"\x15\x03\x03\x00\x13") ?? ()
     } else {
         let _ = read_h1_head(fd, mut session, mut rx, mut plain, mut tx)
         out.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n")

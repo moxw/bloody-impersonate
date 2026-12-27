@@ -248,7 +248,7 @@ test "TlsClient.advance refuses floods and protocol violations after handshake" 
                 let req: [u8; 5] = [HS_KEY_UPDATE, 0, 0, 1, (fuzz_prng(mut s) & 1).to_u8()]
                 srv.seal(.Handshake, req, mut rx)
                 update_secret(mut srv_secret, .Sha256)
-                install(mut srv, .Aes128GcmSha256, srv_secret)
+                srv.rekey(.Aes128GcmSha256, srv_secret[0..32])
             }
         } else if attack == 2 {
             // Flood of 34 warning user_canceled alerts.
